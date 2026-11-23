@@ -697,3 +697,45 @@ Every run: agreement OK at every height. One run each except patch #22 (two).
     the patch falls back to upstream's triggers (a PC for an unknown block is checked against the
     committed set).
 
+## Re-measure, restart under WAN load, faults under load (2026-11-20 to 2026-11-23)
+
+Same devnet. Runs of 2026-11-20 lost their Prometheus data: another service on the host held port
+9090, so the observe profile's Prometheus never started (now `MIRASET_PROMETHEUS_PORT`); their
+loadgen numbers are valid.
+
+| Run | Offered | Committed (loadgen) | Backlog | View timeouts /s | Note |
+|---|---|---|---|---|---|
+| `wan-nojitter`, patch #22 with review fixes, 3 runs | 1 000 / 5 000 | 1 002–1 004 / 4 063–4 226 tx/s | 0 / 0–14 k | 0 / 0.01–0.04 | timeouts from the third run only |
+| `lan`, HEAD / before #22 (`a240c83`) | 10 000 | 7 987 / 7 940 tx/s | 0 / 0 | 0 | no sync session on any node (no needless gap syncs) |
+| `wan-far-nojitter` | 1 000 / 5 000 | **237 tx/s** (backlog 39 k, p50 45 s) / funding failed | | | open, finding 46 |
+
+44. **A validator restarted under WAN load drifted behind with patch #22** (`wan_catchup.sh`,
+    new `FAULT=stop`: node4 stopped 20 s, then started from its volume, 2 000 tx/s). Its inbound
+    could not keep up at first, the gap-sync trigger fired again ~1.4 s after each session, and
+    the sync client runs on the consensus thread: node4 spent 52 % of its time in 77 sessions,
+    received 15–20 % of proposals (0.5–1 s late, others 77 ms) and ended 42 blocks behind.
+    Without #22 (`a240c83`) it caught up after 61 s, swung up to 24 blocks behind and ended level.
+    **Fixed:** the gap-sync spacing backs off (doubles while the missed block stays missing, at
+    least 4 × the last session, capped at the 6 s timer, reset after a quiet spell). Two runs:
+    caught up after 7 and 9 s, then at most 1–2 blocks behind; 3 sync sessions (2 % of the time);
+    the chain reached height 330 instead of 192–234 in the same time.
+45. **Faults under load** (`fault_load.sh`, plan step 5: `fault_suite.sh` while the load
+    generator runs; per-fault report by `fault_summary.py`). Every fault passed on `lan` at
+    5 000 tx/s and on `wan-nojitter` at 2 000 tx/s: crash and restart, pause, network partition,
+    SIGKILL, chain data wiped and resynced from genesis. The faulted node was within 3 blocks
+    2–4 s after recovery (resync from genesis 0–4 s); the longest commit gap during a fault was
+    4.4 s on `lan` and 14 s on `wan-nojitter` (data wipe); agreement at every height, no safety
+    halt. `lan`: 4 947 of 5 000 tx/s committed, nothing uncommitted at the end; 16 029 admitted
+    transfers were lost because a restarted node's mempool is in memory, and their senders had
+    to resume from the committed nonce. The first run showed the load generator itself stuck on
+    that (19 % of the load refused until the end): it now detects the node's nonce-gap refusal,
+    resumes from the higher of the node's and the observer's committed nonce, and reports `lost`
+    (an upper bound: a transfer already in a committing block counts). The `wan-nojitter` run's
+    throughput is not usable: the host suspended for 29 minutes during it (the chain resumed
+    afterwards without a fault). Faults were short (the checks pass within seconds); longer
+    faults, leader-in-view kills, disk-full, clock skew and remote-signer restarts (plan §4.3)
+    are not covered yet.
+46. **Open: `wan-far-nojitter` (150 ms RTT, 0.5 % loss) commits 237 of 1 000 tx/s** with a
+    39 k backlog and 45 s median latency; funding at 5 000 tx/s did not complete. Not diagnosed
+    (the traced run failed: its override file had been deleted).
+

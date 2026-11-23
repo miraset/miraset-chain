@@ -83,8 +83,10 @@ def main(out):
               f"{fmt(lag0):>5} {fmt(caught):>8}")
     try:
         load = json.load(open(f"{out}/load.json"))
-        print(f"\nload: offered {load.get('offered_rate')}/s, committed {load.get('committed_per_sec')}/s, "
-              f"pending at end {load.get('pending_at_end')}, rejected {load.get('rejected')}")
+        tx = load.get("transactions", load)
+        print(f"\nload: offered {load.get('offered_rate')}/s, committed {tx.get('committed_per_sec')}/s; "
+              f"admitted {tx.get('admitted')}, lost (dropped by a restarted node) {tx.get('lost')}, "
+              f"uncommitted at end {tx.get('uncommitted')}, rejected {tx.get('rejected')}")
     except (OSError, ValueError) as error:
         print(f"\nload: no result ({error})")
     return 0

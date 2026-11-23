@@ -28,6 +28,10 @@ const FUNDING_RETRY: Duration = Duration::from_millis(250);
 /// What a generator sends and where.
 pub struct Generator {
     pub node_url: String,
+    /// Node read for the chain's committed nonce when `node_url` refuses a nonce gap: the
+    /// observer node, so a generator node that is itself behind (resyncing) does not make
+    /// committed transfers look lost.
+    pub chain_url: String,
     pub interval: Duration,
     pub end: Instant,
 }
@@ -70,6 +74,19 @@ fn classify(result: Result<StatusCode, HttpError>, is_retry: bool) -> Outcome {
         Ok(status) => Outcome::Rejected(format!("status {}", status.as_u16())),
         Err(_) => Outcome::Unknown,
     }
+}
+
+/// Committed nonce to resume from after a nonce-gap refusal: the higher of the generator's node
+/// and the observer node, either alone if the other cannot be read.
+async fn resume_nonce(client: &RpcClient, generator: &Generator, sender: &str) -> Option<u64> {
+    let node = committed_nonce(client, &generator.node_url, sender).await;
+    let chain = committed_nonce(client, &generator.chain_url, sender).await;
+    node.max(chain)
+}
+
+/// Whether a 400 body is the node's nonce-gap refusal (`src/node/admission.rs`).
+fn is_nonce_gap(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body).contains(crate::node::admission::NONCE_GAP)
 }
 
 /// Wait for the next scheduled send; returns its scheduled time, or `None` once the run is over.
@@ -132,10 +149,29 @@ pub async fn run_transfers(
                 (item, tick, false)
             }
         };
-        match classify(client.post_json(&url, &item).await, is_retry) {
+        let answer = client.post_json_with_body(&url, &item).await;
+        let gap = matches!(&answer, Ok((StatusCode::BAD_REQUEST, body)) if is_nonce_gap(body));
+        match classify(answer.map(|(status, _)| status), is_retry) {
             Outcome::Admitted => {
                 lock(&tracker).record_admitted_tx(stream.index, nonce, scheduled);
                 nonce += 1;
+            }
+            // The node refuses our nonce as a gap: it no longer holds transfers it admitted
+            // (a restarted node loses its in-memory mempool, TODO 8.5.3 faults under load).
+            // Like a real client, resume from the chain's committed nonce; the dropped
+            // transfers count as lost. Without this the sender was refused until the run ended.
+            // The resume point is the higher of the node's and the observer's committed nonce:
+            // the node accepts nothing below its own, and a node still resyncing is behind the
+            // chain (8.5.3 review: resuming below the node's nonce wedged the sender on replays).
+            Outcome::Rejected(_)
+                if gap
+                    && let Some(committed) = resume_nonce(&client, &generator, &sender).await
+                    && committed < nonce =>
+            {
+                let mut tracker = lock(&tracker);
+                tracker.record_lost_txs(stream.index, committed);
+                tracker.record_rejected(Kind::Transaction, scheduled, "nonce gap (resumed)");
+                nonce = committed;
             }
             // Not admitted: the nonce is free, the next transfer reuses it.
             Outcome::Rejected(reason) => {
@@ -467,6 +503,13 @@ async fn account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_only_the_nodes_nonce_gap_refusal_counts_as_a_gap() {
+        let body = format!(r#"{{"error":"{}"}}"#, crate::node::admission::NONCE_GAP);
+        assert!(is_nonce_gap(body.as_bytes()));
+        assert!(!is_nonce_gap(br#"{"error":"insufficient balance"}"#));
+    }
 
     #[test]
     fn test_duplicate_answer_counts_as_admission_only_on_a_retry() {

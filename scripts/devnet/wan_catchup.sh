@@ -6,7 +6,7 @@
 # (caught up) or CATCHUP_SECS pass. At the end, with shaping cleared: agreement at every height,
 # node logs, sync session lines (`EndSync`, vendored patch #18) and blacklistings
 # (`BlacklistSyncServer`, patch #17) per node.
-# Usage: [NODE_ARGS="--flag=v ..."] [EXTRA_COMPOSE=file.yml] scripts/devnet/wan_catchup.sh OUT_DIR PROFILE RATE  (repo root)
+# Usage: [FAULT=pause|stop] [NODE_ARGS="--flag=v ..."] [EXTRA_COMPOSE=file.yml] scripts/devnet/wan_catchup.sh OUT_DIR PROFILE RATE  (repo root)
 #   e.g. scripts/devnet/wan_catchup.sh ../runs/catchup wan-nojitter 1000
 # Takes about 6 min plus funding. Raw outputs belong outside the repository.
 set -uo pipefail
@@ -15,6 +15,12 @@ PROFILE="${2:?profile: a netem.sh profile (lan, wan, wan-far, wan-nojitter, wan-
 RATE="${3:?offered rate in tx/s (0: no load)}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STOP_SECS="${STOP_SECS:-60}" CATCHUP_SECS="${CATCHUP_SECS:-240}" MAX_LAG="${MAX_LAG:-3}"
+# FAULT=pause (default: frozen, connections kept) or stop (`docker compose stop`/`start`: a real
+# restart from its own volume, mempool lost; the netem profile is re-applied to node4, a few
+# seconds unshaped). The load goes to node0-3 only, so lost transfers are not exercised here
+# (fault_load.sh covers them).
+FAULT="${FAULT:-pause}"
+case "$FAULT" in pause | stop) ;; *) echo "FAULT must be pause or stop" >&2; exit 64 ;; esac
 OVERRIDE=scripts/devnet/stress-override.yml
 if [[ -n "${NODE_ARGS:-}" ]]; then
   OVERRIDE="$R/override.yml"
@@ -68,10 +74,15 @@ if [[ "$RATE" != 0 ]]; then
   grep -q "senders funded" "$R/load.log" || { log "funding not confirmed"; }
 fi
 sleep 40
-log "pause node4 at height $(height http://127.0.0.1:8549) (best $(best))"
-$C pause node4 >/dev/null 2>&1
+log "$FAULT node4 at height $(height http://127.0.0.1:8549) (best $(best))"
+if [[ "$FAULT" == stop ]]; then $C stop node4 >/dev/null 2>&1; else $C pause node4 >/dev/null 2>&1; fi
 sleep "$STOP_SECS"
-$C unpause node4 >/dev/null 2>&1
+if [[ "$FAULT" == stop ]]; then
+  $C start node4 >/dev/null 2>&1
+  NETEM_NODES=node4 "$HERE/netem.sh" "$PROFILE" | tee -a "$R/run.log"
+else
+  $C unpause node4 >/dev/null 2>&1
+fi
 start=$(date +%s); caught="" h=-1 b=-1
 log "node4 resumed (best $(best))"
 echo "secs node4 best node0 node1 node2 node3" > "$R/catchup.txt"

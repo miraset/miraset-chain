@@ -245,7 +245,7 @@ impl<N: Network> BlockSyncClient<N> {
         // its slow inbound link and fell behind for minutes). Upstream's view-based trigger never
         // fires there, because the replica keeps entering views through timeout certificates,
         // and its timer waits for `block_sync_trigger_timeout` (6 s) after any progress. Sync at
-        // once instead, at most once per `MIN_GAP_SYNC_INTERVAL`.
+        // once instead, spaced by `gap_interval` (`next_gap_interval`).
         let highest_pc_view = block_tree.highest_pc()?.view;
         if misses_certified_blocks(
             advertise_pc.highest_pc.view.int(),
@@ -255,15 +255,37 @@ impl<N: Network> BlockSyncClient<N> {
             self.block_sync_client_state.last_gap_sync.as_ref(),
             &advertise_pc.highest_pc.block,
             Instant::now(),
+            effective_gap_interval(
+                self.block_sync_client_state.gap_interval,
+                self.block_sync_client_state
+                    .last_gap_sync
+                    .as_ref()
+                    .map(|(ended, _)| ended.elapsed()),
+            ),
         ) && advertise_pc.highest_pc.is_correct(block_tree)?
         {
+            let session_started = Instant::now();
             let synced = self.sync(block_tree, app);
             // Measured from the end of the session, so the consensus thread gets at least
-            // `MIN_GAP_SYNC_INTERVAL` between sessions (8.5.3 review), also after an error.
+            // `gap_interval` between sessions (8.5.3 review), also after an error.
             if !matches!(synced, Ok(false)) {
-                self.block_sync_client_state.last_gap_sync =
-                    Some((Instant::now(), advertise_pc.highest_pc.block));
-                self.block_sync_client_state.last_progress_or_sync_time = Instant::now();
+                let caught_up = block_tree.contains(&advertise_pc.highest_pc.block);
+                let state = &mut self.block_sync_client_state;
+                let current = effective_gap_interval(
+                    state.gap_interval,
+                    state
+                        .last_gap_sync
+                        .as_ref()
+                        .map(|(ended, _)| ended.elapsed()),
+                );
+                state.gap_interval = next_gap_interval(
+                    current,
+                    caught_up,
+                    session_started.elapsed(),
+                    self.config.block_sync_trigger_timeout,
+                );
+                state.last_gap_sync = Some((Instant::now(), advertise_pc.highest_pc.block));
+                state.last_progress_or_sync_time = Instant::now();
             }
             synced?;
             return Ok(());
@@ -732,16 +754,54 @@ impl<N: Network> BlockSyncClient<N> {
 /// MIRASET PATCH #22: shortest time between two syncs started by [`misses_certified_blocks`].
 pub(crate) const MIN_GAP_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
+/// MIRASET PATCH #22: the consensus thread gets at least this many times a gap-sync session's
+/// duration before the next one (sessions take at most about a fifth of its time).
+pub(crate) const GAP_SYNC_DUTY_FACTOR: u32 = 4;
+
+/// MIRASET PATCH #22: spacing before the next sync for a missed certified block. A session
+/// that still leaves the advertised block missing doubles it; one that fetched it restores
+/// `MIN_GAP_SYNC_INTERVAL`. Either way it is at least `GAP_SYNC_DUTY_FACTOR` times the session's
+/// duration, and at most `max` (the timer trigger, `block_sync_trigger_timeout`). The sync client
+/// runs on the consensus thread: a replica whose inbound link could not keep up synced again
+/// every ~1.4 s, spent half its time in sync sessions, missed the proposals that arrived
+/// meanwhile and never caught up (8.5.3, a validator restarted under WAN load).
+pub(crate) fn next_gap_interval(
+    current: Duration,
+    caught_up: bool,
+    session: Duration,
+    max: Duration,
+) -> Duration {
+    let backoff = if caught_up {
+        MIN_GAP_SYNC_INTERVAL
+    } else {
+        current.saturating_mul(2)
+    };
+    backoff
+        .max(session.saturating_mul(GAP_SYNC_DUTY_FACTOR))
+        .min(max.max(MIN_GAP_SYNC_INTERVAL))
+}
+
+/// MIRASET PATCH #22: the spacing in force, given the time since the last gap-sync session
+/// ended: after more than twice the spacing without one, the episode is over and it is back to
+/// `MIN_GAP_SYNC_INTERVAL` (the replica caught up through proposals or the timer, 8.5.3 review).
+pub(crate) fn effective_gap_interval(interval: Duration, since_last: Option<Duration>) -> Duration {
+    match since_last {
+        Some(since) if since <= interval.saturating_mul(2) => interval,
+        _ => MIN_GAP_SYNC_INTERVAL,
+    }
+}
+
 /// MIRASET PATCH #22: whether a sync for the missed certified block `block` may start at `now`:
 /// never twice for the same block (if it stays unknown, upstream's timer still syncs), and not
-/// within `MIN_GAP_SYNC_INTERVAL` of the end of the last such sync.
+/// within `interval` (see [`next_gap_interval`]) of the end of the last such sync.
 pub(crate) fn gap_sync_allowed(
     last: Option<&(Instant, CryptoHash)>,
     block: &CryptoHash,
     now: Instant,
+    interval: Duration,
 ) -> bool {
     last.is_none_or(|(ended, last_block)| {
-        last_block != block && now.saturating_duration_since(*ended) >= MIN_GAP_SYNC_INTERVAL
+        last_block != block && now.saturating_duration_since(*ended) >= interval
     })
 }
 
@@ -961,6 +1021,9 @@ struct BlockSyncClientState {
 
     /// MIRASET PATCH #22: when the last sync for a missed certified block ended, and that block.
     last_gap_sync: Option<(Instant, CryptoHash)>,
+
+    /// MIRASET PATCH #22: current spacing between such syncs (`next_gap_interval`).
+    gap_interval: Duration,
 }
 
 impl BlockSyncClientState {
@@ -972,6 +1035,7 @@ impl BlockSyncClientState {
             last_progress_or_sync_time: Instant::now(),
             highest_pc_view: ViewNumber::new(0),
             last_gap_sync: None,
+            gap_interval: MIN_GAP_SYNC_INTERVAL,
         }
     }
 

@@ -13,6 +13,10 @@ use crate::core::types::{
 };
 use crate::mempool::InsertError;
 
+/// Refusal of a nonce that does not continue the sender's committed and pending nonces (also
+/// what a client sees when a restarted node lost the transfers it had admitted).
+pub const NONCE_GAP: &str = "nonce must follow the committed and pending nonces of the sender";
+
 /// Why a transaction or receipt was not admitted to the mempool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AdmissionError {
@@ -40,9 +44,7 @@ impl From<InsertError> for AdmissionError {
             InsertError::SenderLimit => Self::SenderLimit,
             InsertError::Malformed => Self::Invalid("missing identifier"),
             InsertError::FeeTooLow => Self::Invalid("fee below the node minimum"),
-            InsertError::NonceGap => {
-                Self::Invalid("nonce must follow the committed and pending nonces of the sender")
-            }
+            InsertError::NonceGap => Self::Invalid(NONCE_GAP),
         }
     }
 }
@@ -73,9 +75,7 @@ pub fn check_transaction(
         return Err(AdmissionError::Replay("nonce already used"));
     }
     if tx.nonce != next_nonce {
-        return Err(AdmissionError::Invalid(
-            "nonce must follow the committed and pending nonces of the sender",
-        ));
+        return Err(AdmissionError::Invalid(NONCE_GAP));
     }
     let required = tx
         .amount

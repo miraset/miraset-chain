@@ -50,6 +50,8 @@ struct KindLog {
     latencies_us: Vec<u32>,
     /// Commits observed inside the window, whenever the item was scheduled.
     commits_in_window: usize,
+    /// Admitted items the node dropped before they committed (scheduled in the window).
+    lost: usize,
 }
 
 /// An admitted item not yet observed committed. `scheduled` is when the generator was due to
@@ -76,8 +78,14 @@ pub struct KindReport {
     pub rejected: BTreeMap<String, usize>,
     /// Admitted and observed committed (at any time before the run ended).
     pub committed: usize,
-    /// Admitted and not observed committed when the run ended; excluded from `latency`.
+    /// Admitted and not observed committed when the run ended, and not known lost; excluded
+    /// from `latency`.
     pub uncommitted: usize,
+    /// Admitted, then dropped by the node before committing (a restarted node loses its
+    /// in-memory mempool); the sender resumed from its committed nonce. An upper bound: a
+    /// transfer already inside a block being committed when the gap was seen counts here, and
+    /// its commit is then credited to the resubmission with the same nonce.
+    pub lost: usize,
     /// Commits of this kind observed inside the window per second of window, including items
     /// scheduled during warm-up (throughput, not comparable one-to-one with `admitted`).
     pub committed_per_sec: f64,
@@ -156,6 +164,20 @@ impl Tracker {
             log.latencies_us
                 .push(u32::try_from(micros).unwrap_or(u32::MAX));
         }
+    }
+
+    /// The sender's node dropped every pending transfer from `committed_nonce` on: forget them
+    /// and count those scheduled in the window as lost. Lower nonces stay pending for the
+    /// observer to confirm.
+    pub fn record_lost_txs(&mut self, sender: usize, committed_nonce: u64) {
+        let queue = &mut self.tx_pending[sender];
+        let keep = queue.iter().take_while(|p| p.key < committed_nonce).count();
+        let window = self.window;
+        let lost = queue
+            .drain(keep..)
+            .filter(|p| window.contains(p.scheduled))
+            .count();
+        self.tx.lost += lost;
     }
 
     /// Senders with admitted transfers not yet observed committed.
@@ -252,7 +274,11 @@ impl Tracker {
             admitted: log.admitted,
             rejected: log.rejected.clone(),
             committed: latencies.len(),
-            uncommitted: log.admitted.saturating_sub(latencies.len()),
+            uncommitted: log
+                .admitted
+                .saturating_sub(latencies.len())
+                .saturating_sub(log.lost),
+            lost: log.lost,
             committed_per_sec: per_sec(log.commits_in_window, self.window.secs()),
             latency: LatencySummary::from_samples(&latencies),
         }
@@ -302,6 +328,29 @@ mod tests {
         assert_eq!(report.uncommitted, 1);
         assert_eq!(report.latency.max_ms, Some(500.0));
         assert_eq!(report.latency.p50_ms, Some(490.0));
+    }
+
+    #[test]
+    fn test_transfers_a_restarted_node_dropped_count_as_lost_not_uncommitted() {
+        let base = Instant::now();
+        let mut tracker = Tracker::new(window(base, 0, 1000), 1, 0);
+        for nonce in 0..5 {
+            tracker.record_admitted_tx(0, nonce, at(base, nonce * 10));
+        }
+        // The chain committed nonces 0 and 1; the node lost 2..=4 with its mempool.
+        tracker.record_lost_txs(0, 2);
+        assert_eq!(tracker.pending(), 2);
+        tracker.confirm_txs(0, 2, at(base, 500));
+        assert_eq!(tracker.pending(), 0);
+        // The sender resumes at nonce 2.
+        tracker.record_admitted_tx(0, 2, at(base, 600));
+        tracker.confirm_txs(0, 3, at(base, 700));
+
+        let report = tracker.report(Kind::Transaction);
+        assert_eq!(report.admitted, 6);
+        assert_eq!(report.committed, 3);
+        assert_eq!(report.lost, 3);
+        assert_eq!(report.uncommitted, 0);
     }
 
     #[test]

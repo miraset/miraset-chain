@@ -1,0 +1,18 @@
+# Per-view consensus trace for measurement runs (TODO 8.5.3): pass as EXTRA_COMPOSE to
+# wan_load.sh or wan_catchup.sh. See src/observability/view_trace.rs.
+services:
+  node0:
+    environment:
+      RUST_LOG: info,miraset_chain::view_trace=debug
+  node1:
+    environment:
+      RUST_LOG: info,miraset_chain::view_trace=debug
+  node2:
+    environment:
+      RUST_LOG: info,miraset_chain::view_trace=debug
+  node3:
+    environment:
+      RUST_LOG: info,miraset_chain::view_trace=debug
+  node4:
+    environment:
+      RUST_LOG: info,miraset_chain::view_trace=debug

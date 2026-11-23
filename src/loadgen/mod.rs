@@ -419,6 +419,7 @@ fn spawn_generators(
         for (index, key) in sender_keys.into_iter().enumerate() {
             let generator = Generator {
                 node_url: config.rpc_urls[index % nodes].clone(),
+                chain_url: config.rpc_urls[0].clone(),
                 interval,
                 end,
             };
@@ -444,6 +445,7 @@ fn spawn_generators(
         for (index, node_url) in config.rpc_urls.iter().enumerate() {
             let generator = Generator {
                 node_url: node_url.clone(),
+                chain_url: config.rpc_urls[0].clone(),
                 interval,
                 end,
             };

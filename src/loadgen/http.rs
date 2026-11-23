@@ -76,9 +76,19 @@ impl RpcClient {
         url: &str,
         value: &T,
     ) -> Result<StatusCode, HttpError> {
+        self.post_json_with_body(url, value)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// As [`Self::post_json`], with the response body (for the reason of a rejection).
+    pub async fn post_json_with_body<T: Serialize>(
+        &self,
+        url: &str,
+        value: &T,
+    ) -> Result<(StatusCode, Bytes), HttpError> {
         let body = serde_json::to_vec(value).map_err(|e| HttpError::Request(e.to_string()))?;
-        let (status, _) = self.send(Method::POST, url, Bytes::from(body)).await?;
-        Ok(status)
+        self.send(Method::POST, url, Bytes::from(body)).await
     }
 
     async fn send(
