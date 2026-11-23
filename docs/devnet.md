@@ -246,8 +246,11 @@ taken before the restore), then restart. Restoring a backup taken at the current
   on the host): otherwise every proposal after an idle gap starts from a
   10-segment window, and in the 2026-11-18 WAN measurement a lagging validator kept falling
   behind and 1 000 tx/s committed 10–40 % less (findings 39–41). The node logs a warning at start when
-  it is on. BBR congestion control (`net.ipv4.tcp_congestion_control=bbr`) may help further on
-  lossy links (CUBIC halves its rate on random loss); not measured yet (no BBR module here).
+  it is on. **Also run BBR** (`net.ipv4.tcp_congestion_control=bbr`; host module `tcp_bbr`;
+  `scripts/devnet/bbr.yml` for compose): CUBIC halves its rate on random loss, and at 150 ms RTT
+  and 0.5 % loss the devnet committed 237 of 1 000 tx/s with CUBIC and 1 000 with BBR
+  (`docs/performance-baseline.md` finding 46). Compose does not enable it by default: setting `bbr`
+  needs the module on the host (not verified what a container does without it).
 - **Pacemaker epoch length is a genesis parameter (TODO 8.5.2 F2):** `protocol.consensus_epoch_length`,
   default 1, range 1..=10, logged at startup (`epoch_length=`). It is part of the genesis
   commitment, so validators of one chain share it, and a node refuses to start with chain data

@@ -739,3 +739,51 @@ loadgen numbers are valid.
     39 k backlog and 45 s median latency; funding at 5 000 tx/s did not complete. Not diagnosed
     (the traced run failed: its override file had been deleted).
 
+## BBR, compute receipts, and the throughput the protocol needs (2026-11-24)
+
+**Needed throughput** (vault, read 2026-11-24; secondary for this chain, whose HotStuff direction is
+Proposed ADR-0016 while Accepted ADR-0013 settles on Sui). On-chain items per SOW: one receipt
+anchor per job, epoch settlement batches (60 min), payments and escrow. With
+`finance/simulations/sui_load_simulator.py` and `protocol/draft/architecture/FINAL_ARCHITECTURE.md`
+(26 681 workers at month 60, 1–10 tasks per worker per epoch) and the 100K-worker variant 12:
+
+| Scenario | Receipts /s, mean | Peak at 3–5× |
+|---|---|---|
+| Month 60, 1 task/worker/epoch | ≈ 7 | 25–40 |
+| Month 60, 10 tasks/worker/epoch | ≈ 74 | 220–370 |
+| 100 000 workers, 10 tasks/worker/epoch | ≈ 280 | 850–1 400 |
+
+So the need is tens to a few hundred items per second on average and about 1–1.4k at peak at
+the largest planned scale, matching the vault research ("tens–hundreds of TPS, headroom to ~1k+").
+Note: ADR-0013 line 69 says "~26M tasks/day" for 26K miners at 10 tasks/epoch; its own numbers
+give 6.4M (26 681 × 10 × 24). The table uses 6.4M.
+
+**BBR** (`scripts/devnet/bbr.yml`: `net.ipv4.tcp_congestion_control=bbr` per validator namespace,
+needs the host module `tcp_bbr`), transfers, same devnet:
+
+| Profile | Offered | CUBIC | BBR |
+|---|---|---|---|
+| `wan-far-nojitter` (150 ms RTT, 0.5 % loss) | 1 000 | 208–237 tx/s, backlog 39–54 k, 34 % of views time out | **995–1 004 tx/s**, no backlog, 0 timeouts, 1 block/s (two runs) |
+| `wan-far-nojitter` | 5 000 | funding never completed | **3 340 tx/s**, 0 timeouts (backlog drained in the 60 s drain; p50 48 s) |
+| `wan-nojitter` (50 ms RTT, 0.1 % loss) | 5 000 | 4 063–4 226 tx/s, p99 62–88 s | **4 989 tx/s**, p99 8.3 s, 0 timeouts |
+| `wan-nojitter` | 1 000 | 1 002–1 004 tx/s | 1 002 tx/s |
+
+**Compute receipts** (`RECEIPT_SHARE=1`, `lan`): 500 → 500/s and 1 000 → 1 000/s committed with
+nothing refused or left over (p50 5.9 / 7.0 s, 0.15 / 0.25 CPU cores per validator); 2 000 →
+1 280/s with a growing backlog, at 0.45 cores. 1 280 is the load generator's limit, not the
+chain's: its observer confirms at most 256 receipts per stream per block, five streams.
+
+46. **`wan-far` throughput was loss-limited TCP (fixed by BBR).** The trace showed timeouts spread
+    evenly over all leaders and nodes, and 0.2–0.5 MB proposals arriving 1–3.6 s into a 2 s view:
+    CUBIC at 150 ms RTT and 0.5 % loss carries about 1 448 / 0.15 × 1.22 / √0.005 ≈ 170 KB/s per
+    stream. BBR does not back off on random loss. Validators on lossy long-distance links should
+    run BBR with `tcp_slow_start_after_idle=0` (`docs/devnet.md`); compose does not enable it by
+    default, because it needs the host module (behaviour without it not verified).
+47. **Receipts: at least 1 280/s on one host, above the planned peak** (~1.4k only at 100K workers).
+    Two load-generator bugs hid this first: receipt clients were funded like one of 256 transfer
+    senders and ran dry within seconds (every receipt then refused, 400), and one client per
+    stream hit the node's per-client pending bound of 256 (429). Fixed in `src/loadgen/mod.rs`
+    (clients funded for their stream, at most 32 receipts/s per client). Receipts over WAN are not
+    measured: the generator sends them one at a time per node, so it caps them at about
+    5 / (2 × egress delay) per second.
+

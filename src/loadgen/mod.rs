@@ -109,8 +109,35 @@ impl LoadConfig {
         (per_sender > 0.0).then(|| Duration::from_secs_f64(1.0 / per_sender))
     }
 
+    /// Receipts per second of one stream (one stream per node).
+    fn receipts_per_stream(&self) -> f64 {
+        self.rate * self.receipt_share / self.rpc_urls.len() as f64
+    }
+
+    /// Client accounts per receipt stream, used in turn: at most
+    /// `RECEIPTS_PER_CLIENT_PER_SEC` each, so a client's pending receipts stay well under the
+    /// node's per-client pool bound (256) while blocks take a second or two to include them.
+    /// One client per stream hit that bound above ~130 receipts/s (429s, TODO 8.5.3).
+    fn clients_per_stream(&self) -> usize {
+        ((self.receipts_per_stream() / RECEIPTS_PER_CLIENT_PER_SEC).ceil() as usize).max(1)
+    }
+
+    /// Balance (and allowance) for each receipt client: twice what it pays over the run, at
+    /// least `fund_amount`. Funding clients like the transfer senders ran them dry in seconds,
+    /// and the node then refused every receipt (TODO 8.5.3, receipts-only run).
+    fn receipt_client_fund(&self, price_per_token: u64) -> u64 {
+        let per_client = self.receipts_per_stream() / self.clients_per_stream() as f64;
+        let receipts = (per_client * self.duration.as_secs_f64()).ceil() as u64;
+        let cost = workload::RECEIPT_TOKENS.saturating_mul(price_per_token);
+        receipts
+            .saturating_mul(cost)
+            .saturating_mul(2)
+            .saturating_add(1_000)
+            .max(self.fund_amount)
+    }
+
     fn receipt_interval(&self) -> Option<Duration> {
-        let per_stream = self.rate * self.receipt_share / self.rpc_urls.len() as f64;
+        let per_stream = self.receipts_per_stream();
         (per_stream > 0.0).then(|| Duration::from_secs_f64(1.0 / per_stream))
     }
 }
@@ -327,11 +354,25 @@ async fn log_progress(tracker: Arc<Mutex<Tracker>>) {
     }
 }
 
+/// The clients of receipt stream `index` (`per_stream` each, stream after stream). Never empty:
+/// the driver picks a client by `seq % len`.
+fn stream_clients(clients: &[String], per_stream: usize, index: usize) -> Vec<String> {
+    let chunk = clients
+        .chunks(per_stream.max(1))
+        .nth(index)
+        .expect("one chunk of clients per receipt stream");
+    chunk.to_vec()
+}
+
+/// Highest rate of receipts one generated client pays for (see `LoadConfig::clients_per_stream`).
+const RECEIPTS_PER_CLIENT_PER_SEC: f64 = 32.0;
+
 /// Owners and the price for receipt streams: one worker per node, funded with the minimum
 /// bond and registered before load starts (TODO 8.5.1).
 struct ReceiptWorkers {
     owners: Vec<SigningKey>,
-    /// One client account per stream (receipts are paid by it, out of its allowance).
+    /// `clients_per_stream` client accounts per stream, stream after stream (receipts are paid
+    /// by them, out of their allowances).
     clients: Vec<String>,
     price_per_token: u64,
 }
@@ -369,11 +410,12 @@ async fn prepare_receipt_workers(
         .collect();
     driver::register_workers(client, observer_url, &registrations, FUNDING_TIMEOUT).await?;
 
-    // Receipt clients: funded like senders, each allowing the coordinator its whole balance.
+    // Receipt clients: funded for their stream, each allowing the coordinator its whole balance.
+    let client_fund = config.receipt_client_fund(params.price_per_token);
     let Some(coordinator) = &config.coordinator else {
         return Err(LoadError::Config("receipts need a genesis coordinator key"));
     };
-    let client_keys: Vec<SigningKey> = (0..config.rpc_urls.len())
+    let client_keys: Vec<SigningKey> = (0..config.rpc_urls.len() * config.clients_per_stream())
         .map(|i| workload::derive_key(config.run_id, "client", i))
         .collect();
     let clients: Vec<String> = client_keys.iter().map(workload::address).collect();
@@ -382,7 +424,7 @@ async fn prepare_receipt_workers(
         observer_url,
         &config.faucet,
         &clients,
-        config.fund_amount,
+        client_fund,
         FUNDING_TIMEOUT,
     )
     .await?;
@@ -391,7 +433,7 @@ async fn prepare_receipt_workers(
         observer_url,
         &client_keys,
         &workload::address(coordinator),
-        config.fund_amount,
+        client_fund,
         FUNDING_TIMEOUT,
     )
     .await?;
@@ -455,7 +497,7 @@ fn spawn_generators(
                 coordinator: coordinator.clone(),
                 worker_owner: workers.owners[index].clone(),
                 price_per_token: workers.price_per_token,
-                clients: vec![workers.clients[index].clone()],
+                clients: stream_clients(&workers.clients, config.clients_per_stream(), index),
                 worker_id: workload::worker_id(config.run_id, index),
             };
             set.spawn(driver::run_receipts(
@@ -498,6 +540,36 @@ mod tests {
             api_key: None,
             coordinator: Some(workload::derive_key(1, "coordinator", 0)),
         }
+    }
+
+    #[test]
+    fn test_each_receipt_stream_gets_its_own_chunk_of_clients() {
+        let clients: Vec<String> = (0..6).map(|i| format!("c{i}")).collect();
+        assert_eq!(stream_clients(&clients, 3, 0), vec!["c0", "c1", "c2"]);
+        assert_eq!(stream_clients(&clients, 3, 1), vec!["c3", "c4", "c5"]);
+        assert_eq!(stream_clients(&clients, 1, 4), vec!["c4"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "one chunk of clients per receipt stream")]
+    fn test_a_stream_without_clients_is_a_bug_not_a_division_by_zero() {
+        stream_clients(&["c0".to_string()], 1, 1);
+    }
+
+    #[test]
+    fn test_receipt_clients_are_funded_for_their_stream() {
+        let mut c = config();
+        // 10 receipts/s per stream for 10 s at 5 tokens x price 1, doubled, plus 1 000.
+        assert_eq!(c.receipt_client_fund(1), 2_000);
+        c.rate = 1_000.0;
+        c.receipt_share = 1.0;
+        c.duration = Duration::from_secs(150);
+        // 500/s per stream: 16 clients of 31.25/s, each 4 688 receipts x 5 x 2 + 1 000.
+        assert_eq!(c.clients_per_stream(), 16);
+        assert_eq!(c.receipt_client_fund(1), 47_880);
+        // Never below the transfer senders' amount.
+        c.receipt_share = 0.0;
+        assert_eq!(c.receipt_client_fund(1), c.fund_amount);
     }
 
     #[test]

@@ -1,0 +1,20 @@
+# BBR congestion control in every validator's network namespace (TODO 8.5.3 findings 36, 46): pass
+# as EXTRA_COMPOSE. Needs the host's tcp_bbr module (`sudo modprobe tcp_bbr`); a container
+# namespace may only pick algorithms in the host's net.ipv4.tcp_allowed_congestion_control.
+# Check: docker exec miraset-measure-node0-1 cat /proc/sys/net/ipv4/tcp_congestion_control
+services:
+  node0:
+    sysctls:
+      net.ipv4.tcp_congestion_control: bbr
+  node1:
+    sysctls:
+      net.ipv4.tcp_congestion_control: bbr
+  node2:
+    sysctls:
+      net.ipv4.tcp_congestion_control: bbr
+  node3:
+    sysctls:
+      net.ipv4.tcp_congestion_control: bbr
+  node4:
+    sysctls:
+      net.ipv4.tcp_congestion_control: bbr

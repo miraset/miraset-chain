@@ -4,7 +4,7 @@
 # one loadgen per rate). Per rate: Prometheus over the last 90 s of load. At the end, with shaping
 # cleared: agreement at every height, node logs, and counts of view timeouts and sync-server
 # blacklistings (`BlacklistSyncServer`, vendored patch #17) per node.
-# Usage: [NODE_ARGS="--flag=v ..."] [EXTRA_COMPOSE=file.yml] scripts/devnet/wan_load.sh OUT_DIR PROFILE "RATES"   (repo root)
+# Usage: [NODE_ARGS="--flag=v ..."] [EXTRA_COMPOSE=file.yml] [RECEIPT_SHARE=0.9] scripts/devnet/wan_load.sh OUT_DIR PROFILE "RATES"   (repo root)
 # NODE_ARGS are appended to every validator's command line (stress-override.yml); a rate of 0 is
 # an idle step (no loadgen, same measurement window).
 #   e.g. scripts/devnet/wan_load.sh ../runs/wan wan "1000 2500 5000 10000"
@@ -32,6 +32,11 @@ fi
 C="docker compose -p miraset-measure -f docker-compose.yml -f $OVERRIDE${EXTRA_COMPOSE:+ -f $EXTRA_COMPOSE}"
 export COMPOSE="$C"
 LOAD_SECS=150 WARMUP_SECS=20 WINDOW_END_SECS=120 SENDERS=256
+# RECEIPT_SHARE: fraction of the offered rate sent as compute receipts (default 0, transfers only).
+# Receipts go out one stream per node, one request at a time, so on a shaped link the load
+# generator itself caps them at about 5 / (2 × egress delay) per second.
+RECEIPT_SHARE="${RECEIPT_SHARE:-0}" RECEIPT_ARGS=""
+awk -v s="$RECEIPT_SHARE" 'BEGIN { exit !(s + 0 > 0) }' && RECEIPT_ARGS="--coordinator-key /keys/coordinator/coordinator.key"
 RPCS="http://127.0.0.1:8545,http://127.0.0.1:8546,http://127.0.0.1:8547,http://127.0.0.1:8548,http://127.0.0.1:8549"
 log() { echo "[$(date -u +%T)] $*" | tee -a "$R/run.log"; }
 
@@ -58,7 +63,7 @@ for rate in $RATES; do
   fund=$(( rate * LOAD_SECS / SENDERS * 22 + 1000 ))
   log "rate $rate/s: funding $SENDERS senders"
   $C run --rm -T loadgen loadgen --rpc http://node0:8545 --rpc http://node1:8545 --rpc http://node2:8545 --rpc http://node3:8545 --rpc http://node4:8545 \
-    --faucet-key /keys/faucet/faucet.key --senders "$SENDERS" --rate "$rate" --receipt-share 0 \
+    --faucet-key /keys/faucet/faucet.key --senders "$SENDERS" --rate "$rate" --receipt-share "$RECEIPT_SHARE" ${RECEIPT_ARGS} \
     --duration-secs "$LOAD_SECS" --warmup-secs "$WARMUP_SECS" --drain-timeout-secs 60 --fund-amount "$fund" \
     > "$R/rate-$rate.json" 2> "$R/rate-$rate.log" &
   pid=$!
