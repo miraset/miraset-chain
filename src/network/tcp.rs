@@ -131,7 +131,7 @@ impl TcpNetwork {
     ) -> io::Result<(Self, NetworkRuntime)> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        super::host_tuning::warn_if_slow_start_after_idle();
+        super::host_tuning::warn_on_slow_host_tcp();
 
         let local_key = identity.validator();
         let shutdown = Arc::new(AtomicBool::new(false));

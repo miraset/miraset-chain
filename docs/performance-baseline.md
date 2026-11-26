@@ -787,3 +787,100 @@ chain's: its observer confirms at most 256 receipts per stream per block, five s
     measured: the generator sends them one at a time per node, so it caps them at about
     5 / (2 × egress delay) per second.
 
+
+## Soak, extra faults under load, and the campaign report (2026-11-26)
+
+Same host and devnet as above (5 validators, `stress-override.yml`, 8 MiB blocks, 1 block/s),
+image from 60b4747 plus the remote-signer fix (972dd8c). Raw runs in `../runs/` (outside the repo).
+
+**30-minute soak (plan step 6; owner decision: 30 min here, long soaks by the owner).**
+`soak.sh --duration 30m --rate 5000 --senders 256 --interval 15 --profile lan` (50 % of LAN
+saturation; transfers + 15 % receipts), resources from Prometheus:
+
+| | Result |
+|---|---|
+| Committed | **4 996 items/s** of 5 000 offered (4 249 tx/s + 748 receipts/s), nothing lost or left uncommitted; 3 416 receipts refused 429 (per-client bound) |
+| Latency | tx p50 / p95 / p99 5.8 / 8.2 / 8.4 s; receipts p50 / p95 6.8 / 8.2 s |
+| Blocks | 1 597 in 27 min, mean interval 1 014 ms, no empty blocks under load |
+| Safety | agreement at every height, 0 safety halts, 0 restarts |
+| RSS per validator | 0.4 → 1.2 GiB in the first ~10 min, then flat (1.19–1.28 GiB; a small step when the redb file grew from 3 to 4 GiB) |
+| Open fds / threads | 74–75 (node0, which also serves the load generator's observer: up to 337) / 38 |
+| CPU per validator | 0.68–0.73 cores → **0.15 CPU-ms per committed item** |
+| Disk per validator | `miraset_storage_bytes` slope 8.5 GB/h → **≈ 470 B per committed item** (file size grows in redb steps: 1.5 → 3.1 → 4.1 GiB) |
+| P2P per validator | 3.2 MB/s (in + out) → **≈ 650 B per committed item** |
+
+**Extra faults under load (plan §4.3, step 5).** `SUITE=fault_extra.sh fault_load.sh` at
+1 000 tx/s with `MAX_DATA_MB=1024` (stop once every chain DB reaches 1 GiB; not reached), on
+`lan` and on `wan-nojitter` with BBR. "Gap" is the longest time the highest validator did not
+commit during the step (heights sampled every 2 s, so ±2 s); "caught" is the time until the
+faulted validator is within 3 blocks.
+
+| Fault (node) | `lan` gap / caught | `wan-nojitter` + BBR gap / caught | Observed |
+|---|---|---|---|
+| Disk full (node4, data on a 256 MiB tmpfs, filled) | 2.1 s / 1 s after moving back to its volume | 6.9 s / 7 s | `SAFETY HALT: chain store write failed … No space left on device (os error 28)` 12–13 s after the fill, then a restart by the orchestrator; the quorum kept committing |
+| SIGKILL of the current leader (node1) | 4.2 s / 1 s | 6.9 s / 4 s | one view lost, no halt |
+| Two sequential crashes (node3 restarted, node2 stopped before node3 caught up) | 8.5 s / 1 s | 6.9 s / 4 s | longest gap of the suite: 3 of 5 voting until node3 is back |
+| Clock +30 s (node4, libfaketime) | 4.2 s / 1 s | 5.6 s / 0 s | peers refuse node4's proposals ("block timestamp too far", 16–40 log lines per minute), so its leader views time out; node4 follows the chain |
+| Clock +90 s (node4) | 6.3 s / 4 s | 7.0 s / 5 s | peers refuse its transport attestation (`bad_attestation` 439–472); node4 is isolated until its clock is fixed |
+| Remote signer restart (node4 signs through a signer container) | 0 s / – | not run | the signer restarts in ~0.2 s; node4 reconnects with no failed signature, no halt, no restart |
+
+48. **Soak: no growth after warm-up in 30 min.** RSS levels off at ≈ 1.2 GiB per validator under
+    5 000 items/s; fds and threads are flat; agreement held. 30 minutes cannot rule out a slow
+    leak: the owner's 24 h / 72 h soaks decide (`soak.sh` now records RSS and fds correctly).
+49. **`soak.sh` recorded 0 open fds.** The validator is non-dumpable (key custody D4), so
+    `/proc/1/fd` is unreadable from `docker exec`. Fixed: RSS and fds come from the node's own
+    `miraset_process_*` gauges; the summary fits growth over the last 80 % as the plan says.
+50. **A validator with `--remote-signer` crash-looped with a panic that hid its startup error**
+    (fixed, 972dd8c). The node opens its own signing guard as well (GuardedNetwork); a container
+    without it must refuse to start, but dropping the remote-signer client (which owns a tokio
+    runtime) on the async start path panicked ("Cannot drop a runtime in a context where blocking
+    is not allowed"), 23 restarts in a row with no readable cause. The client now shuts its
+    runtime down without blocking (`test_client_can_be_dropped_inside_an_async_runtime`). A
+    signer moved out of a validator takes a **copy** of the validator's guard made while the
+    validator is stopped (`scripts/devnet/faults/node4-signer.yml`); both then refuse re-signing.
+51. **Disk full halts safely.** The write failure triggers the safety halt (G2), the node exits
+    and is restarted; the other four keep committing. The exit code (3) is covered by the e2e
+    tests; Docker reports the code of the restarted process, not the halted one.
+52. **Clock skew within the plan's prediction.** +30 s costs the skewed validator its own leader
+    views (other validators accept up to 10 s ahead); +90 s exceeds the 60 s attestation
+    tolerance and isolates it. Neither affected agreement. NTP within a few seconds is required
+    (`docs/devnet.md`).
+
+### Report: what 8.5.3 measured (plan step 7)
+
+**Throughput and latency on this host** (one machine for five validators, so CPU is shared;
+not a per-validator ceiling): saturation ≈ 11.6k tx/s on `lan` (stress test 4); 5 000 items/s
+sustained for 30 min; receipts ≥ 1 280/s (generator limit); with BBR, 1 000 tx/s at 150 ms RTT
+and 0.5 % loss and 5 000 tx/s at 50 ms / 0.1 %. Without BBR, lossy WAN links cap throughput
+(findings 33, 46). The protocol's need (≈ 7–280 items/s on average, peaks ≈ 1–1.4k/s) is met on
+`lan` and on `wan` with BBR.
+
+**Disk model** (per validator; `B_empty` from the heartbeat idle run ≈ 130 MB/day, per-item cost
+≈ 470 B from the soak's storage slope; earlier file-size estimates gave ≈ 750 B, so read the
+table as ±50 %):
+
+| Committed items/s | GB/day | TB/year |
+|---|---|---|
+| 0 (idle, 1 block/s) | 0.13 | 0.05 |
+| 7 (month 60, 1 task/worker/epoch) | 0.4 | 0.15 |
+| 74 (month 60, 10 tasks/worker/epoch) | 3.1 | 1.1 |
+| 280 (100K workers) | 11.5 | 4.2 |
+| 1 000 (planned peak, if sustained) | 41 | 15 |
+| 5 000 (soak) | 203 | 74 |
+
+At the planned average load a validator writes about 1–12 GB/day without pruning; anything near
+the peak sustained needs retention or pruning, which is not implemented (owner decision, open
+since finding 16).
+
+**Resources per committed item** (soak, per validator): 0.15 CPU-ms, ≈ 470 B disk, ≈ 650 B P2P;
+RSS ≈ 1.2 GiB at 5 000 items/s.
+
+**Faults:** crash, hang, partition, SIGKILL, resync from genesis, leader kill, sequential
+crashes, disk full, clock skew and signer restart all kept agreement at every height with
+0 unexpected safety halts; the quorum's longest commit gap was 8.5 s, and faulted validators
+caught up within 0–7 s after recovery, on `lan` and on `wan-nojitter`.
+
+**Open (not measured here):** receipts over WAN (the generator sends them one at a time per
+node); the receipt ceiling (needs a block-contents RPC or a concurrent observer: an API change,
+owner decision); the 24 h / 72 h soaks (owner); per-validator ceilings on separate machines; a
+signer that stays down (fail closed) under load is covered by e2e tests only.

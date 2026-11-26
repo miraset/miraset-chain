@@ -135,7 +135,10 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
 - Outside the devnet, the key can live in a separate signer process instead: run
   `miraset-chain signer --genesis … --key-file … --signing-guard … --socket …` (the first start
   needs `--init-signing-guard`), then start the validator with `--remote-signer <socket>` and no
-  `--key-file`. Both must run as the same user.
+  `--key-file`. Both must run as the same user. The validator still opens its own signing guard
+  (`--signing-guard`, checked by its network layer) and the signer keeps a separate one; when an
+  existing validator moves its key to a signer, stop the validator and give the signer a copy of
+  its guard, never a new one (`scripts/devnet/faults/node4-signer.yml`, TODO 8.5.3 finding 50).
 - Each validator signs through `GuardedSigner`, the only holder of its key. It checks the signing
   guard before it signs a phase vote, and it never signs arbitrary bytes (key custody D1+D2).
   The key is still inside the validator process; a separate signer process (D3) awaits the
@@ -250,7 +253,16 @@ taken before the restore), then restart. Restoring a backup taken at the current
   `scripts/devnet/bbr.yml` for compose): CUBIC halves its rate on random loss, and at 150 ms RTT
   and 0.5 % loss the devnet committed 237 of 1 000 tx/s with CUBIC and 1 000 with BBR
   (`docs/performance-baseline.md` finding 46). Compose does not enable it by default: setting `bbr`
-  needs the module on the host (not verified what a container does without it).
+  needs the module on the host (not verified what a container does without it). The node logs a
+  warning at start when the namespace's congestion control is not BBR.
+- **Supported validator OS: Linux only (owner decision 2026-11-26).** TCP BBR is supported on
+  Linux (and FreeBSD); macOS uses CUBIC with no BBR, and Windows 11 22H2+/Server 2022+ has only
+  an experimental, non-default BBRv2 (`netsh`; not measured here). Explicit socket
+  buffer sizes would not help (the congestion window, not the buffer, is the limit under loss,
+  and fixing `SO_SNDBUF`/`SO_RCVBUF` turns off buffer autotuning on all three systems). A node
+  on another OS logs a warning at start; use it for development only. Docker Desktop runs
+  containers in a Linux VM, so `bbr.yml` applies there if that VM's kernel has `tcp_bbr`. A
+  transport that is fast without BBR (several TCP streams per validator pair) is TODO 8.4.6.
 - **Pacemaker epoch length is a genesis parameter (TODO 8.5.2 F2):** `protocol.consensus_epoch_length`,
   default 1, range 1..=10, logged at startup (`epoch_length=`). It is part of the genesis
   commitment, so validators of one chain share it, and a node refuses to start with chain data

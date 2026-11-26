@@ -10,7 +10,7 @@
 #   so +90 s should be refused as `bad_attestation`);
 # - remote signer: node4 signs through a separate signer container, which is restarted.
 # Step names follow fault_suite.sh ("recover: …nodeN…") so fault_summary.py reports catch-up.
-# Usage (repo root, devnet up): COMPOSE="docker compose -p … -f docker-compose.yml -f …" \
+# Usage (repo root, devnet up): [STEPS="skew signer"] COMPOSE="docker compose -p … -f docker-compose.yml -f …" \
 #   scripts/devnet/fault_extra.sh
 set -euo pipefail
 
@@ -20,8 +20,12 @@ CHECK="python3 $HERE/check_consensus.py"
 ALL_RPCS="http://127.0.0.1:8545,http://127.0.0.1:8546,http://127.0.0.1:8547,http://127.0.0.1:8548,http://127.0.0.1:8549"
 PROGRESS_WINDOW="${PROGRESS_WINDOW:-45}"
 DISK_MB="${DISK_MB:-1024}"
+# STEPS: which scenarios to run, any of: disk leader sequential skew signer (default all).
+STEPS="${STEPS:-disk leader sequential skew signer}"
 HALT_WAIT_SECS=180
 LEADER_WAIT_SECS=60
+
+wants() { [[ " $STEPS " == *" $1 "* ]]; }
 
 step() { printf '\n=== %s ===\n' "$*"; }
 
@@ -113,6 +117,7 @@ step "baseline: all 5 validators commit and agree"
 expect_full_recovery
 
 # Disk full first: node4 resyncs into the tmpfs from genesis, so the chain must still be small.
+if wants disk; then
 step "disk-full: node4 chain data on a ${DISK_MB} MiB tmpfs; resync from genesis"
 node4_with node4-tmpfs.yml
 expect_full_recovery
@@ -124,14 +129,18 @@ wait_for_halt "$before"
 step "recover: node4 back on its data volume (space freed)"
 node4_with
 expect_full_recovery
+fi
 
+if wants leader; then
 step "leader kill: SIGKILL node1 while it leads the current view"
 kill_when_leader 1
 expect_quorum_progress 1
 step "recover: start node1"
 $COMPOSE start node1
 expect_full_recovery
+fi
 
+if wants sequential; then
 step "sequential crashes: stop node3, start it, and stop node2 before node3 catches up"
 $COMPOSE stop node3
 expect_quorum_progress 3
@@ -141,7 +150,9 @@ expect_quorum_progress 2
 step "recover: start node2 (node3 is catching up too)"
 $COMPOSE start node2
 expect_full_recovery
+fi
 
+if wants skew; then
 for skew in +30s +90s; do
   step "skew: node4 wall clock ${skew}; P2P rejections before: $(rejections)"
   SKEW="$skew" node4_with node4-skew.yml
@@ -155,11 +166,13 @@ for skew in +30s +90s; do
   node4_with
   expect_full_recovery
 done
+fi
 
+if wants signer; then
 step "signer: node4 signs through a remote signer container"
 $COMPOSE stop node4
 SIGNER="$COMPOSE -f $HERE/faults/node4-signer.yml"
-$SIGNER create --no-deps node4-signer
+$SIGNER create node4-signer
 docker run --rm --entrypoint cp \
   -v "$(volume_of node4 /var/lib/miraset-guard)":/var/lib/miraset:ro \
   -v "$(volume_of node4-signer /var/lib/miraset-guard)":/var/lib/miraset-guard \
@@ -171,7 +184,10 @@ step "signer restart: restart node4-signer under load"
 before="$(restarts node4)"
 $SIGNER restart node4-signer
 expect_quorum_progress 4
+sleep 10
 echo "node4 restarts during the signer restart: $(( $(restarts node4) - before ))"
+echo "node4 log lines about the signer or a halt (this container is replaced below):"
+$COMPOSE logs --no-color --since 60s node4 2>/dev/null | grep -iE 'signer|SAFETY HALT|sign' | tail -8 || true
 step "recover: node4 signs again through the restarted signer"
 expect_full_recovery
 step "signer: node4 back to its local key"
@@ -181,6 +197,7 @@ node4_with
 docker volume ls -q | grep -E 'node4-signer(-guard)?$' | xargs -r docker volume rm >/dev/null
 expect_full_recovery
 
+fi
 step "no safety halts except the deliberate disk-full one"
 halts="$($COMPOSE logs --no-color node0 node1 node2 node3 2>/dev/null | grep -c 'SAFETY HALT' || true)"
 echo "SAFETY HALT lines on node0..node3: $halts"
