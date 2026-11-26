@@ -46,6 +46,9 @@ pub struct LoadConfig {
     pub rate: f64,
     /// Fraction of offered items that are receipts.
     pub receipt_share: f64,
+    /// Receipt streams per node, each with one request in flight. Over WAN one stream sends at
+    /// most one receipt per round trip, so several streams are needed to offer more.
+    pub receipt_streams_per_node: usize,
     pub duration: Duration,
     /// Initial part of `duration` excluded from the report.
     pub warmup: Duration,
@@ -86,6 +89,9 @@ impl LoadConfig {
         if self.senders == 0 {
             return invalid("senders must be at least 1");
         }
+        if !(1..=MAX_RECEIPT_STREAMS_PER_NODE).contains(&self.receipt_streams_per_node) {
+            return invalid("receipt streams per node must be within 1..=64");
+        }
         if !(self.rate.is_finite() && self.rate > 0.0) {
             return invalid("rate must be a positive number");
         }
@@ -109,9 +115,21 @@ impl LoadConfig {
         (per_sender > 0.0).then(|| Duration::from_secs_f64(1.0 / per_sender))
     }
 
-    /// Receipts per second of one stream (one stream per node).
+    /// Receipt streams in total (bounded by `validate`).
+    fn receipt_streams(&self) -> usize {
+        self.rpc_urls
+            .len()
+            .saturating_mul(self.receipt_streams_per_node)
+    }
+
+    /// The node receipt stream `index` sends to: streams go round the nodes.
+    fn receipt_stream_node(&self, index: usize) -> &str {
+        &self.rpc_urls[index % self.rpc_urls.len()]
+    }
+
+    /// Receipts per second of one stream.
     fn receipts_per_stream(&self) -> f64 {
-        self.rate * self.receipt_share / self.rpc_urls.len() as f64
+        self.rate * self.receipt_share / self.receipt_streams() as f64
     }
 
     /// Client accounts per receipt stream, used in turn: at most
@@ -232,7 +250,7 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
         end,
     };
     let receipt_streams = if config.receipt_interval().is_some() {
-        config.rpc_urls.len()
+        config.receipt_streams()
     } else {
         0
     };
@@ -364,10 +382,13 @@ fn stream_clients(clients: &[String], per_stream: usize, index: usize) -> Vec<St
     chunk.to_vec()
 }
 
+/// Most receipt streams per node: each registers a worker and funds its own clients.
+const MAX_RECEIPT_STREAMS_PER_NODE: usize = 64;
+
 /// Highest rate of receipts one generated client pays for (see `LoadConfig::clients_per_stream`).
 const RECEIPTS_PER_CLIENT_PER_SEC: f64 = 32.0;
 
-/// Owners and the price for receipt streams: one worker per node, funded with the minimum
+/// Owners and the price for receipt streams: one worker per stream, funded with the minimum
 /// bond and registered before load starts (TODO 8.5.1).
 struct ReceiptWorkers {
     owners: Vec<SigningKey>,
@@ -386,7 +407,7 @@ async fn prepare_receipt_workers(
         return Ok(None);
     }
     let params = driver::protocol_params(client, observer_url).await?;
-    let owners: Vec<SigningKey> = (0..config.rpc_urls.len())
+    let owners: Vec<SigningKey> = (0..config.receipt_streams())
         .map(|i| workload::derive_key(config.run_id, "worker", i))
         .collect();
     let addresses: Vec<String> = owners.iter().map(workload::address).collect();
@@ -415,7 +436,7 @@ async fn prepare_receipt_workers(
     let Some(coordinator) = &config.coordinator else {
         return Err(LoadError::Config("receipts need a genesis coordinator key"));
     };
-    let client_keys: Vec<SigningKey> = (0..config.rpc_urls.len() * config.clients_per_stream())
+    let client_keys: Vec<SigningKey> = (0..config.receipt_streams() * config.clients_per_stream())
         .map(|i| workload::derive_key(config.run_id, "client", i))
         .collect();
     let clients: Vec<String> = client_keys.iter().map(workload::address).collect();
@@ -484,9 +505,9 @@ fn spawn_generators(
         .zip(workers)
         .zip(config.coordinator.clone());
     if let Some(((interval, workers), coordinator)) = receipts {
-        for (index, node_url) in config.rpc_urls.iter().enumerate() {
+        for index in 0..config.receipt_streams() {
             let generator = Generator {
-                node_url: node_url.clone(),
+                node_url: config.receipt_stream_node(index).to_string(),
                 chain_url: config.rpc_urls[0].clone(),
                 interval,
                 end,
@@ -531,6 +552,7 @@ mod tests {
             senders: 4,
             rate: 100.0,
             receipt_share: 0.2,
+            receipt_streams_per_node: 1,
             duration: Duration::from_secs(10),
             warmup: Duration::from_secs(2),
             drain_timeout: Duration::from_secs(5),
@@ -579,6 +601,42 @@ mod tests {
         // 80 transfers/s over 4 senders = 20/s each; 20 receipts/s over 2 nodes = 10/s each.
         assert_eq!(c.transfer_interval(), Some(Duration::from_millis(50)));
         assert_eq!(c.receipt_interval(), Some(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn test_receipt_streams_per_node_split_the_receipt_rate() {
+        let c = LoadConfig {
+            receipt_streams_per_node: 4,
+            ..config()
+        };
+        assert!(c.validate().is_ok());
+        // 20 receipts/s over 2 nodes x 4 streams = 2.5/s each.
+        assert_eq!(c.receipt_streams(), 8);
+        assert_eq!(c.receipt_interval(), Some(Duration::from_millis(400)));
+        // Streams go round the nodes, and every stream has its own chunk of clients.
+        let nodes: Vec<&str> = (0..4).map(|i| c.receipt_stream_node(i)).collect();
+        assert_eq!(
+            nodes,
+            ["http://a:1", "http://b:1", "http://a:1", "http://b:1"]
+        );
+        let per = c.clients_per_stream();
+        let clients: Vec<String> = (0..c.receipt_streams() * per)
+            .map(|i| format!("c{i}"))
+            .collect();
+        assert_eq!(
+            stream_clients(&clients, per, 7),
+            vec![format!("c{}", 7 * per)]
+        );
+        let too_many = LoadConfig {
+            receipt_streams_per_node: MAX_RECEIPT_STREAMS_PER_NODE + 1,
+            ..config()
+        };
+        assert!(too_many.validate().is_err());
+        let none = LoadConfig {
+            receipt_streams_per_node: 0,
+            ..config()
+        };
+        assert!(none.validate().is_err());
     }
 
     #[test]

@@ -278,6 +278,9 @@ struct LoadgenArgs {
     /// Fraction of offered items that are compute receipts
     #[arg(long, default_value_t = 0.15)]
     receipt_share: f64,
+    /// Receipt streams per node, each with one request in flight (raise it over WAN)
+    #[arg(long, default_value_t = 1)]
+    receipt_streams_per_node: usize,
     #[arg(long, default_value_t = 60)]
     duration_secs: u64,
     /// Initial seconds of the run excluded from the report
@@ -465,6 +468,7 @@ async fn run_loadgen(args: &LoadgenArgs) -> CliResult {
         senders: args.senders,
         rate: args.rate,
         receipt_share: args.receipt_share,
+        receipt_streams_per_node: args.receipt_streams_per_node,
         duration: Duration::from_secs(args.duration_secs),
         warmup: Duration::from_secs(args.warmup_secs),
         drain_timeout: Duration::from_secs(args.drain_timeout_secs),

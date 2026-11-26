@@ -4,7 +4,7 @@
 # one loadgen per rate). Per rate: Prometheus over the last 90 s of load. At the end, with shaping
 # cleared: agreement at every height, node logs, and counts of view timeouts and sync-server
 # blacklistings (`BlacklistSyncServer`, vendored patch #17) per node.
-# Usage: [NODE_ARGS="--flag=v ..."] [EXTRA_COMPOSE=file.yml] [RECEIPT_SHARE=0.9] scripts/devnet/wan_load.sh OUT_DIR PROFILE "RATES"   (repo root)
+# Usage: [NODE_ARGS="--flag=v ..."] [EXTRA_COMPOSE=file.yml] [RECEIPT_SHARE=0.9] [RECEIPT_STREAMS=8] scripts/devnet/wan_load.sh OUT_DIR PROFILE "RATES"   (repo root)
 # NODE_ARGS are appended to every validator's command line (stress-override.yml); a rate of 0 is
 # an idle step (no loadgen, same measurement window).
 #   e.g. scripts/devnet/wan_load.sh ../runs/wan wan "1000 2500 5000 10000"
@@ -33,10 +33,14 @@ C="docker compose -p miraset-measure -f docker-compose.yml -f $OVERRIDE${EXTRA_C
 export COMPOSE="$C"
 LOAD_SECS=150 WARMUP_SECS=20 WINDOW_END_SECS=120 SENDERS=256
 # RECEIPT_SHARE: fraction of the offered rate sent as compute receipts (default 0, transfers only).
-# Receipts go out one stream per node, one request at a time, so on a shaped link the load
-# generator itself caps them at about 5 / (2 × egress delay) per second.
-RECEIPT_SHARE="${RECEIPT_SHARE:-0}" RECEIPT_ARGS=""
-awk -v s="$RECEIPT_SHARE" 'BEGIN { exit !(s + 0 > 0) }' && RECEIPT_ARGS="--coordinator-key /keys/coordinator/coordinator.key"
+# Each receipt stream has one request in flight, so on a shaped link the load generator caps
+# receipts at about 5 × RECEIPT_STREAMS / (2 × egress delay) per second.
+# RECEIPT_STREAMS: receipt streams per node (default 1).
+RECEIPT_SHARE="${RECEIPT_SHARE:-0}" RECEIPT_STREAMS="${RECEIPT_STREAMS:-1}" RECEIPT_ARGS=""
+[[ "$RECEIPT_STREAMS" =~ ^[1-9][0-9]?$ ]] && (( RECEIPT_STREAMS <= 64 )) \
+  || { echo "RECEIPT_STREAMS must be within 1..=64" >&2; exit 2; }
+awk -v s="$RECEIPT_SHARE" 'BEGIN { exit !(s + 0 > 0) }' \
+  && RECEIPT_ARGS="--coordinator-key /keys/coordinator/coordinator.key --receipt-streams-per-node $RECEIPT_STREAMS"
 RPCS="http://127.0.0.1:8545,http://127.0.0.1:8546,http://127.0.0.1:8547,http://127.0.0.1:8548,http://127.0.0.1:8549"
 log() { echo "[$(date -u +%T)] $*" | tee -a "$R/run.log"; }
 

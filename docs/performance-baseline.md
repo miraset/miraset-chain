@@ -18,7 +18,7 @@ owner (2026-11-10); `soak.sh` has not been run end to end yet.
 |---|---|
 | Item mix | transfers and coordinator-signed compute receipts; `--receipt-share` (default 0.15, close to the block caps of 100 transfers and 20 receipts) |
 | Senders | `--senders` throwaway Ed25519 accounts (default 32), funded from the faucet before the run; each sends transfers to the next one |
-| Receipts | one stream per node; each receipt debits a sender as client (cost 1), credits a per-stream worker (reward 1), 100 tokens |
+| Receipts | `--receipt-streams-per-node` streams per node (default 1); each receipt debits a sender as client (cost 1), credits a per-stream worker (reward 1), 100 tokens |
 | Placement | each sender and each receipt stream is pinned to one node. Nodes do not gossip mempools, so an item is proposed only when its node leads a view |
 | Rate | `--rate` items/s across all nodes, split evenly over generators; each generator keeps one request in flight |
 | Fee | 10 on every transfer (no fee competition) |
@@ -881,7 +881,30 @@ crashes, disk full, clock skew and signer restart all kept agreement at every he
 0 unexpected safety halts; the quorum's longest commit gap was 8.5 s, and faulted validators
 caught up within 0–7 s after recovery, on `lan` and on `wan-nojitter`.
 
-**Open (not measured here):** receipts over WAN (the generator sends them one at a time per
-node); the receipt ceiling (needs a block-contents RPC or a concurrent observer: an API change,
+**Open (not measured here):** the receipt ceiling (needs a block-contents RPC or a concurrent observer: an API change,
 owner decision); the 24 h / 72 h soaks (owner); per-validator ceilings on separate machines; a
 signer that stays down (fail closed) under load is covered by e2e tests only.
+
+## Compute receipts over WAN (2026-11-26)
+
+Receipts only (`RECEIPT_SHARE=1`), `wan-nojitter` (50 ms RTT, 0.1 % loss) with BBR
+(`EXTRA_COMPOSE=scripts/devnet/bbr.yml`), 8 receipt streams per node (`RECEIPT_STREAMS=8`, new
+`--receipt-streams-per-node`), one run per rate, image at 4fe47ea plus the loadgen change. Raw
+output in `../runs/receipts-wan-20261126`.
+
+| Offered | Committed | Refused / lost | Latency p50 / p99 | Observer round mean / max | View timeouts | CPU per validator |
+|---|---|---|---|---|---|---|
+| 500/s | **500/s** (65 000 of 65 000) | 0 / 0 | 5.6 s / 8.9 s | 1.7 s / 2.1 s | 0 | 0.15 cores |
+| 1 000/s | **1 000/s** (130 000 of 130 000) | 0 / 0 | 6.3 s / 13.4 s | 5.3 s / 7.3 s | 0 | 0.26 cores |
+
+Blocks every 0.99 s (max gap 2.4 s), 500 and 1 000 receipts per block, nothing pending at the
+end, agreement at every height (438), no sync-server blacklisting.
+
+53. **Receipts commit in full over WAN at the planned peak (1 000/s).** Before, the generator
+    sent one receipt per node at a time, which capped it at about 5 / (2 × egress delay) per
+    second on a shaped link; with 8 streams per node that cap is about 8× higher. The latency
+    column is an upper bound: the observer confirms each receipt with its own read of the
+    observer node over the same shaped link, and a read round took 1.7–5.3 s on average, so
+    confirmation lags commit by up to one round (the report carries the round length). The
+    receipt ceiling over WAN is not measured here: it needs the block-contents RPC or concurrent
+    observer that is already an open owner decision.
