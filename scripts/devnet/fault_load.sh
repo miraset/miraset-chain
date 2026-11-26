@@ -68,15 +68,18 @@ for _ in $(seq 1 300); do grep -q "senders funded" "$R/load.log" 2>/dev/null && 
 grep -q "senders funded" "$R/load.log" || { log "funding not confirmed; stopping"; kill $pid 2>/dev/null; $C --profile observe down -v >/dev/null 2>&1; exit 1; }
 log "load running; fault suite starts in 30 s"
 sleep 30
-( "$HERE/$SUITE" 2>&1; rc=$?; echo "$(date +%s.%N | cut -c1-14) suite exit $rc" >> "$R/suite-exit" ) \
-  | while IFS= read -r line; do echo "$(date +%s.%N | cut -c1-14) $line"; done > "$R/faults.log" &
+# The suite runs as its own background process (so $! is its PID); a process substitution
+# timestamps its output.
+"$HERE/$SUITE" > >(while IFS= read -r line; do echo "$(date +%s.%N | cut -c1-14) $line"; done > "$R/faults.log") 2>&1 &
 suite_pid=$!
 cap=""
 if (( MAX_DATA_MB > 0 )); then
-  ( while kill -0 $suite_pid 2>/dev/null; do # stop once every validator's chain DB reached the cap
+  # Watch for as long as the suite or the load runs. redb grows its file in steps (hundreds of
+  # MiB), so the size can overshoot the cap by up to one step.
+  ( while kill -0 $suite_pid 2>/dev/null || kill -0 $pid 2>/dev/null; do
       full=0
       for p in 8545 8546 8547 8548 8549; do
-        bytes="$(curl -fsS --max-time 2 "http://127.0.0.1:$p/metrics" 2>/dev/null | awk '$1 == "miraset_storage_bytes" {print int($2)}')"
+        bytes="$(curl -fsS --max-time 2 "http://127.0.0.1:$p/metrics" 2>/dev/null | awk '$1 == "miraset_storage_bytes{file=\"chain_db\"}" {print int($2)}')"
         (( ${bytes:-0} >= MAX_DATA_MB * 1048576 )) && full=$((full + 1))
       done
       if (( full == 5 )); then
@@ -86,14 +89,14 @@ if (( MAX_DATA_MB > 0 )); then
         docker ps -q --filter name=miraset-measure-loadgen-run | xargs -r docker rm -f >/dev/null
         break
       fi
-      sleep 5
+      sleep 2
     done ) & cap=$!
 fi
-wait $suite_pid
-kill $cap 2>/dev/null
-suite="$(awk '{print $4}' "$R/suite-exit" 2>/dev/null || echo "killed")"
+wait $suite_pid; suite=$?  # 143 when the disk cap stopped it
+sleep 1  # let the timestamping reader flush faults.log
 log "$SUITE exit $suite ($(grep -c '^[0-9.]* === ' "$R/faults.log") steps)"
 wait $pid; log "loadgen exit $?"
+[[ -z "$cap" ]] || kill $cap 2>/dev/null
 
 kill $heights $watcher 2>/dev/null
 "$HERE/netem.sh" lan >/dev/null

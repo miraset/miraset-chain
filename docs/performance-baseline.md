@@ -810,7 +810,8 @@ saturation; transfers + 15 % receipts), resources from Prometheus:
 | P2P per validator | 3.2 MB/s (in + out) → **≈ 650 B per committed item** |
 
 **Extra faults under load (plan §4.3, step 5).** `SUITE=fault_extra.sh fault_load.sh` at
-1 000 tx/s with `MAX_DATA_MB=1024` (stop once every chain DB reaches 1 GiB; not reached), on
+1 000 tx/s (≈ 0.4 GB of chain data per validator in 15 min; the `MAX_DATA_MB` disk cap was
+not working in these runs — fixed after review, see the TODO entry), on
 `lan` and on `wan-nojitter` with BBR. "Gap" is the longest time the highest validator did not
 commit during the step (heights sampled every 2 s, so ±2 s); "caught" is the time until the
 faulted validator is within 3 blocks.

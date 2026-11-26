@@ -110,7 +110,9 @@ wait_for_halt() { # $1 = restart count before the fault; wait for a restart of n
   return 1
 }
 
-docker build -q -t miraset-chain:faketime -f "$HERE/faults/faketime.Dockerfile" "$HERE/faults" >/dev/null
+if wants skew; then
+  docker build -q -t miraset-chain:faketime -f "$HERE/faults/faketime.Dockerfile" "$HERE/faults" >/dev/null
+fi
 GENESIS="$($COMPOSE exec -T node0 cat /devnet/genesis.json)"
 
 step "baseline: all 5 validators commit and agree"
@@ -192,9 +194,17 @@ step "recover: node4 signs again through the restarted signer"
 expect_full_recovery
 step "signer: node4 back to its local key"
 $COMPOSE stop node4
+$SIGNER stop node4-signer
+# The signer's guard records every vote it signed, a superset of what node4's network layer saw
+# (a vote signed but never sent is only there), so it goes back over node4's guard.
+signer_volumes="$(volume_of node4-signer /var/lib/miraset-guard) $(volume_of node4-signer /keys/node4)"
+docker run --rm --entrypoint cp \
+  -v "$(volume_of node4-signer /var/lib/miraset-guard)":/var/lib/miraset:ro \
+  -v "$(volume_of node4 /var/lib/miraset-guard)":/var/lib/miraset-guard \
+  miraset-chain:devnet -p /var/lib/miraset/signing-guard.redb /var/lib/miraset-guard/signing-guard.redb
 $SIGNER rm -sf node4-signer
 node4_with
-docker volume ls -q | grep -E 'node4-signer(-guard)?$' | xargs -r docker volume rm >/dev/null
+docker volume rm $signer_volumes >/dev/null
 expect_full_recovery
 
 fi
