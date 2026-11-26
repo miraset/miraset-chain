@@ -13,8 +13,7 @@ Install a Rust toolchain supporting edition 2024, then:
 ```sh
 cargo build
 cargo test
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+scripts/lint.sh   # rustfmt + clippy, the single lint gate
 ```
 
 Run it (`miraset-chain` with no arguments prints help):

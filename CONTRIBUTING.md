@@ -24,8 +24,7 @@ Code Review approvals are mandatory for high-risk changes.
 ```sh
 cargo build
 cargo test
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+scripts/lint.sh   # rustfmt + clippy, the single lint gate
 ```
 
 After creating an approved workspace, apply `--workspace` to build/test/clippy.

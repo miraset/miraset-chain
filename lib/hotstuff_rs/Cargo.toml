@@ -27,3 +27,11 @@ typed-builder = "0.16.2"
 [lints.rust]
 dead_code = "allow"
 mismatched_lifetime_syntaxes = "allow"
+
+# MIRASET PATCH #6: upstream code predates current clippy. Style-only groups are
+# allowed so the repository lint gate (scripts/lint.sh) still denies correctness,
+# suspicious and every rustc warning here.
+[lints.clippy]
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }
+perf = { level = "allow", priority = -1 }

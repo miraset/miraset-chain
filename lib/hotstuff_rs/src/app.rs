@@ -74,7 +74,7 @@ use crate::{
 /// method bodies depend on and **only on** the information that is available through the public methods
 /// of their request type. In particular, this means not reading the block tree through a
 /// `BlockTreeSnapshot`, but reading it only through [`AppBlockTreeView`].
-
+///
 /// # Timing requirements
 ///
 /// HotStuff-rs calls `produce_block` when a replica has to produce a block, and calls `validate_block`
