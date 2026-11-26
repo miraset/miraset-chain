@@ -1,0 +1,10 @@
+# Clock-skew fault (TODO 8.5.3, measurement plan §4.3): node4's wall clock runs SKEW ahead
+# (libfaketime, e.g. SKEW=+30s); monotonic time is not faked, so view timers are unaffected.
+# Used by scripts/devnet/fault_extra.sh on top of docker-compose.yml + stress-override.yml.
+services:
+  node4:
+    image: miraset-chain:faketime
+    environment:
+      LD_PRELOAD: /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+      FAKETIME: "${SKEW:-+30s}"
+      FAKETIME_DONT_FAKE_MONOTONIC: "1"

@@ -1,0 +1,8 @@
+# Disk-full fault (TODO 8.5.3, measurement plan §4.3): node4 keeps its chain data on a tmpfs of
+# DISK_MB MiB instead of its volume, so the fault script can fill it. A tmpfs is empty again
+# after every container restart, so a restarted node4 resyncs from genesis; recovery puts node4
+# back on its own data volume (as an operator would move it to a larger disk).
+services:
+  node4:
+    volumes: !override [devnet-config:/devnet:ro, node4-key:/var/lib/miraset-key:ro, node4-guard:/var/lib/miraset-guard]
+    tmpfs: ["/var/lib/miraset:size=${DISK_MB:-1024}m,uid=10001,gid=10001,mode=0700"]

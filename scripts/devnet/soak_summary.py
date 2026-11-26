@@ -3,7 +3,7 @@
 
 Per validator: resident memory at the start and end of the steady phase and its least-squares
 growth rate, file descriptor range, chain data growth rate, height progress and restarts. The
-first 10% of samples are treated as warm-up and excluded from growth rates.
+first 20% of samples are treated as warm-up (the plan fits the last 80%) and excluded from growth rates.
 
 Usage: scripts/devnet/soak_summary.py <soak-dir>
 Standard library only.
@@ -44,7 +44,7 @@ def fmt(value: float | None, scale: float = 1.0, digits: int = 1) -> str:
 
 
 def node_row(node: str, rows: list[dict]) -> list[str]:
-    steady = rows[len(rows) // 10:] or rows
+    steady = rows[len(rows) // 5:] or rows
     rss = column(steady, "rss_bytes")
     data = column(steady, "data_bytes")
     fds = [v for _, v in column(rows, "fds")]

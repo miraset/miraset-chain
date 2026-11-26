@@ -46,13 +46,16 @@ mkdir -p "$out"
 fund="$(python3 -c "import math; print(math.ceil($rate * $secs / $senders) * $ITEM_BUDGET + 1000)")"
 
 sample() { # one CSV row per validator
-  local ts node cid rss fds data height restarts
+  local ts node cid metrics rss fds data height restarts
   ts="$(date -u +%s)"
   for i in 0 1 2 3 4; do
     node="node$i"
     cid="$($COMPOSE ps -q "$node" 2>/dev/null || true)"
-    rss="$(docker exec "$cid" sh -c "awk '/^VmRSS/ {print \$2 * 1024}' /proc/1/status" 2>/dev/null || echo)"
-    fds="$(docker exec "$cid" sh -c 'ls /proc/1/fd | wc -l' 2>/dev/null || echo)"
+    # The node is non-dumpable (key custody D4), so /proc/1/fd is unreadable from `docker exec`;
+    # read its own process gauges instead.
+    metrics="$(curl -fsS --max-time 2 "http://127.0.0.1:$((8545 + i))/metrics" 2>/dev/null || true)"
+    rss="$(awk '$1 == "miraset_process_resident_bytes" {print $2}' <<<"$metrics")"
+    fds="$(awk '$1 == "miraset_process_open_fds" {print $2}' <<<"$metrics")"
     data="$(docker exec "$cid" du -sb /var/lib/miraset 2>/dev/null | cut -f1 || echo)"
     height="$(curl -fsS --max-time 2 "http://127.0.0.1:$((8545 + i))/v1/blocks/latest" 2>/dev/null \
       | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"].get("height") or "")' 2>/dev/null || echo)"
@@ -104,7 +107,10 @@ sample >>"$out/samples.csv"
 consensus_status=0
 python3 "$HERE/check_consensus.py" --rpc "$ALL_RPCS" --min-reachable 5 >"$out/consensus.txt" 2>&1 \
   || consensus_status=$?
-halts="$($COMPOSE logs --no-color node0 node1 node2 node3 node4 2>/dev/null | grep -ci 'safety halt' || true)"
+for i in 0 1 2 3 4; do # per-node logs next to the report (measurement plan §5)
+  $COMPOSE logs --no-color --timestamps "node$i" >"$out/node$i.log" 2>&1 || true
+done
+halts="$(cat "$out"/node[0-4].log | grep -ci 'safety halt' || true)"
 echo "safety halt log lines: $halts" >>"$out/consensus.txt"
 
 python3 "$HERE/soak_summary.py" "$out" | tee "$out/summary.md"

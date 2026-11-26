@@ -1,0 +1,19 @@
+# Remote-signer fault (TODO 8.5.3, measurement plan §4.3): node4 holds no key and signs through
+# a `miraset-chain signer` process in its own container (key custody D3), which owns node4's key.
+# Each side keeps its own signing guard: the node's GuardedNetwork still checks node4-guard, the
+# signer checks node4-signer-guard, which fault_extra.sh copies from node4-guard while node4 is
+# stopped (same vote history; never start from an empty guard). They share only the socket, on
+# a volume mounted at /keys/node4 (a directory the image gives to the miraset user, mode 0700).
+services:
+  node4-signer:
+    image: miraset-chain:devnet
+    command: [signer, --genesis=/devnet/genesis.json, --key-file=/var/lib/miraset-key/node4.key, --signing-guard=/var/lib/miraset-guard/signing-guard.redb, --socket=/keys/node4/signer.sock]
+    volumes: [devnet-config:/devnet:ro, node4-key:/var/lib/miraset-key:ro, node4-signer-guard:/var/lib/miraset-guard, node4-signer:/keys/node4]
+    network_mode: none
+    restart: on-failure
+  node4:
+    command: [start, --remote-signer=/keys/node4/signer.sock, --genesis=/devnet/genesis.json, --data-dir=/var/lib/miraset, --signing-guard=/var/lib/miraset-guard/signing-guard.redb, --p2p-addr=0.0.0.0:9948, --rpc-addr=0.0.0.0:8545, --rpc-submit-rate=100000, --rpc-submit-burst=100000, --min-block-interval-ms=1000]
+    volumes: !override [devnet-config:/devnet:ro, node4-data:/var/lib/miraset, node4-guard:/var/lib/miraset-guard, node4-signer:/keys/node4]
+volumes:
+  node4-signer:
+  node4-signer-guard:

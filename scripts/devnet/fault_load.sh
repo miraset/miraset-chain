@@ -7,7 +7,8 @@
 # loses its qdisc, so a watcher re-applies the profile to any running node without it. At the end:
 # loadgen accounting (load.json: committed, pending at end = items lost), agreement at every
 # height with shaping cleared, logs, and a scan for safety halts.
-# Usage: [PROGRESS_WINDOW=s] [LOAD_SECS=s] scripts/devnet/fault_load.sh OUT_DIR PROFILE RATE  (repo root)
+# Usage: [PROGRESS_WINDOW=s] [LOAD_SECS=s] [SUITE=fault_extra.sh] [EXTRA_COMPOSE=file.yml] [MAX_DATA_MB=1024] scripts/devnet/fault_load.sh OUT_DIR PROFILE RATE
+#   (repo root; SUITE picks the fault script in scripts/devnet, default fault_suite.sh)
 #   e.g. scripts/devnet/fault_load.sh ../runs/faults-lan lan 5000
 # The plan's rate is half of the measured saturation (LAN ≈ 11.6k tx/s, wan-nojitter ≈ 4.4k tx/s).
 # Takes about LOAD_SECS (default 1500 s) plus funding. Raw outputs belong outside the repository.
@@ -16,8 +17,11 @@ R="$(mkdir -p "$1" && cd "$1" && pwd)"
 PROFILE="${2:?profile: a netem.sh profile (lan, wan, wan-far, wan-nojitter, wan-far-nojitter, wan-noloss)}"
 RATE="${3:?offered rate in tx/s}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOAD_SECS="${LOAD_SECS:-1500}" SENDERS=256
-C="docker compose -p miraset-measure -f docker-compose.yml -f scripts/devnet/stress-override.yml"
+LOAD_SECS="${LOAD_SECS:-1500}" SENDERS=256 SUITE="${SUITE:-fault_suite.sh}"
+# MAX_DATA_MB: stop the suite and the load once every validator's chain DB reaches this size (0 = off).
+MAX_DATA_MB="${MAX_DATA_MB:-0}"
+# EXTRA_COMPOSE: one more compose file layered last (e.g. scripts/devnet/bbr.yml).
+C="docker compose -p miraset-measure -f docker-compose.yml -f scripts/devnet/stress-override.yml${EXTRA_COMPOSE:+ -f $EXTRA_COMPOSE}"
 export COMPOSE="$C"
 RPCS="http://127.0.0.1:8545,http://127.0.0.1:8546,http://127.0.0.1:8547,http://127.0.0.1:8548,http://127.0.0.1:8549"
 log() { echo "[$(date -u +%T)] $*" | tee -a "$R/run.log"; }
@@ -51,6 +55,8 @@ fi
 trap 'kill $heights $watcher 2>/dev/null; "$HERE/netem.sh" lan >/dev/null 2>&1' EXIT
 trap 'echo "interrupted; stopping the devnet" >&2; $C --profile observe down -v >/dev/null 2>&1; exit 130' INT TERM
 
+kill_tree() { local child; for child in $(pgrep -P "$1"); do kill_tree "$child"; done; kill -TERM "$1" 2>/dev/null; }
+
 fund=$(( RATE * LOAD_SECS / SENDERS * 22 + 1000 ))
 log "funding $SENDERS senders"
 $C run --rm -T loadgen loadgen --rpc http://node0:8545 --rpc http://node1:8545 --rpc http://node2:8545 --rpc http://node3:8545 --rpc http://node4:8545 \
@@ -62,9 +68,31 @@ for _ in $(seq 1 300); do grep -q "senders funded" "$R/load.log" 2>/dev/null && 
 grep -q "senders funded" "$R/load.log" || { log "funding not confirmed; stopping"; kill $pid 2>/dev/null; $C --profile observe down -v >/dev/null 2>&1; exit 1; }
 log "load running; fault suite starts in 30 s"
 sleep 30
-"$HERE/fault_suite.sh" 2>&1 | while IFS= read -r line; do echo "$(date +%s.%N | cut -c1-14) $line"; done > "$R/faults.log"
-suite=${PIPESTATUS[0]}
-log "fault suite exit $suite ($(grep -c '^[0-9.]* === ' "$R/faults.log") steps)"
+( "$HERE/$SUITE" 2>&1; rc=$?; echo "$(date +%s.%N | cut -c1-14) suite exit $rc" >> "$R/suite-exit" ) \
+  | while IFS= read -r line; do echo "$(date +%s.%N | cut -c1-14) $line"; done > "$R/faults.log" &
+suite_pid=$!
+cap=""
+if (( MAX_DATA_MB > 0 )); then
+  ( while kill -0 $suite_pid 2>/dev/null; do # stop once every validator's chain DB reached the cap
+      full=0
+      for p in 8545 8546 8547 8548 8549; do
+        bytes="$(curl -fsS --max-time 2 "http://127.0.0.1:$p/metrics" 2>/dev/null | awk '$1 == "miraset_storage_bytes" {print int($2)}')"
+        (( ${bytes:-0} >= MAX_DATA_MB * 1048576 )) && full=$((full + 1))
+      done
+      if (( full == 5 )); then
+        log "disk cap reached: every chain DB >= $MAX_DATA_MB MiB; stopping the suite and the load"
+        touch "$R/disk-cap-reached"
+        kill_tree $suite_pid; kill $pid 2>/dev/null
+        docker ps -q --filter name=miraset-measure-loadgen-run | xargs -r docker rm -f >/dev/null
+        break
+      fi
+      sleep 5
+    done ) & cap=$!
+fi
+wait $suite_pid
+kill $cap 2>/dev/null
+suite="$(awk '{print $4}' "$R/suite-exit" 2>/dev/null || echo "killed")"
+log "$SUITE exit $suite ($(grep -c '^[0-9.]* === ' "$R/faults.log") steps)"
 wait $pid; log "loadgen exit $?"
 
 kill $heights $watcher 2>/dev/null
@@ -74,5 +102,5 @@ log "agreement exit $?"
 for n in 0 1 2 3 4; do docker logs "miraset-measure-node$n-1" > "$R/node$n.log" 2>&1; done
 log "safety halts: $(cat "$R"/node*.log | grep -ci 'safety halt')"
 python3 -I "$HERE/fault_summary.py" "$R" | tee "$R/summary.txt"
-$C --profile observe down -v >/dev/null 2>&1
+$C --profile observe down -v --remove-orphans >/dev/null 2>&1
 log done

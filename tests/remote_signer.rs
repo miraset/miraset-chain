@@ -252,6 +252,21 @@ fn test_connect_rejects_wrong_pin_and_missing_socket() {
     assert!(RemoteSigner::connect(Path::new("/nonexistent/signer.sock"), &expect()).is_err());
 }
 
+/// `start` connects on a blocking thread but may drop the client on its async runtime when a
+/// later startup step fails (TODO 8.5.3: a missing node-side guard). The drop must not panic,
+/// which would hide that error behind "Cannot drop a runtime in a context where blocking is not
+/// allowed" and crash-loop the validator.
+#[test]
+fn test_client_can_be_dropped_inside_an_async_runtime() {
+    let server = Server::start();
+    let client = server.client();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async move { drop(client) });
+}
+
 /// The validator holds no key: it signs every message through the remote signer and finalizes.
 #[test]
 fn test_validator_with_remote_signer_finalizes_blocks() {

@@ -43,8 +43,20 @@ pub struct RemoteSignerExpectation {
 }
 
 struct Connection {
-    runtime: Runtime,
+    /// Always `Some` until drop; taken there so it can be shut down without blocking.
+    runtime: Option<Runtime>,
     client: ValidatorSignerClient<Channel>,
+}
+
+impl Drop for Connection {
+    /// Dropping a `Runtime` blocks, which panics inside an async context. `start` may drop the
+    /// client on its async runtime when a later startup step fails, and that panic would hide
+    /// the startup error (TODO 8.5.3), so shut the runtime down without waiting.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 pub struct RemoteSigner {
@@ -83,7 +95,10 @@ impl RemoteSigner {
         Ok(Self {
             socket: socket.to_path_buf(),
             public_key,
-            connection: Mutex::new(Connection { runtime, client }),
+            connection: Mutex::new(Connection {
+                runtime: Some(runtime),
+                client,
+            }),
         })
     }
 
@@ -93,6 +108,9 @@ impl RemoteSigner {
             .lock()
             .map_err(|_| SignError::Failed("signer client lock poisoned".into()))?;
         let Connection { runtime, client } = &mut *connection;
+        let runtime = runtime
+            .as_ref()
+            .ok_or_else(|| SignError::Failed("signer client runtime is shut down".into()))?;
         runtime
             .block_on(client.sign(to_wire(request)))
             .map(tonic::Response::into_inner)
