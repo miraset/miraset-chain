@@ -4,7 +4,7 @@
 
 ### Title
 
-**[BE] AiFinPay webhook → inference credits on MSR-C + entitlement outbox**
+**[BE] AiFinPay `receipt.settled` + receipt JWT → inference credits on MSR-C + entitlement outbox**
 
 ### Component / Area
 
@@ -29,10 +29,10 @@
 
 ### Requirements
 
-* `POST /webhooks/aifinpay`: HMAC SHA-256 по raw body, replay window, dedup за `event_id` (unique constraint).
+* `POST /webhooks/aifinpay`: заголовки `x-aifinpay-event`, `x-aifinpay-event-id`, `x-aifinpay-timestamp`, `x-aifinpay-signature: t=<ts>,v1=<hex>`; HMAC SHA-256 над `"${t}.${rawBody}"`, replay window, dedup за `event_id` (unique constraint). Обробляємо лише `receipt.settled`; решту подій приймаємо і ігноруємо. Контракт: `PAYMENTS_AIFINPAY.md` §8.
 * HTTP 200 лише після успішного DB commit; transient failure — retryable, без `processed`.
-* Payment Verifier: final status, `client_order_id`, сума, валюта, merchant/account; збіг з `orders`.
-* Order **обов’язково** містить валідний `client_address` (`msrc1…`, MSR-C class `0x01`).
+* Payment Verifier: джерело істини — **receipt JWT** (EdDSA, ключ з `/.well-known/jwks.json` за `kid`; `aud` = наш `merchant_id`, `exp`, `typ_aifp` відсутній або `quota`, є `receipt_id`; `payer`, `resource`, `amount`, `tx_ref` збігаються з order). Live-мерчант відхиляє `network_mode: "test"`.
+* Order **обов’язково** містить валідний `client_address` (`msrc1…`, MSR-C class `0x01`). Quote створюється з **унікальним для order `resource`**: `agent_id` у події — адреса гаманця платника, не MSR-C, а поля metadata у quote немає, тож `order → client_address` тримаємо у своїй БД.
 * Один atomic TX: `payments` + append `credit_ledger` + `entitlement_grants` + `domain_outbox`.
 * Ledger keyed by **`client_address`**, не по `user_id`.
 * `user_id` — лише мапінг web-акаунта → MSR-C (API/provision helper у scope, якщо ще немає).
@@ -63,14 +63,13 @@
 
 **2. Ідемпотентність — дві осі**
 - `webhook_events.event_id` — dedup доставки PSP.
-- `credit_ledger.reference` (payment_id / order_id) — unique grant per payment.  
+- `credit_ledger.reference` = `receipt_id` — unique grant per receipt.  
   Дубль webhook → 200, **без** другого append у ledger.
 
 **3. Порядок commit**
 ```
-verify HMAC → insert webhook (received) → process in worker/тій же TX:
-  lock order → validate → payments → ledger → entitlements → outbox → webhook processed
-→ 200
+verify HMAC → insert webhook (received) → 200 → process in worker:
+  verify receipt JWT → lock order → validate → payments → ledger → entitlements → outbox → webhook processed
 ```
 Ніколи не ставити `processed` до успішного ledger.
 
@@ -81,7 +80,7 @@ Control plane **не** читає AiFinPay. Після grant — outbox (HTTP ca
 Web-only: при реєстрації Payment/Credits модуль створює custodial keypair → `msrc1…` і зберігає прив’язку `user_id ↔ client_address` (key custody — окремий security ticket; тут лише API + DB).
 
 **6. Reconciliation**  
-Cron/job: `payment.succeeded` без ledger row / ledger без payment → alert + DLQ replay runbook.
+AiFinPay ретраїть доставку лише 5 разів за ~5 хв (1s/4s/16s/64s/256s), потім подію відкидає. Тому job кожні ≤15 хв: `GET /v1/merchants/:id/receipts` без ledger row → перевірити JWT і доначислити; ledger без receipt → alert + DLQ replay runbook.
 
 **7. Що не плутати**
 - **Депозит на merchant** ≠ split 50/30/20 (це protocol fee від inference spend, `tokenomics.md`).
@@ -105,9 +104,10 @@ Cron/job: `payment.succeeded` без ledger row / ledger без payment → aler
 
 ### Acceptance Criteria
 
-* [ ] Sandbox `payment.succeeded` → один `credit_ledger` append, баланс на вірному `msrc1…`.
+* [ ] Тестовий мерчант (`network_mode: "test"`, Amoy або Arc testnet): `receipt.settled` + валідний JWT → один `credit_ledger` append, баланс на вірному `msrc1…`.
 * [ ] Повторний `event_id` → 200, баланс не змінюється.
-* [ ] Invalid HMAC / amount mismatch / invalid MSR-C → no ledger change, 4xx.
+* [ ] Invalid HMAC / invalid або чужий JWT / amount mismatch / invalid MSR-C → no ledger change.
+* [ ] Втрачений webhook підхоплюється reconciliation job через `GET /v1/merchants/:id/receipts`.
 * [ ] Pending/failed events → no grant.
 * [ ] Outbox містить `credits.balance_changed` + `access.entitlements_updated`; повторна обробка outbox не дублює side effects (idempotency key).
 * [ ] Integration tests: webhook fixture, concurrent duplicate delivery, DB transaction rollback on failure.
@@ -131,7 +131,7 @@ Cron/job: `payment.succeeded` без ledger row / ledger без payment → aler
 
 * ADR-0017 (MSR-C), ADR-0014 (PSP)
 * Схема БД (якщо ще немає — перший під-таск «payment schema migration»)
-* Sandbox keys + capability record (мінімум один verified rail)
+* Тестовий мерчант AiFinPay (`POST /v1/merchants`, `network_mode: "test"` — незмінний; для прод окремий live-мерчант) + webhook secret `whsec_…` + capability record (мінімум один verified rail)
 
 ### Suggested subtasks (optional)
 
