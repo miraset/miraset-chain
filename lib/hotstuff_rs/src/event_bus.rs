@@ -485,22 +485,22 @@ pub(crate) fn start_event_bus(
     thread::Builder::new()
         .name("hs-event-bus".to_string())
         .spawn(move || loop {
-        match shutdown_signal.try_recv() {
-            Ok(()) => return,
-            Err(TryRecvError::Empty) => (),
-            Err(TryRecvError::Disconnected) => {
-                panic!("event_bus thread disconnected from main thread")
+            match shutdown_signal.try_recv() {
+                Ok(()) => return,
+                Err(TryRecvError::Empty) => (),
+                Err(TryRecvError::Disconnected) => {
+                    panic!("event_bus thread disconnected from main thread")
+                }
             }
-        }
 
-        // MIRASET PATCH: upstream polled with `try_recv` and no wait, spinning a full core.
-        match event_subscriber.recv_timeout(EVENT_BUS_POLL_INTERVAL) {
-            Ok(event) => (&event_handlers).fire_handlers(event),
-            Err(RecvTimeoutError::Timeout) => (),
-            Err(RecvTimeoutError::Disconnected) => {
-                panic!("The algorithm thread (event publisher) disconnected from the channel")
+            // MIRASET PATCH: upstream polled with `try_recv` and no wait, spinning a full core.
+            match event_subscriber.recv_timeout(EVENT_BUS_POLL_INTERVAL) {
+                Ok(event) => (&event_handlers).fire_handlers(event),
+                Err(RecvTimeoutError::Timeout) => (),
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("The algorithm thread (event publisher) disconnected from the channel")
+                }
             }
-        }
-    })
-    .expect("failed to spawn the event bus thread")
+        })
+        .expect("failed to spawn the event bus thread")
 }

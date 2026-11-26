@@ -261,7 +261,6 @@ pub(crate) struct BlockSyncServerConfiguration {
     pub(crate) advertise_time: Duration,
 }
 
-
 #[cfg(test)]
 #[path = "response_bytes_tests.rs"]
 mod response_bytes_tests;

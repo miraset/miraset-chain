@@ -41,34 +41,36 @@ pub(crate) fn start_polling<N: Network + 'static>(
     let (to_sync_request_receiver, sync_request_receiver) = mpsc::channel();
     let (to_sync_response_receiver, sync_response_receiver) = mpsc::channel();
 
-    let poller_thread = thread::Builder::new().name("hs-poller".to_string()).spawn(move || loop {
-        match shutdown_signal.try_recv() {
-            Ok(()) => return,
-            Err(TryRecvError::Empty) => (),
-            Err(TryRecvError::Disconnected) => {
-                panic!("Poller thread disconnected from main thread")
-            }
-        }
-
-        if let Some((origin, msg)) = network.recv() {
-            match msg {
-                Message::ProgressMessage(p_msg) => {
-                    let _ = to_progress_msg_receiver.send((origin, p_msg));
+    let poller_thread = thread::Builder::new()
+        .name("hs-poller".to_string())
+        .spawn(move || loop {
+            match shutdown_signal.try_recv() {
+                Ok(()) => return,
+                Err(TryRecvError::Empty) => (),
+                Err(TryRecvError::Disconnected) => {
+                    panic!("Poller thread disconnected from main thread")
                 }
-                Message::BlockSyncMessage(s_msg) => match s_msg {
-                    BlockSyncMessage::BlockSyncRequest(s_req) => {
-                        let _ = to_sync_request_receiver.send((origin, s_req));
-                    }
-                    BlockSyncMessage::BlockSyncResponse(s_res) => {
-                        let _ = to_sync_response_receiver.send((origin, s_res));
-                    }
-                },
             }
-        } else {
-            thread::yield_now()
-        }
-    })
-    .expect("failed to spawn the poller thread");
+
+            if let Some((origin, msg)) = network.recv() {
+                match msg {
+                    Message::ProgressMessage(p_msg) => {
+                        let _ = to_progress_msg_receiver.send((origin, p_msg));
+                    }
+                    Message::BlockSyncMessage(s_msg) => match s_msg {
+                        BlockSyncMessage::BlockSyncRequest(s_req) => {
+                            let _ = to_sync_request_receiver.send((origin, s_req));
+                        }
+                        BlockSyncMessage::BlockSyncResponse(s_res) => {
+                            let _ = to_sync_response_receiver.send((origin, s_res));
+                        }
+                    },
+                }
+            } else {
+                thread::yield_now()
+            }
+        })
+        .expect("failed to spawn the poller thread");
     (
         poller_thread,
         progress_msg_receiver,

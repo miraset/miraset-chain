@@ -18,7 +18,10 @@ fn block(height: u64, data_len: usize) -> Block {
 /// How many of five 100-byte blocks a response with `limit` admits.
 fn admitted(limit: u64) -> usize {
     let mut bytes = ResponseBytes::new(limit);
-    (0..5).map(|h| block(h, 100)).take_while(|b| bytes.admit(b)).count()
+    (0..5)
+        .map(|h| block(h, 100))
+        .take_while(|b| bytes.admit(b))
+        .count()
 }
 
 #[test]

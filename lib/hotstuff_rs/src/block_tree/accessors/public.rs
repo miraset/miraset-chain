@@ -65,11 +65,12 @@ impl<S: KVGet> BlockTreeSnapshot<S> {
         // Get committed blocks starting from the specified height.
         let mut cursor = height;
         while let Some(block_hash) = self.0.block_at_height(cursor)? {
-            let block = self.0.block(&block_hash)?.ok_or(
-                BlockTreeError::BlockExpectedButNotFound {
-                    block: block_hash.clone(),
-                },
-            )?;
+            let block =
+                self.0
+                    .block(&block_hash)?
+                    .ok_or(BlockTreeError::BlockExpectedButNotFound {
+                        block: block_hash.clone(),
+                    })?;
             if !bytes.admit(&block) {
                 return Ok(res);
             }
