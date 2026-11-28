@@ -908,3 +908,29 @@ end, agreement at every height (438), no sync-server blacklisting.
     confirmation lags commit by up to one round (the report carries the round length). The
     receipt ceiling over WAN is not measured here: it needs the block-contents RPC or concurrent
     observer that is already an open owner decision.
+
+## Receipt ceiling (2026-11-28)
+
+Receipts only, `lan`, 8 receipt streams per node, one run per rate; the observer now confirms
+receipts from block contents (`GET /v1/blocks/{height}`), so it no longer caps the measurement
+(mean read round 6–13 ms, was 1.7–5.3 s per-task over WAN). Image at 0fdad52 plus the block
+contents RPC; raw output in `../runs/receipt-ceiling-20261128`.
+
+| Offered | Committed | Refused | Receipts / block | Blocks in window | Latency p50 / p99 | CPU per validator | View timeouts |
+|---|---|---|---|---|---|---|---|
+| 2 000/s | **1 981/s** | 847 × 429 (per-client bound) | 2 027 | 127 | 6.0 s / 9.6 s | 0.44 cores | 0 |
+| 4 000/s | **2 968/s** | 132 333 × 503 (mempool full) | 3 014 | 128 | 6.5 s / 9.0 s | 0.73 cores | 0 |
+| 8 000/s | **2 842/s** | 669 770 × 503 | 3 587 | 103 | 6.5 s / 11.7 s | 1.03 cores | 0 |
+
+Nothing admitted was lost or left over, and agreement held at every height.
+
+54. **The receipt ceiling on one host is about 3 000/s, set by the per-node receipt pool, not
+    by execution.** CPU stays at or below one core per validator and no view times out. The
+    excess is refused at admission with 503 (pool full). A node proposes only receipts it
+    admitted (no mempool gossip), and holds each until it leads, up to N − 1 views, plus the
+    two or three views to commit. At 800 receipts/s per node that is 6 000–7 000 pending
+    against the pool's 5 000 (`MempoolLimits::max_receipts`, not configurable). At 8 000/s,
+    larger blocks also stretch the block interval (103 instead of 128 blocks in the window).
+    The ceiling is about twice the planned peak (1–1.4k/s at 100K workers). Raising it means a
+    larger receipt pool or receipt gossip, neither needed for the planned load.
+
