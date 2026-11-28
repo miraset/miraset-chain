@@ -945,6 +945,8 @@ connections per validator pair, messages striped as 256 KiB fragments. CUBIC unl
 | `wan-far-nojitter` (150 ms, 0.5 %) | 1 000 | 1 | 209 | 52 s / 121 s | 0.36 |
 | `wan-far-nojitter` | 1 000 | 4 | 959*, 1 057, 731 | 8–16 s / 27–161 s | 0.15–0.35 |
 | `wan-far-nojitter` | 1 000 | 8 | 840* | 17 s / 144 s | 0.31 |
+| `wan-far-nojitter`, 64 KiB fragments | 1 000 | 4 | **1 050, 1 044** | 9 s / 37–58 s | 0.17–0.25 |
+| `lan`, 64 KiB fragments | 5 000 | 4 | 4 993 | 5.6 s / 8.2 s | 0 |
 | `lan` | 5 000 | 1 / 4 | 5 003 / 4 968 | 5.6 s / 8.3 s (both) | 0 / 0 |
 | `wan-nojitter` + BBR | 5 000 | 4 | 4 880 (BBR, 1 lane: 4 989) | 6.1 s / 15.5 s | 0.03 |
 
@@ -956,6 +958,9 @@ connections per validator pair, messages striped as 256 KiB fragments. CUBIC unl
     one does not (731 tx/s, a backlog left), and views still time out where BBR has none.
     Eight lanes are no better than four. On `lan` lanes cost nothing; with BBR they cost about
     2 % throughput and double p99. Lanes stay opt-in (default 1); BBR remains the recommendation.
-    Candidate next step, from the proposal's head-of-line risk: smaller fragments (64 KiB), so
-    a lane in loss recovery holds back less of a proposal.
+    **With 64 KiB fragments** (the proposal's head-of-line risk: a lane in loss recovery holds
+    back less of a proposal) both 4-lane runs commit 1 044–1 050 tx/s, within 10 % of BBR, and
+    `lan` is unchanged: the acceptance holds and 64 KiB is the fragment size. View timeouts
+    remain (0.17–0.25/s, BBR 0) and one run left a 5 k backlog, so BBR stays the first choice;
+    `--p2p-lanes=4` is for validators that cannot run it.
 

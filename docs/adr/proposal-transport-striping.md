@@ -50,7 +50,7 @@ connections.
 ### S3. Fragments (amends T5)
 
 - A message larger than `STRIPE_THRESHOLD` (64 KiB, one Noise chunk) is split into fragments of
-  at most `FRAGMENT_BYTES` (256 KiB). Smaller messages, such as votes and new-view messages, are
+  at most `FRAGMENT_BYTES` (256 KiB in the draft; **64 KiB after measurement**, see §8). Smaller messages, such as votes and new-view messages, are
   one fragment, so their latency does not change.
 - Each lane carries frames in the T5 layout (`u32 length ‖ encrypted chunks`, inside that lane's
   Noise session). The plaintext of a frame is a fragment:
@@ -150,3 +150,17 @@ review must confirm this against the vendored library before implementation (ope
 | 1 | S1–S5 approved: lanes, lane byte in the handshake payload, prologue `MIRASET:P2P:v2`, fragments, bounds, ordering. |
 | 2 | `p2p_lanes` defaults to 1 (opt-in); a recommended N follows the measurement. |
 | 3 | Acceptance as in §5: the best N within 10 % of the BBR result on `wan-far-nojitter`. |
+
+### Implementation and measurement (2026-11-28)
+
+Implemented in `src/network/{fragments,outbound,inbound,tcp,noise}.rs`. Every message is
+fragmented (also with one lane), so the framing is uniform. Security review changes from the
+draft: each fragment reserves its own bytes before its body is read (not the announced length);
+incomplete messages also expire while a reader waits for budget and are cleared when the
+peer's last lane closes; beyond 8 incomplete messages the oldest is evicted (not the lane
+closed); message ids start at a random value. Lanes dial 100 ms apart (O2), and when no lane is
+connected they dial on demand as the single connection did. `FRAGMENT_BYTES` is 64 KiB: with
+256 KiB, 4 lanes committed 959, 1 057 and 731 tx/s on `wan-far-nojitter` with CUBIC (BBR:
+995–1 004); with 64 KiB, 1 050 and 1 044, and `lan` unchanged (`docs/performance-baseline.md`
+finding 55). Acceptance (§5) met; BBR stays the first choice, because view timeouts remain.
+

@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use super::byte_budget::Reservation;
 
-/// Bytes of message per fragment (the last fragment carries the rest).
-pub(crate) const FRAGMENT_BYTES: usize = 256 * 1024;
+/// Bytes of message per fragment (the last fragment carries the rest). 64 KiB measured better
+/// than 256 KiB over lossy lanes (finding 55): a lane in loss recovery holds back less.
+pub(crate) const FRAGMENT_BYTES: usize = 64 * 1024;
 /// `message_id ‖ index ‖ count ‖ total_length`.
 pub(crate) const HEADER_BYTES: usize = 8 + 2 + 2 + 4;
 /// Largest frame a lane carries: one full fragment with its header.

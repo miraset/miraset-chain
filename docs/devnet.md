@@ -271,7 +271,8 @@ taken before the restore), then restart. Restoring a backup taken at the current
   on another OS logs a warning at start; use it for development only. Docker Desktop runs
   containers in a Linux VM, so `bbr.yml` applies there if that VM's kernel has `tcp_bbr`. A
   transport that is fast without BBR is TODO 8.4.6: `--p2p-lanes=4` (same value on every
-  validator) lifts a lossy long CUBIC link 3.5–5× but not reliably to BBR (finding 55).
+  validator) lifts a lossy long CUBIC link from 209 to about 1 050 tx/s, close to BBR, though
+  some views still time out (finding 55). Prefer BBR where the host has it.
 - **Pacemaker epoch length is a genesis parameter (TODO 8.5.2 F2):** `protocol.consensus_epoch_length`,
   default 1, range 1..=10, logged at startup (`epoch_length=`). It is part of the genesis
   commitment, so validators of one chain share it, and a node refuses to start with chain data
