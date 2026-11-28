@@ -47,18 +47,30 @@ fn start(
     addr: SocketAddr,
     peers: &HashMap<ed25519_dalek::VerifyingKey, String>,
     store: RedbKVStore,
+    lanes: u8,
 ) -> (TcpNode, NetworkRuntime) {
     let config = NodeConfig::devnet(key.clone());
     let identity = TransportIdentity::for_key(key.clone(), config.chain_id, TRANSPORT_GENESIS)
         .expect("transport identity");
     let (network, runtime) =
-        TcpNetwork::bind_with_hosts(identity, addr, peers.clone()).expect("bind transport");
+        TcpNetwork::bind_with_lanes(identity, addr, peers.clone(), lanes).expect("bind transport");
     let node = MirasetNode::try_start(config, store, network, Mempool::new()).expect("start");
     (node, runtime)
 }
 
 #[test]
 fn test_late_validator_syncs_blocks_larger_than_a_frame() {
+    late_validator_syncs(1);
+}
+
+/// The same over 4 lanes per validator pair: multi-megabyte sync responses travel as fragments
+/// spread over the lanes (TODO 8.4.6).
+#[test]
+fn test_late_validator_syncs_large_blocks_over_four_lanes() {
+    late_validator_syncs(4);
+}
+
+fn late_validator_syncs(lanes: u8) {
     let dir = tempfile::tempdir().expect("tempdir");
     let keys: Vec<SigningKey> = (0..VALIDATORS)
         .map(|i| SigningKey::from_bytes(&[150 + i as u8; 32]))
@@ -89,7 +101,7 @@ fn test_late_validator_syncs_blocks_larger_than_a_frame() {
         .collect();
 
     let mut running: Vec<(TcpNode, NetworkRuntime)> = (0..LATE)
-        .map(|i| start(&keys[i], addrs[i], &peers, stores[i].clone()))
+        .map(|i| start(&keys[i], addrs[i], &peers, stores[i].clone(), lanes))
         .collect();
 
     // No mempool gossip: every early validator gets every transfer, so any leader can include it.
@@ -110,7 +122,13 @@ fn test_late_validator_syncs_blocks_larger_than_a_frame() {
     });
     let target = running[0].0.highest_committed_height().expect("height");
 
-    let late = start(&keys[LATE], addrs[LATE], &peers, stores[LATE].clone());
+    let late = start(
+        &keys[LATE],
+        addrs[LATE],
+        &peers,
+        stores[LATE].clone(),
+        lanes,
+    );
     running.push(late);
     wait_until(Duration::from_secs(120), "late validator caught up", || {
         running[LATE].0.highest_committed_height().unwrap_or(0) >= target

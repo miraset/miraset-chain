@@ -97,6 +97,12 @@ struct StartArgs {
     #[arg(long, default_value = "127.0.0.1:9948")]
     p2p_addr: SocketAddr,
 
+    /// Authenticated TCP connections per validator pair and direction (1..=16). Large messages
+    /// are striped over them, which helps on lossy links without TCP BBR (TODO 8.4.6). Every
+    /// validator of a chain must use the same value.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    p2p_lanes: u8,
+
     /// `/readyz` reports not ready when no block was committed within this many seconds
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     ready_max_commit_age_secs: u64,
@@ -583,7 +589,7 @@ async fn run_validator(cli: &StartArgs) -> CliResult {
             .map_err(|e| format!("transport identity task failed: {e}"))??
     };
     let peers = genesis.peer_addresses(&vk)?;
-    let (tcp, runtime) = TcpNetwork::bind_with_hosts(identity, cli.p2p_addr, peers)?;
+    let (tcp, runtime) = TcpNetwork::bind_with_lanes(identity, cli.p2p_addr, peers, cli.p2p_lanes)?;
     let p2p_dropped = tcp.dropped_messages_counter();
     let p2p_rejections = tcp.rejections();
     let p2p_traffic = tcp.traffic();

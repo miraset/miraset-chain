@@ -26,7 +26,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
-const PROLOGUE_DOMAIN: &[u8] = b"MIRASET:P2P:v1";
+/// v2 (2026-11-28): lanes and fragments (`docs/adr/proposal-transport-striping.md`); a v1
+/// peer fails the handshake instead of misreading frames.
+const PROLOGUE_DOMAIN: &[u8] = b"MIRASET:P2P:v2";
 /// Noise's maximum message size and AEAD tag.
 const NOISE_MAX_MESSAGE: usize = 65_535;
 const NOISE_TAG: usize = 16;
@@ -63,10 +65,14 @@ pub enum Rejection {
     DecryptFailed,
     /// No free pre-authentication slot.
     SlotsFull,
+    /// A lane index the node does not run (striping S2).
+    BadLane,
+    /// A fragment that contradicts its message or the reassembly bounds (striping S4).
+    BadFragment,
 }
 
 impl Rejection {
-    pub const ALL: [Rejection; 7] = [
+    pub const ALL: [Rejection; 9] = [
         Rejection::HandshakeTimeout,
         Rejection::HandshakeFailed,
         Rejection::BadAttestation,
@@ -74,6 +80,8 @@ impl Rejection {
         Rejection::FrameTooLarge,
         Rejection::DecryptFailed,
         Rejection::SlotsFull,
+        Rejection::BadLane,
+        Rejection::BadFragment,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -85,6 +93,8 @@ impl Rejection {
             Rejection::FrameTooLarge => "frame_too_large",
             Rejection::DecryptFailed => "decrypt_failed",
             Rejection::SlotsFull => "slots_full",
+            Rejection::BadLane => "bad_lane",
+            Rejection::BadFragment => "bad_fragment",
         }
     }
 
@@ -278,13 +288,16 @@ impl TransportIdentity {
             .map_err(|_| refused(Rejection::HandshakeFailed))
     }
 
-    /// Dial side. Returns the authenticated session; the responder must be `expected`.
+    /// Dial side for lane `lane`. Returns the authenticated session; the responder must be
+    /// `expected`. The lane byte follows the attestation in the encrypted third message, so it
+    /// is bound to the handshake transcript.
     pub(crate) fn initiate(
         &self,
         stream: &mut TcpStream,
         peers: &HashMap<VerifyingKey, String>,
         expected: &VerifyingKey,
         deadline: Instant,
+        lane: u8,
     ) -> io::Result<Session> {
         let mut hs = self
             .builder()?
@@ -296,17 +309,20 @@ impl TransportIdentity {
         if &peer != expected {
             return Err(refused(Rejection::UnknownValidator));
         }
-        send_handshake(stream, &mut hs, &self.payload()?)?;
+        let mut payload = self.payload()?;
+        payload.push(lane);
+        send_handshake(stream, &mut hs, &payload)?;
         Session::from(hs, peer)
     }
 
-    /// Accept side. Returns the authenticated session and the proven validator key.
+    /// Accept side. Returns the authenticated session (with the proven validator key) and the
+    /// lane the dialler names; the caller checks the lane is one it runs.
     pub(crate) fn respond(
         &self,
         stream: &mut TcpStream,
         peers: &HashMap<VerifyingKey, String>,
         deadline: Instant,
-    ) -> io::Result<Session> {
+    ) -> io::Result<(Session, u8)> {
         let mut hs = self
             .builder()?
             .build_responder()
@@ -314,8 +330,11 @@ impl TransportIdentity {
         receive_handshake(stream, &mut hs, deadline)?;
         send_handshake(stream, &mut hs, &self.payload()?)?;
         let payload = receive_handshake(stream, &mut hs, deadline)?;
-        let peer = self.verify(&hs, &payload, peers)?;
-        Session::from(hs, peer)
+        let Some((&lane, attestation)) = payload.split_last() else {
+            return Err(refused(Rejection::BadAttestation));
+        };
+        let peer = self.verify(&hs, attestation, peers)?;
+        Ok((Session::from(hs, peer)?, lane))
     }
 
     fn verify(

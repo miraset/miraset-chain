@@ -11,6 +11,12 @@
 //! configured validators, and the message origin is the proven key. A frame is
 //! `u32 BE plaintext length ‖ encrypted chunks`; nothing in it names the sender.
 //!
+//! **Lanes (8.4.6, `docs/adr/proposal-transport-striping.md`).** A validator pair runs
+//! `lanes` authenticated connections per direction (default 1). Every message is cut into
+//! fragments (`fragments.rs`); a peer's lane workers share its queue and each takes the next
+//! fragment when its socket accepts more, so a lane slowed by loss carries less. The receiver
+//! joins the fragments of a peer whichever lane they arrive on.
+//!
 //! **Memory (8.5.2 F6).** Queues are bounded in bytes as well as messages: per-validator and
 //! global inbound budgets (with TCP backpressure), and a per-peer outbound budget (frames over it
 //! are dropped). Reservations travel with the queued item and return when it is dropped.
@@ -23,17 +29,19 @@ use hotstuff_rs::types::update_sets::ValidatorSetUpdates;
 use hotstuff_rs::types::validator_set::ValidatorSet;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
-use std::io::{self, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::byte_budget::{ByteBudget, Reservation};
-use super::inbound::{Acceptor, Budgets, HANDSHAKE_TIMEOUT};
-use super::noise::{Session, TransportIdentity, TransportRejections, rejection_of};
+use super::fragments::Reassembler;
+use super::inbound::{Acceptor, Budgets};
+use super::noise::{TransportIdentity, TransportRejections};
+use super::outbound::{PeerWorker, Stripes};
 use crate::observability::TransportTraffic;
 use crate::observability::send_delay::MessageKind;
 
@@ -47,10 +55,10 @@ const PEER_INBOUND_BYTES: usize = 4 * MAX_FRAME_BYTES;
 const PEER_OUTBOUND_BYTES: usize = 4 * MAX_FRAME_BYTES;
 /// Bytes of frames from all validators waiting for the replica.
 const GLOBAL_INBOUND_BYTES: usize = 16 * MAX_FRAME_BYTES;
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// After a failed connect, messages to that peer are dropped (not queued) for this long.
-const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
+pub(super) const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 /// Abort a connection whose sent data stays unacknowledged this long (Linux `TCP_USER_TIMEOUT`).
 /// Without it, a peer that vanished without a RST (partition, IP change) black-holes writes into
 /// the kernel send buffer for many minutes while `write_all` keeps reporting success.
@@ -58,9 +66,14 @@ const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 const TCP_USER_TIMEOUT: Duration = Duration::from_secs(3);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(2);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
-const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// `hotstuff_rs` polls `recv` in a `yield_now` loop; wait briefly so idle nodes don't spin a core.
 const RECV_WAIT: Duration = Duration::from_millis(1);
+/// Most lanes per validator pair (striping S1).
+pub const MAX_LANES: u8 = 16;
+/// Lane `i` dials `i` times this after start, so a peer's handshakes stay under the receiver's
+/// per-IP pre-authentication cap (striping O2).
+pub(super) const LANE_DIAL_STAGGER: Duration = Duration::from_millis(100);
 
 type PeerQueues = Arc<HashMap<VerifyingKey, PeerQueue>>;
 
@@ -73,7 +86,7 @@ struct PeerQueue {
 /// A plaintext message body queued for a peer and the outbound bytes it holds until written or
 /// dropped, with its kind and queueing time for the send-delay histogram (8.5.3). Each worker
 /// encrypts it in its own session.
-type Outbound = (Arc<Vec<u8>>, Reservation, MessageKind, Instant);
+pub(super) type Outbound = (Arc<Vec<u8>>, Reservation, MessageKind, Instant);
 
 /// A received message, its authenticated origin, and the inbound bytes it holds until the
 /// replica takes it.
@@ -123,12 +136,29 @@ impl TcpNetwork {
     }
 
     /// Bind with `host:port` peer addresses that are resolved on every (re)connect. Only the
-    /// validators in `peer_addresses` can connect or be connected to.
+    /// validators in `peer_addresses` can connect or be connected to. One lane per pair.
     pub fn bind_with_hosts(
         identity: Arc<TransportIdentity>,
         address: SocketAddr,
         peer_addresses: HashMap<VerifyingKey, String>,
     ) -> io::Result<(Self, NetworkRuntime)> {
+        Self::bind_with_lanes(identity, address, peer_addresses, 1)
+    }
+
+    /// As [`Self::bind_with_hosts`] with `lanes` (1..=[`MAX_LANES`]) connections per validator
+    /// pair and direction. All validators of a chain must run the same number.
+    pub fn bind_with_lanes(
+        identity: Arc<TransportIdentity>,
+        address: SocketAddr,
+        peer_addresses: HashMap<VerifyingKey, String>,
+        lanes: u8,
+    ) -> io::Result<(Self, NetworkRuntime)> {
+        if !(1..=MAX_LANES).contains(&lanes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("p2p lanes must be within 1..={MAX_LANES}"),
+            ));
+        }
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
         super::host_tuning::warn_on_slow_host_tcp();
@@ -147,22 +177,28 @@ impl TcpNetwork {
             let (tx, rx) = mpsc::sync_channel(PEER_QUEUE_CAPACITY);
             let budget = Arc::new(ByteBudget::new(PEER_OUTBOUND_BYTES));
             queues.insert(*peer, PeerQueue { sender: tx, budget });
-            let worker = PeerWorker {
-                peer: *peer,
-                host: host.clone(),
-                identity: Arc::clone(&identity),
-                peers: Arc::clone(&peer_addresses),
-                queue: rx,
-                shutdown: Arc::clone(&shutdown),
-                dropped: Arc::clone(&dropped_messages),
-                rejections: Arc::clone(&rejections),
-                traffic: Arc::clone(&traffic),
-            };
-            threads.push(
-                thread::Builder::new()
-                    .name("tcp-peer-send".to_string())
-                    .spawn(move || worker.run())?,
-            );
+            let stripes = Arc::new(Mutex::new(Stripes::new(rx)));
+            let connected = Arc::new(AtomicUsize::new(0));
+            for lane in 0..lanes {
+                let worker = PeerWorker {
+                    peer: *peer,
+                    host: host.clone(),
+                    lane,
+                    identity: Arc::clone(&identity),
+                    peers: Arc::clone(&peer_addresses),
+                    stripes: Arc::clone(&stripes),
+                    connected: Arc::clone(&connected),
+                    shutdown: Arc::clone(&shutdown),
+                    dropped: Arc::clone(&dropped_messages),
+                    rejections: Arc::clone(&rejections),
+                    traffic: Arc::clone(&traffic),
+                };
+                threads.push(
+                    thread::Builder::new()
+                        .name("tcp-peer-send".to_string())
+                        .spawn(move || worker.run())?,
+                );
+            }
         }
 
         let budgets: Budgets = Arc::new(
@@ -178,6 +214,13 @@ impl TcpNetwork {
             inbound: inbound_tx.clone(),
             budgets,
             global_budget: Arc::new(ByteBudget::new(GLOBAL_INBOUND_BYTES)),
+            reassemblers: Arc::new(
+                peer_addresses
+                    .keys()
+                    .map(|peer| (*peer, Arc::new(Mutex::new(Reassembler::default()))))
+                    .collect(),
+            ),
+            lanes,
             rejections: Arc::clone(&rejections),
             traffic: Arc::clone(&traffic),
             shutdown: Arc::clone(&shutdown),
@@ -295,124 +338,6 @@ impl Network for TcpNetwork {
         let (peer, message, _reservation) =
             self.inbound.lock().ok()?.recv_timeout(RECV_WAIT).ok()?;
         Some((peer, message))
-    }
-}
-
-/// An authenticated outbound connection.
-struct Connection {
-    stream: TcpStream,
-    session: Session,
-}
-
-/// Outbound worker for one peer: owns a persistent authenticated connection and a bounded queue.
-struct PeerWorker {
-    peer: VerifyingKey,
-    host: String,
-    identity: Arc<TransportIdentity>,
-    peers: Arc<HashMap<VerifyingKey, String>>,
-    queue: Receiver<Outbound>,
-    shutdown: Arc<AtomicBool>,
-    dropped: Arc<AtomicU64>,
-    rejections: Arc<TransportRejections>,
-    traffic: Arc<TransportTraffic>,
-}
-
-impl PeerWorker {
-    fn run(self) {
-        let mut connection: Option<Connection> = None;
-        let mut retry_after = Instant::now();
-        while !self.shutdown.load(Ordering::Acquire) {
-            // The reservation is returned when this iteration ends, written or not.
-            let (body, _reservation, kind, queued) =
-                match self.queue.recv_timeout(WORKER_POLL_INTERVAL) {
-                    Ok(item) => item,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-            let delivered = if connection.is_none() && Instant::now() < retry_after {
-                false
-            } else if self.write_frame(&mut connection, &body) {
-                self.traffic.record_send_delay(kind, queued.elapsed());
-                true
-            } else {
-                retry_after = Instant::now() + RECONNECT_BACKOFF;
-                false
-            };
-            if !delivered {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Encrypt and write on the existing connection, reconnecting once if it is absent or broken.
-    fn write_frame(&self, connection: &mut Option<Connection>, body: &[u8]) -> bool {
-        for _ in 0..2 {
-            if connection.is_none() {
-                *connection = self.connect().ok();
-            }
-            let Some(conn) = connection.as_mut() else {
-                return false;
-            };
-            let started = Instant::now();
-            let written = conn.session.seal_frame(body).and_then(|frame| {
-                conn.stream.write_all(&frame)?;
-                Ok(frame.len())
-            });
-            match written {
-                Ok(bytes) => {
-                    self.traffic.record_sent(bytes);
-                    return true;
-                }
-                // A failed write drops the connection, the rest of this frame and whatever the
-                // peer had not yet read (8.5.3: visible, not only counted as dropped).
-                Err(error) => tracing::warn!(
-                    address = %self.host,
-                    error_kind = ?error.kind(),
-                    frame_bytes = body.len(),
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "outbound peer write failed; reconnecting"
-                ),
-            }
-            *connection = None;
-        }
-        false
-    }
-
-    fn connect(&self) -> io::Result<Connection> {
-        let mut last_error = io::Error::new(io::ErrorKind::NotFound, "peer address unresolved");
-        for address in self.host.to_socket_addrs()? {
-            match self.connect_to(address) {
-                Ok(connection) => return Ok(connection),
-                Err(error) => {
-                    if let Some(reason) = rejection_of(&error) {
-                        self.rejections.record(reason);
-                        tracing::warn!(
-                            reason = reason.as_str(),
-                            %address,
-                            "outbound peer connection refused"
-                        );
-                    }
-                    last_error = error;
-                }
-            }
-        }
-        Err(last_error)
-    }
-
-    fn connect_to(&self, address: SocketAddr) -> io::Result<Connection> {
-        let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
-        stream.set_nodelay(true)?;
-        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        detect_dead_peers(&stream)?;
-        let session = self.identity.initiate(
-            &mut stream,
-            &self.peers,
-            &self.peer,
-            Instant::now() + HANDSHAKE_TIMEOUT,
-        )?;
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-        Ok(Connection { stream, session })
     }
 }
 

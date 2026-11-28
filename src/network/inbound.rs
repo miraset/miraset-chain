@@ -3,8 +3,12 @@
 //!
 //! - At most `MAX_PENDING_HANDSHAKES` connections may be unauthenticated at once; more are
 //!   refused (`slots_full`), and each must finish its handshake within `HANDSHAKE_TIMEOUT`.
-//! - Each validator has at most one authenticated inbound connection: a new one replaces the old,
-//!   so a restarted peer reconnects at once and a stale connection cannot pin resources.
+//! - Each validator has at most one authenticated inbound connection per lane (striping S2): a
+//!   new one replaces the old on the same lane, so a restarted peer reconnects at once and a
+//!   stale connection cannot pin resources.
+//! - Every frame is a fragment (`fragments.rs`); a peer's lanes share one reassembler, and the
+//!   first fragment of a message reserves its whole length against the inbound budgets. The
+//!   fragment being read (at most `MAX_FRAGMENT_FRAME`) is not reserved: lanes × peers × 256 KiB.
 //! - The message origin is the validator the session proved, never a field in the frame.
 
 use borsh::BorshDeserialize;
@@ -20,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::byte_budget::{ByteBudget, Reservation};
+use super::fragments::{self, MAX_FRAGMENT_FRAME, Reassembler};
 use super::noise::{
     MAX_CHUNK_PLAINTEXT, Rejection, Session, TransportIdentity, TransportRejections, refused,
     rejection_of,
@@ -49,8 +54,11 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 pub(crate) type Budgets = Arc<HashMap<VerifyingKey, Arc<ByteBudget>>>;
 
-/// The current authenticated inbound connection per validator (its close flag).
-type Sessions = Arc<Mutex<HashMap<VerifyingKey, Arc<AtomicBool>>>>;
+/// The current authenticated inbound connection per validator and lane (its close flag).
+type Sessions = Arc<Mutex<HashMap<(VerifyingKey, u8), Arc<AtomicBool>>>>;
+
+/// One reassembler per validator, shared by its lanes.
+pub(crate) type Reassemblers = Arc<HashMap<VerifyingKey, Arc<Mutex<Reassembler>>>>;
 
 /// Accepts inbound connections and runs one authenticated reader per connection.
 pub(crate) struct Acceptor {
@@ -60,6 +68,9 @@ pub(crate) struct Acceptor {
     pub(crate) inbound: SyncSender<Inbound>,
     pub(crate) budgets: Budgets,
     pub(crate) global_budget: Arc<ByteBudget>,
+    pub(crate) reassemblers: Reassemblers,
+    /// Lanes per validator this node runs; a dialler naming another lane is refused.
+    pub(crate) lanes: u8,
     pub(crate) rejections: Arc<TransportRejections>,
     pub(crate) traffic: Arc<TransportTraffic>,
     pub(crate) shutdown: Arc<AtomicBool>,
@@ -119,14 +130,25 @@ impl Acceptor {
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         detect_dead_peers(&stream)?;
-        let session =
+        let (session, lane) =
             self.identity
                 .respond(&mut stream, &self.peers, Instant::now() + HANDSHAKE_TIMEOUT)?;
+        if lane >= self.lanes {
+            // An authenticated validator with another `--p2p-lanes`: its fragments on this
+            // lane are lost, so say so loudly.
+            tracing::warn!(
+                lane,
+                lanes = self.lanes,
+                validator = %hex::encode(session.peer().to_bytes()),
+                "refusing a lane this node does not run: --p2p-lanes differs between validators"
+            );
+            return Err(refused(Rejection::BadLane));
+        }
         slot.release();
         let peer = session.peer();
         let closed = Arc::new(AtomicBool::new(false));
         if let Ok(mut current) = sessions.lock()
-            && let Some(previous) = current.insert(peer, Arc::clone(&closed))
+            && let Some(previous) = current.insert((peer, lane), Arc::clone(&closed))
         {
             previous.store(true, Ordering::Release);
         }
@@ -135,9 +157,15 @@ impl Acceptor {
             .get(&peer)
             .cloned()
             .ok_or_else(|| refused(Rejection::UnknownValidator))?;
+        let reassembler = self
+            .reassemblers
+            .get(&peer)
+            .cloned()
+            .ok_or_else(|| refused(Rejection::UnknownValidator))?;
         let mut reader = FrameReader {
             stream,
             session,
+            reassembler,
             peer_budget: budget,
             global_budget: Arc::clone(&self.global_budget),
             inbound: self.inbound.clone(),
@@ -146,12 +174,17 @@ impl Acceptor {
             closed: Arc::clone(&closed),
         };
         let result = reader.run();
-        if let Ok(mut current) = sessions.lock()
-            && current
-                .get(&peer)
+        if let Ok(mut current) = sessions.lock() {
+            if current
+                .get(&(peer, lane))
                 .is_some_and(|flag| Arc::ptr_eq(flag, &closed))
-        {
-            current.remove(&peer);
+            {
+                current.remove(&(peer, lane));
+            }
+            // The peer's last lane closed: its incomplete messages cannot complete.
+            if !current.keys().any(|(validator, _)| *validator == peer) {
+                lock_reassembler(&reader.reassembler).clear();
+            }
         }
         result
     }
@@ -204,6 +237,7 @@ impl Drop for PendingSlot {
 struct FrameReader {
     stream: TcpStream,
     session: Session,
+    reassembler: Arc<Mutex<Reassembler>>,
     peer_budget: Arc<ByteBudget>,
     global_budget: Arc<ByteBudget>,
     inbound: SyncSender<Inbound>,
@@ -222,9 +256,11 @@ impl FrameReader {
                 return Ok(());
             }
             let length = u32::from_be_bytes(length_bytes) as usize;
-            if length == 0 || length > MAX_FRAME_BYTES {
+            if length == 0 || length > MAX_FRAGMENT_FRAME {
                 return Err(refused(Rejection::FrameTooLarge));
             }
+            // Reserve the fragment before reading it (TCP backpressure); a message holds only
+            // the bytes of the fragments that arrived.
             let Some(reservation) = self.reserve(length)? else {
                 return Ok(());
             };
@@ -239,7 +275,24 @@ impl FrameReader {
                 self.traffic.record_received(sealed_chunk.len());
             }
             self.traffic.record_received(length_bytes.len());
-            self.dispatch(&body, reservation)?;
+            self.take_fragment(&body, reservation)?;
+        }
+    }
+
+    /// Hand one fragment, with the reservation of its bytes, to the peer's reassembler and
+    /// dispatch the message once complete.
+    fn take_fragment(&self, frame: &[u8], reservation: Reservation) -> io::Result<()> {
+        let (header, bytes) = fragments::parse(frame, MAX_FRAME_BYTES)
+            .map_err(|_| refused(Rejection::BadFragment))?;
+        let accepted = {
+            let mut reassembler = lock_reassembler(&self.reassembler);
+            reassembler.expire(Instant::now());
+            reassembler.accept(header, bytes, reservation, Instant::now())
+        };
+        match accepted {
+            Ok(Some((message, reservation))) => self.dispatch(&message, reservation),
+            Ok(None) => Ok(()),
+            Err(_) => Err(refused(Rejection::BadFragment)),
         }
     }
 
@@ -256,6 +309,8 @@ impl FrameReader {
             if self.stopping() {
                 return Ok(None);
             }
+            // Stale partial messages may be what holds the budget (security review H3).
+            lock_reassembler(&self.reassembler).expire(Instant::now());
             if Instant::now() >= give_up {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -326,6 +381,14 @@ impl FrameReader {
             Err(TrySendError::Disconnected(_)) => Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
+}
+
+/// The reassembler, also after a panic while it was held: its state is plain data, and a
+/// poisoned lock must not fail every later lane of the peer (security review M4).
+fn lock_reassembler(reassembler: &Mutex<Reassembler>) -> std::sync::MutexGuard<'_, Reassembler> {
+    reassembler
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

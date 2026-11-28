@@ -934,3 +934,28 @@ Nothing admitted was lost or left over, and agreement held at every height.
     The ceiling is about twice the planned peak (1–1.4k/s at 100K workers). Raising it means a
     larger receipt pool or receipt gossip, neither needed for the planned load.
 
+## Transport lanes without BBR (2026-11-28)
+
+`--p2p-lanes` (TODO 8.4.6, `docs/adr/proposal-transport-striping.md`): N authenticated TCP
+connections per validator pair, messages striped as 256 KiB fragments. CUBIC unless noted
+(no `bbr.yml`), one load generator per run. Raw output in `../runs/lanes-*-20261128`.
+
+| Profile | Offered | Lanes | Committed tx/s | p50 / p99 | View timeouts /s |
+|---|---|---|---|---|---|
+| `wan-far-nojitter` (150 ms, 0.5 %) | 1 000 | 1 | 209 | 52 s / 121 s | 0.36 |
+| `wan-far-nojitter` | 1 000 | 4 | 959*, 1 057, 731 | 8–16 s / 27–161 s | 0.15–0.35 |
+| `wan-far-nojitter` | 1 000 | 8 | 840* | 17 s / 144 s | 0.31 |
+| `lan` | 5 000 | 1 / 4 | 5 003 / 4 968 | 5.6 s / 8.3 s (both) | 0 / 0 |
+| `wan-nojitter` + BBR | 5 000 | 4 | 4 880 (BBR, 1 lane: 4 989) | 6.1 s / 15.5 s | 0.03 |
+
+\* before the security-review fixes (per-fragment reservation, random message ids); the other
+4-lane runs are after them. BBR on `wan-far-nojitter` commits 995–1 004 tx/s with no timeouts.
+
+55. **Four lanes lift CUBIC on a lossy long link 3.5–5×, but not consistently to BBR.** Two of
+    three 4-lane runs come within 10 % of the BBR result (the acceptance in the proposal's §5),
+    one does not (731 tx/s, a backlog left), and views still time out where BBR has none.
+    Eight lanes are no better than four. On `lan` lanes cost nothing; with BBR they cost about
+    2 % throughput and double p99. Lanes stay opt-in (default 1); BBR remains the recommendation.
+    Candidate next step, from the proposal's head-of-line risk: smaller fragments (64 KiB), so
+    a lane in loss recovery holds back less of a proposal.
+

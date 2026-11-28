@@ -77,6 +77,27 @@ impl Reservation {
     }
 }
 
+impl Reservation {
+    /// Hold `other`'s bytes too (both must come from the same budgets, or `self` holds none).
+    pub(crate) fn absorb(&mut self, mut other: Reservation) {
+        if self.budgets.is_empty() {
+            std::mem::swap(self, &mut other);
+            return;
+        }
+        let same = self.budgets.len() == other.budgets.len()
+            && self
+                .budgets
+                .iter()
+                .zip(&other.budgets)
+                .all(|(a, b)| Arc::ptr_eq(a, b));
+        debug_assert!(same, "absorbing a reservation from other budgets");
+        if same {
+            self.bytes += other.bytes;
+            other.bytes = 0;
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         for budget in &self.budgets {

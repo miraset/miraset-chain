@@ -44,11 +44,13 @@ fn handshake(
     let addr = socket.local_addr().unwrap();
     let responder = thread::spawn(move || {
         let (mut stream, _) = socket.accept().unwrap();
-        let session = listener.respond(&mut stream, &listener_peers, deadline());
+        let session = listener
+            .respond(&mut stream, &listener_peers, deadline())
+            .map(|(session, _lane)| session);
         (session, stream)
     });
     let mut stream = TcpStream::connect(addr).unwrap();
-    let initiated = dialer.initiate(&mut stream, &dialer_peers, &expected, deadline());
+    let initiated = dialer.initiate(&mut stream, &dialer_peers, &expected, deadline(), 0);
     if initiated.is_err() {
         // Let the responder see the close instead of waiting for its deadline.
         let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -236,7 +238,9 @@ fn test_rejection_labels_are_fixed() {
             "unknown_validator",
             "frame_too_large",
             "decrypt_failed",
-            "slots_full"
+            "slots_full",
+            "bad_lane",
+            "bad_fragment"
         ]
     );
     let counters = TransportRejections::default();

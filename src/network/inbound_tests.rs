@@ -61,6 +61,11 @@ fn receiver() -> (TcpNetwork, crate::network::NetworkRuntime, SocketAddr) {
 
 /// Dial the receiver as `seed` and complete the handshake.
 fn dial(seed: u8, addr: SocketAddr) -> io::Result<(TcpStream, Session)> {
+    dial_lane(seed, addr, 0)
+}
+
+/// Dial the receiver as `seed` on `lane`.
+fn dial_lane(seed: u8, addr: SocketAddr, lane: u8) -> io::Result<(TcpStream, Session)> {
     let mut stream = TcpStream::connect(addr)?;
     let peers = address_book(&[RECEIVER, seed]);
     let session = identity(seed).initiate(
@@ -68,12 +73,23 @@ fn dial(seed: u8, addr: SocketAddr) -> io::Result<(TcpStream, Session)> {
         &peers,
         &key(RECEIVER).verifying_key(),
         Instant::now() + Duration::from_secs(2),
+        lane,
     )?;
     Ok((stream, session))
 }
 
 fn message_bytes(message: &Message) -> Vec<u8> {
     message.try_to_vec().unwrap()
+}
+
+/// `body` as the wire carries it: its fragments (`fragments.rs`), each sealed as one frame.
+fn sealed(session: &mut Session, body: &[u8]) -> Vec<u8> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::network::fragments::split(id, body)
+        .iter()
+        .flat_map(|fragment| session.seal_frame(fragment).unwrap())
+        .collect()
 }
 
 fn marker(height: u64) -> Message {
@@ -148,7 +164,7 @@ fn connection_closed(stream: &mut TcpStream) -> bool {
 fn test_authenticated_peer_messages_arrive_with_the_proven_origin() {
     let (mut net, _runtime, addr) = receiver();
     let (mut stream, mut session) = dial(PEER, addr).unwrap();
-    let frame = session.seal_frame(&message_bytes(&marker(7))).unwrap();
+    let frame = sealed(&mut session, &message_bytes(&marker(7)));
     stream.write_all(&frame).unwrap();
     assert_eq!(receive_marker(&mut net, 7), 0);
     assert_eq!(
@@ -172,9 +188,10 @@ fn test_non_validator_is_refused_in_the_handshake() {
             &peers,
             &key(RECEIVER).verifying_key(),
             Instant::now() + Duration::from_secs(2),
+            0,
         )
         .unwrap();
-    let _ = stream.write_all(&session.seal_frame(&message_bytes(&marker(5))).unwrap());
+    let _ = stream.write_all(&sealed(&mut session, &message_bytes(&marker(5))));
     wait_for_rejection(&net, Rejection::UnknownValidator);
     assert!(connection_closed(&mut stream));
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -195,7 +212,7 @@ fn test_inbound_bytes_from_one_peer_are_bounded_by_backpressure() {
     // stops reading, so the sender's writes block.
     let mut sent = 0;
     while sent < FLOOD_FRAMES {
-        let frame = session.seal_frame(&body).unwrap();
+        let frame = sealed(&mut session, &body);
         if stream.write_all(&frame).is_err() {
             break;
         }
@@ -211,7 +228,7 @@ fn test_inbound_bytes_from_one_peer_are_bounded_by_backpressure() {
     drop(stream);
     let (mut fresh, mut session) = dial(PEER, addr).unwrap();
     fresh
-        .write_all(&session.seal_frame(&message_bytes(&marker(9))).unwrap())
+        .write_all(&sealed(&mut session, &message_bytes(&marker(9))))
         .unwrap();
     assert!(
         receive_marker(&mut net, 9) > 0,
@@ -226,11 +243,7 @@ fn test_new_connection_from_a_validator_replaces_the_old_one() {
     let (mut second, mut second_session) = dial(PEER, addr).unwrap();
     assert!(connection_closed(&mut first), "old connection still open");
     second
-        .write_all(
-            &second_session
-                .seal_frame(&message_bytes(&marker(11)))
-                .unwrap(),
-        )
+        .write_all(&sealed(&mut second_session, &message_bytes(&marker(11))))
         .unwrap();
     receive_marker(&mut net, 11);
 }
@@ -254,7 +267,7 @@ fn test_pending_handshake_flood_does_not_block_a_validator() {
         }
     };
     stream
-        .write_all(&session.seal_frame(&message_bytes(&marker(13))).unwrap())
+        .write_all(&sealed(&mut session, &message_bytes(&marker(13))))
         .unwrap();
     receive_marker(&mut net, 13);
     assert!(net.rejections().get(Rejection::HandshakeTimeout) > 0);
@@ -275,7 +288,7 @@ fn test_oversized_frame_length_closes_the_connection() {
 fn test_tampered_chunk_closes_the_connection() {
     let (net, _runtime, addr) = receiver();
     let (mut stream, mut session) = dial(PEER, addr).unwrap();
-    let mut frame = session.seal_frame(&message_bytes(&marker(15))).unwrap();
+    let mut frame = sealed(&mut session, &message_bytes(&marker(15)));
     let last = frame.len() - 1;
     frame[last] ^= 1;
     stream.write_all(&frame).unwrap();
@@ -308,11 +321,41 @@ fn test_sustained_flood_from_one_host_does_not_lock_out_another() {
             &peers,
             &key(RECEIVER).verifying_key(),
             Instant::now() + Duration::from_secs(2),
+            0,
         )
         .expect("validator handshake while the flood is held");
     stream
-        .write_all(&session.seal_frame(&message_bytes(&marker(17))).unwrap())
+        .write_all(&sealed(&mut session, &message_bytes(&marker(17))))
         .unwrap();
     receive_marker(&mut net, 17);
     drop(idle);
+}
+
+#[test]
+fn test_a_lane_the_receiver_does_not_run_is_refused() {
+    // The receiver runs one lane; lane 1 is refused after the handshake.
+    let (net, _runtime, addr) = receiver();
+    let (mut stream, _session) = dial_lane(PEER, addr, 1).unwrap();
+    wait_for_rejection(&net, Rejection::BadLane);
+    assert!(connection_closed(&mut stream));
+}
+
+#[test]
+fn test_a_malformed_fragment_closes_the_lane() {
+    let (mut net, _runtime, addr) = receiver();
+    let (mut stream, mut session) = dial(PEER, addr).unwrap();
+    // A frame that decrypts but whose fragment header contradicts its length.
+    let mut fragment = crate::network::fragments::split(1, &message_bytes(&marker(21))).remove(0);
+    fragment.push(0);
+    stream
+        .write_all(&session.seal_frame(&fragment).unwrap())
+        .unwrap();
+    wait_for_rejection(&net, Rejection::BadFragment);
+    assert!(connection_closed(&mut stream));
+    // A fresh lane still delivers.
+    let (mut fresh, mut fresh_session) = dial(PEER, addr).unwrap();
+    fresh
+        .write_all(&sealed(&mut fresh_session, &message_bytes(&marker(22))))
+        .unwrap();
+    receive_marker(&mut net, 22);
 }

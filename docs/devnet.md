@@ -52,7 +52,7 @@ an in-process key or `transport` for `GuardedNetwork`, `reason` = `stale`, `conf
 validator with `--remote-signer` has no `signer` series; that process counts its own refusals.
 Refused or closed P2P connections are counted as `miraset_p2p_rejected_total{reason}`
 (`handshake_timeout`, `handshake_failed`, `bad_attestation`, `unknown_validator`,
-`frame_too_large`, `decrypt_failed`, `slots_full`); a rising `unknown_validator` or
+`frame_too_large`, `decrypt_failed`, `slots_full`, `bad_lane`, `bad_fragment`); a rising `unknown_validator` or
 `handshake_failed` means something other than a genesis validator is reaching the P2P port.
 
 For measurements (TODO 8.5.3, `docs/measurement-plan.md`) `/metrics` also exports:
@@ -270,7 +270,8 @@ taken before the restore), then restart. Restoring a backup taken at the current
   and fixing `SO_SNDBUF`/`SO_RCVBUF` turns off buffer autotuning on all three systems). A node
   on another OS logs a warning at start; use it for development only. Docker Desktop runs
   containers in a Linux VM, so `bbr.yml` applies there if that VM's kernel has `tcp_bbr`. A
-  transport that is fast without BBR (several TCP streams per validator pair) is TODO 8.4.6.
+  transport that is fast without BBR is TODO 8.4.6: `--p2p-lanes=4` (same value on every
+  validator) lifts a lossy long CUBIC link 3.5–5× but not reliably to BBR (finding 55).
 - **Pacemaker epoch length is a genesis parameter (TODO 8.5.2 F2):** `protocol.consensus_epoch_length`,
   default 1, range 1..=10, logged at startup (`epoch_length=`). It is part of the genesis
   commitment, so validators of one chain share it, and a node refuses to start with chain data
