@@ -70,13 +70,16 @@ pub enum RpcReject {
     RateLimited,
     /// A read (`GET /v1/...`) over the per-client read rate.
     ReadRateLimited,
+    /// An event stream refused: the client's share or the node's pool is in use.
+    EventStreamsFull,
 }
 
 impl RpcReject {
-    const ALL: [RpcReject; 3] = [
+    const ALL: [RpcReject; 4] = [
         RpcReject::Unauthorized,
         RpcReject::RateLimited,
         RpcReject::ReadRateLimited,
+        RpcReject::EventStreamsFull,
     ];
 
     fn as_str(self) -> &'static str {
@@ -84,6 +87,7 @@ impl RpcReject {
             RpcReject::Unauthorized => "unauthorized",
             RpcReject::RateLimited => "rate_limited",
             RpcReject::ReadRateLimited => "read_rate_limited",
+            RpcReject::EventStreamsFull => "event_streams_full",
         }
     }
 
@@ -569,9 +573,9 @@ mod tests {
         };
         let series = text.lines().filter(|l| !l.starts_with('#')).count() - runtime_series;
         assert_eq!(
-            series, 27,
+            series, 28,
             "fixed series without a commit, the p2p counter or vote refusals \
-             (27 since `read_rate_limited`)"
+             (28 since `read_rate_limited` and `event_streams_full`)"
         );
     }
 

@@ -30,9 +30,8 @@ struct Entries {
 
 /// Shared, bounded set of verified transaction digests. Cloning shares the same cache.
 ///
-/// One cache per chain id: digests do not include the chain id the signature was checked
-/// for (TX:SIGN:v2), so a cache must never be shared between nodes of different chains or
-/// persisted across a chain id change.
+/// Digests include the chain id the signature was checked for (TX:SIGN:v2), so an entry
+/// recorded on one chain is never a hit on another, even if a cache were shared.
 #[derive(Clone, Debug)]
 pub struct SignatureCache {
     entries: Arc<Mutex<Entries>>,
@@ -53,9 +52,9 @@ impl SignatureCache {
         }
     }
 
-    /// Record `tx`, whose signature the caller has just verified.
-    pub fn record_verified(&self, tx: &Transaction) {
-        if let Some(digest) = tx.canonical_digest() {
+    /// Record `tx`, whose signature the caller has just verified for `chain_id`.
+    pub fn record_verified(&self, tx: &Transaction, chain_id: u64) {
+        if let Some(digest) = tx.canonical_digest(chain_id) {
             self.insert_verified([digest]);
         }
     }
@@ -110,26 +109,26 @@ mod tests {
     #[test]
     fn test_recorded_transactions_hit_and_others_miss() {
         let cache = SignatureCache::default();
-        cache.record_verified(&tx(0));
-        let digests = [tx(0).canonical_digest(), tx(1).canonical_digest(), None];
+        cache.record_verified(&tx(0), 1);
+        let digests = [tx(0).canonical_digest(1), tx(1).canonical_digest(1), None];
         assert_eq!(cache.contains_each(&digests), [true, false, false]);
         // A changed copy of a recorded transaction is another digest.
         let mut changed = tx(0);
         changed.amount += 1;
-        assert_eq!(cache.contains_each(&[changed.canonical_digest()]), [false]);
+        assert_eq!(cache.contains_each(&[changed.canonical_digest(1)]), [false]);
     }
 
     #[test]
     fn test_oldest_entries_leave_first_at_capacity() {
         let cache = SignatureCache::with_capacity(2);
         for nonce in 0..3 {
-            cache.record_verified(&tx(nonce));
+            cache.record_verified(&tx(nonce), 1);
         }
         assert_eq!(cache.len(), 2);
-        let digests: Vec<_> = (0..3).map(|n| tx(n).canonical_digest()).collect();
+        let digests: Vec<_> = (0..3).map(|n| tx(n).canonical_digest(1)).collect();
         assert_eq!(cache.contains_each(&digests), [false, true, true]);
         // Re-recording an entry does not duplicate it in the eviction order.
-        cache.record_verified(&tx(2));
+        cache.record_verified(&tx(2), 1);
         assert_eq!(cache.len(), 2);
     }
 }

@@ -830,6 +830,49 @@ mod access {
         );
     }
 
+    /// Open event streams are bounded per client address and return their slot when the client
+    /// goes away (security review, opencode/Kimi, 2026-11-28).
+    #[tokio::test]
+    async fn test_event_streams_are_bounded_per_client_and_freed_on_close() {
+        use miraset_chain::rpc::event_streams::MAX_EVENT_STREAMS_PER_CLIENT;
+        let (node, chain_id) = setup_test_node();
+        let access = RpcAccess::new(None, None).with_metrics(Arc::clone(node.metrics()));
+        let app = create_router_with_access(
+            RpcState {
+                node: Arc::clone(&node),
+                chain_id,
+            },
+            Arc::new(access),
+        );
+        let open = |ip: [u8; 4]| {
+            let app = app.clone();
+            async move {
+                app.oneshot(read("/v1/events/blocks", None, ip))
+                    .await
+                    .unwrap()
+            }
+        };
+        let client = [10, 0, 0, 7];
+        let mut held = Vec::new();
+        for _ in 0..MAX_EVENT_STREAMS_PER_CLIENT {
+            let resp = open(client).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            held.push(resp);
+        }
+        let refused = open(client).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().contains_key("retry-after"));
+        assert_eq!(open([10, 0, 0, 8]).await.status(), StatusCode::OK);
+        // Closing one stream (dropping its body) frees the client's slot.
+        held.pop();
+        assert_eq!(open(client).await.status(), StatusCode::OK);
+        assert!(
+            metrics_text(&app)
+                .await
+                .contains("miraset_rpc_rejected_total{reason=\"event_streams_full\"} 1")
+        );
+    }
+
     /// Without a read limit (the default) reads are never throttled, however many.
     #[tokio::test]
     async fn test_reads_are_unlimited_by_default() {

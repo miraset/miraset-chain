@@ -1,7 +1,7 @@
 use super::connections;
 use axum::serve::ListenerExt as _;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     middleware,
@@ -26,6 +26,9 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
 
 use super::access::{RpcAccess, guard_read, guard_submission};
+use super::event_streams::{
+    EventStreams, MAX_EVENT_STREAMS, MAX_EVENT_STREAMS_PER_CLIENT, StreamSlot, guard_events,
+};
 use crate::core::types::{CommitEvent, ComputeReceipt, Transaction};
 
 /// Largest request body accepted (a transaction or receipt is well below this); larger ones
@@ -248,8 +251,15 @@ where
             Arc::clone(&access),
             guard_read,
         ));
+    // The event stream: rate limited like reads (outer), then a bounded slot per stream.
+    let streams = Arc::new(EventStreams::new(
+        MAX_EVENT_STREAMS,
+        MAX_EVENT_STREAMS_PER_CLIENT,
+        access.metrics(),
+    ));
     let events = Router::new()
         .route("/v1/events/blocks", get(sse_block_events_handler))
+        .route_layer(middleware::from_fn_with_state(streams, guard_events))
         .route_layer(middleware::from_fn_with_state(access, guard_read));
 
     Router::new()
@@ -627,13 +637,18 @@ where
 
 async fn sse_block_events_handler<K, N>(
     State(state): State<RpcState<K, N>>,
+    Extension(slot): Extension<Arc<StreamSlot>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
 where
     K: KVStore + Send + Sync + 'static,
     N: Network + Send + Sync + 'static,
 {
     let receiver = state.node.subscribe_commits();
-    let stream = BroadcastStream::new(receiver).map(|item| Ok::<_, Infallible>(sse_event(item)));
+    // The stream owns the slot (`event_streams`): it is returned when the client goes away.
+    let stream = BroadcastStream::new(receiver).map(move |item| {
+        let _held = &slot;
+        Ok::<_, Infallible>(sse_event(item))
+    });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 

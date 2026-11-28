@@ -72,6 +72,10 @@ read from a node with `stale: false`, or compare `committed_height` across nodes
   events) behind. Events were dropped; re-read `/v1/blocks/latest` and the state you track.
 
 Keep-alive comments are sent on idle streams. The stream has no request timeout.
+Open streams are bounded (since 2026-11-28): at most 8 per client address (IPv4, or IPv6 /64)
+and 256 per node. Above that the node answers `429` (the client's share) or `503` (the node's
+pool) with `Retry-After: 5`, counted as `miraset_rpc_rejected_total{reason="event_streams_full"}`.
+A slot is returned when the client closes the stream.
 
 ## Admission
 
@@ -131,7 +135,7 @@ for a worker that unbonds before settlement is evicted silently (the `202` was o
   `GET /v1/blocks/{height}` is ≈ 2.5 MB. Like the submission limit it keys on the peer
   address, so behind a reverse proxy clients need keys to get their own bucket, and a client
   holding more than 10 000 IPv6 /64s can push new clients into the shared overflow bucket.
-- `miraset_rpc_rejected_total{reason="unauthorized"|"rate_limited"|"read_rate_limited"}` and
+- `miraset_rpc_rejected_total{reason="unauthorized"|"rate_limited"|"read_rate_limited"|"event_streams_full"}` and
   `miraset_admission_rejected_total{kind, reason}` count refusals.
 
 `loadgen` sends the token from `MIRASET_RPC_API_KEY`.

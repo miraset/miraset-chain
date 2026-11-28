@@ -1,5 +1,6 @@
 pub mod access;
 pub mod connections;
+pub mod event_streams;
 pub mod server;
 
 pub use access::{ApiKeys, RateLimit, RpcAccess};

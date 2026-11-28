@@ -259,6 +259,9 @@ impl RateLimiter {
                 updated: now,
             })
         };
+        // `now` is sampled before the lock: a request that waited behind a newer one must not
+        // move the bucket's clock back and be credited the same refill twice.
+        let now = now.max(bucket.updated);
         bucket.tokens = refilled(bucket, now, rate_per_sec).min(capacity);
         bucket.updated = now;
         if bucket.tokens >= 1.0 {
@@ -315,6 +318,10 @@ impl RpcAccess {
         self
     }
 
+    pub(super) fn metrics(&self) -> Option<Arc<NodeMetrics>> {
+        self.metrics.clone()
+    }
+
     pub fn requires_api_key(&self) -> bool {
         self.api_keys.is_some()
     }
@@ -344,7 +351,7 @@ fn bearer_token(request: &Request) -> Option<&str> {
 /// (one host usually controls a whole /64, so per-address buckets would be free to multiply).
 /// Behind a reverse proxy every client shares the proxy's address; deployments with a proxy
 /// must configure API keys so limits apply per key.
-fn client_ip(request: &Request) -> String {
+pub(super) fn client_ip(request: &Request) -> String {
     match request.extensions().get::<ConnectInfo<SocketAddr>>() {
         Some(ConnectInfo(addr)) => match addr.ip() {
             IpAddr::V4(v4) => v4.to_string(),
@@ -484,6 +491,24 @@ mod tests {
         assert_eq!(keys.authenticate(&token), Some("ops"));
         assert!(!file_line.contains(&token), "the file holds only the hash");
         assert!(generate_key("bad name").is_none());
+    }
+
+    /// A request whose clock reading predates the last update (it waited for the lock behind a
+    /// newer one) must not move the bucket back and earn the same refill twice.
+    #[test]
+    fn test_an_older_clock_reading_does_not_rewind_the_bucket() {
+        let limiter = RateLimiter::new(RateLimit {
+            rate_per_sec: 1.0,
+            burst: 1,
+        });
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        assert!(limiter.check("a", later).is_ok());
+        assert!(limiter.check("a", start).is_err());
+        assert!(
+            limiter.check("a", later).is_err(),
+            "no token was earned between the two readings at `later`"
+        );
     }
 
     /// A rate so small the wait overflows still refuses with a bounded wait instead of

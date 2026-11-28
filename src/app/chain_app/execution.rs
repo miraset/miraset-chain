@@ -77,7 +77,7 @@ impl BlockExecution {
 
     /// `tx`'s sender after paying for it: signature (unless already verified), nonce, funds.
     fn charged_sender(&self, tx: &Transaction, sender: &AccountState) -> Option<AccountState> {
-        if self.signatures.needs_check(tx) {
+        if self.signatures.needs_check(tx, self.chain_id) {
             tx.verify_signature(self.chain_id).ok()?;
         }
         MirasetApp::apply_signed_transaction_to_sender(tx, sender).ok()

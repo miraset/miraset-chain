@@ -317,13 +317,18 @@ impl Transaction {
         self.signature = hex::encode(sig.to_bytes());
     }
 
-    /// SHA-256 of this transaction's canonical bytes, signature included: its identity for
-    /// the per-node verified-signature cache (`mempool::SignatureCache`). `None` when it has no
-    /// canonical encoding (an unsupported version, which also fails `verify_signature`).
-    pub fn canonical_digest(&self) -> Option<[u8; 32]> {
-        self.to_canonical_bytes()
-            .ok()
-            .map(|bytes| Sha256::digest(&bytes).into())
+    /// SHA-256 of the chain id and this transaction's canonical bytes, signature included: its
+    /// identity for the per-node verified-signature cache (`mempool::SignatureCache`). The chain
+    /// id is in the digest so that a cache entry can only ever mean "verified for this chain",
+    /// even if one cache were shared between chains. `None` when it has no canonical encoding
+    /// (an unsupported version, which also fails `verify_signature`).
+    pub fn canonical_digest(&self, chain_id: u64) -> Option<[u8; 32]> {
+        self.to_canonical_bytes().ok().map(|bytes| {
+            let mut hasher = Sha256::new();
+            hasher.update(chain_id.to_be_bytes());
+            hasher.update(&bytes);
+            hasher.finalize().into()
+        })
     }
 
     /// Verify the sender's signature. Unlike `ComputeReceipt::verify_signature`, a

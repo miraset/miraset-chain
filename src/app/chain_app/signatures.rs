@@ -38,11 +38,13 @@ pub(super) enum SignatureCheck {
 
 impl SignatureCheck {
     /// Whether `tx` still needs its signature checked inline.
-    pub(super) fn needs_check(&self, tx: &Transaction) -> bool {
+    pub(super) fn needs_check(&self, tx: &Transaction, chain_id: u64) -> bool {
         match self {
             Self::Inline => true,
             Self::AllVerified => false,
-            Self::Verified(set) => tx.canonical_digest().is_none_or(|d| !set.contains(&d)),
+            Self::Verified(set) => tx
+                .canonical_digest(chain_id)
+                .is_none_or(|d| !set.contains(&d)),
         }
     }
 }
@@ -50,7 +52,7 @@ impl SignatureCheck {
 /// Whether every transaction's signature verifies. Transactions in `cache` are skipped; the
 /// rest are verified across threads and, if all pass, recorded in `cache`.
 pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction], chain_id: u64) -> bool {
-    let digests = parallel_map(txs, Transaction::canonical_digest);
+    let digests = parallel_map(txs, |tx| tx.canonical_digest(chain_id));
     let cached = cache.contains_each(&digests);
     let unchecked: Vec<(Option<TxDigest>, &Transaction)> = digests
         .iter()
@@ -80,7 +82,7 @@ pub(super) fn verified_pending(
     pending: &[Transaction],
     chain_id: u64,
 ) -> Arc<HashSet<TxDigest>> {
-    let digests = parallel_map(pending, Transaction::canonical_digest);
+    let digests = parallel_map(pending, |tx| tx.canonical_digest(chain_id));
     let cached = cache.contains_each(&digests);
     let mut verified: HashSet<TxDigest> = digests
         .iter()
@@ -224,7 +226,7 @@ mod tests {
     fn test_cached_transactions_are_not_verified_again_but_forgeries_still_fail() {
         let cache = SignatureCache::default();
         let good = signed(5, 0);
-        cache.record_verified(&good);
+        cache.record_verified(&good, CHAIN);
         let mut forged = signed(5, 1);
         forged.amount += 1;
         assert!(all_valid(&cache, std::slice::from_ref(&good), CHAIN));
@@ -248,6 +250,13 @@ mod tests {
             "nothing verified for the wrong chain is cached"
         );
         assert!(all_valid(&cache, &txs, CHAIN));
+        // Entries are bound to the chain: what verified for CHAIN is no hit for another chain,
+        // even through one shared cache (security review, opencode/Kimi, 2026-11-28).
+        assert_eq!(cache.len(), 2);
+        assert!(!all_valid(&cache, &txs, CHAIN + 1));
+        let check = SignatureCheck::Verified(verified_pending(&cache, &txs, CHAIN));
+        assert!(!check.needs_check(&txs[0], CHAIN));
+        assert!(check.needs_check(&txs[0], CHAIN + 1));
     }
 
     #[test]
@@ -255,7 +264,7 @@ mod tests {
         let cache = SignatureCache::default();
         let good = signed(4, 0);
         let admitted = signed(4, 2);
-        cache.record_verified(&admitted); // as RPC admission does
+        cache.record_verified(&admitted, CHAIN); // as RPC admission does
         let mut forged = signed(4, 1);
         forged.amount += 1;
         let set = verified_pending(
@@ -264,10 +273,10 @@ mod tests {
             CHAIN,
         );
         let check = SignatureCheck::Verified(set);
-        assert!(!check.needs_check(&good));
-        assert!(!check.needs_check(&admitted));
+        assert!(!check.needs_check(&good, CHAIN));
+        assert!(!check.needs_check(&admitted, CHAIN));
         assert!(
-            check.needs_check(&forged),
+            check.needs_check(&forged, CHAIN),
             "a bad signature is never exempted"
         );
         assert_eq!(
