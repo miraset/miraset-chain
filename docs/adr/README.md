@@ -28,7 +28,9 @@ Design proposals:
   1–4 approved 2026-11-09; D1–D5 implemented for one host (§9–§11). A cross-host signer depends
   on 8.4.1.
 - [Authenticated validator transport](proposal-transport-identity.md) (TODO 8.4.1, PRD R09):
-  Proposed 2026-11-09, awaiting approval (§8).
+  approved 2026-11-12 (§10), implemented.
+- [Transport striping](proposal-transport-striping.md) (TODO 8.4.6): draft 2026-11-28, amends
+  the transport proposal's T5/T6; awaiting approval (§6).
 
 Do not assign an engineering number until the original register is recovered
 and the next unused number is verified. Do not write synthetic Accepted records
