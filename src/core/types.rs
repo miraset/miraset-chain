@@ -731,7 +731,36 @@ impl Default for ProtocolParams {
     }
 }
 
+/// Run-time fallback for unreadable stored parameters: they were readable at startup, so only
+/// disk corruption gets here. Logged once per process (readers run per block and per request).
+pub fn default_params_after_corruption(error: String) -> ProtocolParams {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::error!(
+            %error,
+            key = "params:protocol",
+            "stored protocol parameters became unreadable after start; using defaults \
+             (no coordinators or governance): restore or recreate the store"
+        );
+    });
+    ProtocolParams::default()
+}
+
 impl ProtocolParams {
+    /// Parameters as stored in chain state: defaults when absent (a store without them), an
+    /// error when present but unreadable. Genesis writes them once; unreadable bytes mean a
+    /// corrupt store or an incompatible format change, never a reason to run on defaults
+    /// (TODO 8.5.1 open item 4).
+    pub fn from_stored(raw: Option<&[u8]>) -> Result<Self, String> {
+        raw.map_or_else(
+            || Ok(Self::default()),
+            |bytes| {
+                serde_json::from_slice(bytes)
+                    .map_err(|e| format!("stored protocol parameters are unreadable: {e}"))
+            },
+        )
+    }
+
     /// Whether `pubkey` (hex, any case) is an authorized receipt coordinator.
     pub fn is_coordinator(&self, pubkey: &str) -> bool {
         self.coordinators
@@ -1519,6 +1548,24 @@ mod tests {
                 .verifying_key()
                 .to_bytes(),
         )
+    }
+
+    #[test]
+    fn test_stored_protocol_params_absent_are_defaults_unreadable_are_refused() {
+        assert_eq!(
+            ProtocolParams::from_stored(None),
+            Ok(ProtocolParams::default())
+        );
+        let params = ProtocolParams {
+            price_per_token: 7,
+            ..ProtocolParams::default()
+        };
+        let bytes = params.to_bytes().unwrap();
+        assert_eq!(ProtocolParams::from_stored(Some(&bytes)), Ok(params));
+        let error = ProtocolParams::from_stored(Some(b"{not json")).unwrap_err();
+        assert!(error.contains("unreadable"), "{error}");
+        // A wrongly typed field must not turn into defaults either.
+        assert!(ProtocolParams::from_stored(Some(br#"{"price_per_token":"x"}"#)).is_err());
     }
 
     #[test]

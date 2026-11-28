@@ -209,12 +209,14 @@ impl MirasetApp {
     }
 
     /// Protocol parameters from state; defaults (no coordinators, no governance) if absent.
+    /// Unreadable parameters are refused at startup (`MirasetNode::try_start`), so here they
+    /// can only follow disk corruption at run time: logged, then defaults.
     pub fn read_protocol_params<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
     ) -> ProtocolParams {
-        tree.app_state(&Self::protocol_params_key())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let raw = tree.app_state(&Self::protocol_params_key());
+        ProtocolParams::from_stored(raw.as_deref())
+            .unwrap_or_else(crate::core::types::default_params_after_corruption)
     }
 
     pub fn current_epoch_key() -> Vec<u8> {

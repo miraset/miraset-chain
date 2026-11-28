@@ -81,8 +81,17 @@ impl BlockExecution {
     }
 
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        // An empty value stands for a deletion in the state commitment (see `delete`).
+        debug_assert!(!value.is_empty(), "state values are never empty");
         self.committed_entries.insert(key.clone(), value.clone());
         self.updates.insert(key, value);
+    }
+
+    /// Delete `key`. The block's state commitment records it with an empty value; no deleted
+    /// kind of entry is ever stored empty.
+    fn delete(&mut self, key: Vec<u8>) {
+        self.committed_entries.insert(key.clone(), Vec::new());
+        self.updates.delete(key);
     }
 
     fn take_account<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, address: &str) -> AccountState {
@@ -543,11 +552,14 @@ impl BlockExecution {
             let val = serde_json::to_vec(&worker).ok()?;
             self.put(MirasetApp::worker_key(&w_id), val);
         }
+        // A zero allowance reads as absent, so it is deleted rather than stored (TODO 8.5.1).
         for ((client, coordinator), remaining) in std::mem::take(&mut self.local_allowances) {
-            self.put(
-                MirasetApp::allowance_key(&client, &coordinator),
-                remaining.to_be_bytes().to_vec(),
-            );
+            let key = MirasetApp::allowance_key(&client, &coordinator);
+            if remaining == 0 {
+                self.delete(key);
+            } else {
+                self.put(key, remaining.to_be_bytes().to_vec());
+            }
         }
         for (addr, acc) in std::mem::take(&mut self.local_accounts) {
             let val = serde_json::to_vec(&acc).ok()?;

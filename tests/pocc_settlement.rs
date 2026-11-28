@@ -4,6 +4,7 @@
 //! payment must move exactly `tokens × price` from the client to the worker's owner.
 
 use ed25519_dalek::SigningKey;
+use miraset_chain::app::MirasetApp;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
@@ -319,6 +320,12 @@ fn test_receipts_need_the_clients_allowance() {
     );
     let coordinator = address(&pocc.coordinator);
     wait("revoked", || node.allowance(&client, &coordinator) == 0);
+    // A revoked (zero) allowance leaves no entry in state (TODO 8.5.1 open item 5).
+    let stored = node
+        .block_tree_camera()
+        .snapshot()
+        .committed_app_state(&MirasetApp::allowance_key(&client, &coordinator));
+    assert_eq!(stored, None, "a zero allowance is deleted, not stored");
     assert!(
         node.submit_receipt(pocc.receipt("after-revoke", &client, TOKENS))
             .is_err()

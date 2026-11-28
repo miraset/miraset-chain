@@ -158,6 +158,10 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   (the genesis hash, stored epochs and receipt encoding changed): a devnet created before it
   fails closed on start ("genesis_hash mismatch") and must be recreated; an old `genesis.json`
   without a `protocol` section loads but has no coordinator or governance key.
+  Since 2026-11-28 a zero allowance (revoked or spent) is deleted from state, which changes the
+  state root of every block that zeroes one: recreate devnets created before (`docker compose
+  down -v`), or a node resyncing old blocks refuses them. A node whose stored protocol
+  parameters do not parse refuses to start.
 - A consensus safety halt (guard fault, chain write failure, or a panic on any `hs-*` consensus
   thread) makes `/v1/health` return 503
   `{"status":"halted","reason":…}` and the process exit with code 3 after 5s; compose restarts it

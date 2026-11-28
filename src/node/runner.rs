@@ -110,10 +110,8 @@ fn check_epoch_length_matches_genesis<K: KVStore>(
     store: &K,
     epoch_length: u32,
 ) -> Result<(), String> {
-    let committed: ProtocolParams = store
-        .committed_app_state(&MirasetApp::protocol_params_key())
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
+    let raw = store.committed_app_state(&MirasetApp::protocol_params_key());
+    let committed = ProtocolParams::from_stored(raw.as_deref())?;
     if committed.consensus_epoch_length != epoch_length {
         return Err(format!(
             "epoch_length {epoch_length} does not match genesis consensus_epoch_length {}",
@@ -481,13 +479,14 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         self.committed_time_ms() / 1000 >= end
     }
 
-    /// Genesis protocol parameters from committed state (defaults if absent).
+    /// Genesis protocol parameters from committed state (defaults if absent). Unreadable ones
+    /// were refused at startup; after disk corruption at run time they are logged, then
+    /// defaults.
     pub fn protocol_params(&self) -> ProtocolParams {
         let snapshot = self.block_tree_camera().snapshot();
-        snapshot
-            .committed_app_state(&MirasetApp::protocol_params_key())
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .unwrap_or_default()
+        let raw = snapshot.committed_app_state(&MirasetApp::protocol_params_key());
+        ProtocolParams::from_stored(raw.as_deref())
+            .unwrap_or_else(crate::core::types::default_params_after_corruption)
     }
 
     pub fn get_worker(&self, worker_id: &str) -> Option<WorkerInfo> {
