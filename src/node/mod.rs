@@ -1,9 +1,11 @@
 pub mod admission;
+pub mod block_contents;
 pub mod config;
 pub mod genesis;
 pub mod runner;
 
 pub use admission::AdmissionError;
+pub use block_contents::BlockContents;
 pub use config::{DEFAULT_EPOCH_LENGTH, NodeConfig};
 pub use genesis::{GenesisAccount, GenesisConfig, GenesisValidator};
 pub use runner::{

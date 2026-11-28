@@ -22,6 +22,7 @@ use crate::core::types::{
 };
 use crate::mempool::Mempool;
 use crate::node::admission::{self, AdmissionError};
+use crate::node::block_contents::BlockContents;
 use crate::node::config::NodeConfig;
 use crate::observability::{
     AdmissionKind, AdmissionReject, Lifecycle, NodeMetrics, NotReadyReason, ReadinessInput,
@@ -552,6 +553,30 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             .block_at_height(BlockHeight::new(height))
             .ok()
             .flatten()
+    }
+
+    /// Hash and contents of the committed block at `height`: `Ok(None)` above the highest
+    /// committed height, `Err` when the committed block's data cannot be read or decoded (a
+    /// store fault: committed payloads were validated).
+    pub fn committed_block_contents(
+        &self,
+        height: u64,
+    ) -> Result<Option<(CryptoHash, BlockContents)>, String> {
+        let Some(hash) = self.committed_block_at_height(height) else {
+            return Ok(None);
+        };
+        let data = self
+            .block_tree_camera()
+            .snapshot()
+            .block_data(&hash)
+            .map_err(|e| format!("block data unreadable: {e:?}"))?;
+        let first = data
+            .as_ref()
+            .and_then(|data| data.vec().first())
+            .map(|datum| datum.bytes().as_slice());
+        let contents = BlockContents::from_block_data(first)
+            .ok_or_else(|| "committed block payload does not decode".to_string())?;
+        Ok(Some((hash, contents)))
     }
 
     /// Check a transaction against committed state, then admit it to the local mempool.

@@ -1,5 +1,8 @@
 //! Commit observation: on each `commit_block` event from the observer node, read the committed
 //! state of everything still pending and stamp what has committed with the event's arrival.
+//! Receipts are confirmed from block contents (`GET /v1/blocks/{height}`, TODO 8.5.3): one read
+//! per committed block instead of one per pending receipt, each stamped with its own block's
+//! event. Events without a height fall back to reading each pending task.
 //!
 //! Resolution: an item committed by a block that arrives while a read round is in flight is
 //! stamped with the earlier event, so latencies can be low by up to one round; the report
@@ -9,7 +12,7 @@ use super::driver::task_settled;
 use super::http::RpcClient;
 use super::tracker::{Tracker, Window, lock};
 use crate::core::types::{AccountState, CommitEvent};
-use crate::rpc::ApiResponse;
+use crate::rpc::{ApiResponse, BlockAtHeightResponse, LatestBlockResponse};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +22,8 @@ use tokio::time::Instant;
 
 /// Most pending receipts of one stream checked per read round.
 const RECEIPT_SCAN_LIMIT: usize = 256;
+/// Committed blocks read concurrently when confirming receipts from block contents.
+const BLOCK_READ_WINDOW: u64 = 4;
 /// Consecutive unsettled receipts after which a stream's scan stops for this round.
 const UNSETTLED_RUN: usize = 3;
 
@@ -146,6 +151,9 @@ impl Observer {
         mut events: mpsc::UnboundedReceiver<(Instant, CommitEvent)>,
         mut stop: watch::Receiver<bool>,
     ) -> ObserverLog {
+        // The next committed height whose receipts are not yet read: after the tip at start
+        // (blocks before it hold none of this run's receipts), else the first event's.
+        let mut next_block = self.latest_height().await.map(|h| h.saturating_add(1));
         let mut log = ObserverLog {
             blocks: BlockStats::new(self.window),
             max_round: Duration::ZERO,
@@ -163,12 +171,15 @@ impl Observer {
             // block that committed the item).
             let mut latest = first;
             log.blocks.record(&seen(&latest));
+            let mut batch = vec![(latest.1.height, latest.0)];
             while let Ok(next) = events.try_recv() {
                 log.blocks.record(&seen(&next));
+                batch.push((next.1.height, next.0));
                 latest = next;
             }
             let round_start = Instant::now();
             log.read_errors += self.read_round(latest.0).await;
+            log.read_errors += self.read_receipts(&batch, &mut next_block).await;
             let round = round_start.elapsed();
             log.max_round = log.max_round.max(round);
             log.total_round += round;
@@ -180,24 +191,69 @@ impl Observer {
         log
     }
 
-    /// Read committed state for every pending sender and receipt stream; returns read errors.
-    async fn read_round(&self, at: Instant) -> usize {
-        let (senders, streams) = {
-            let tracker = lock(&self.tracker);
-            (tracker.senders_with_pending(), tracker.receipt_streams())
+    /// Confirm receipts from the blocks committed up to the highest height in `batch` (events
+    /// with their arrival), from `next_block` on; a block between two events is stamped with
+    /// the arrival of the next event after it. Without heights, reads each pending task
+    /// instead. Returns read errors; a failed block read is retried next round.
+    async fn read_receipts(
+        &self,
+        batch: &[(Option<u64>, Instant)],
+        next_block: &mut Option<u64>,
+    ) -> usize {
+        let at = batch.last().map_or_else(Instant::now, |(_, at)| *at);
+        let heights: Option<Vec<(u64, Instant)>> =
+            batch.iter().map(|(h, at)| h.map(|h| (h, *at))).collect();
+        let Some(heights) = heights.filter(|_| lock(&self.tracker).receipt_streams() > 0) else {
+            return self.scan_receipts(at).await;
         };
-        let mut reads = JoinSet::new();
-        for sender in senders {
-            let client = self.client.clone();
-            let url = format!("{}/v1/accounts/{}", self.node_url, self.senders[sender]);
-            let tracker = Arc::clone(&self.tracker);
-            reads.spawn(async move {
-                let account: ApiResponse<AccountState> = client.get_json(&url).await.ok()?;
-                let nonce = account.data?.nonce;
-                lock(&tracker).confirm_txs(sender, nonce, at);
-                Some(())
-            });
+        let Some(top) = heights.iter().map(|(h, _)| *h).max() else {
+            return 0;
+        };
+        let from = next_block.get_or_insert(heights.iter().map(|(h, _)| *h).min().unwrap_or(top));
+        while *from <= top {
+            // A window of blocks read concurrently, applied in height order up to the first
+            // failure (retried next round, then stamped with that round's event: an upper bound).
+            let end = top.min(from.saturating_add(BLOCK_READ_WINDOW - 1));
+            let mut reads = JoinSet::new();
+            for height in *from..=end {
+                let client = self.client.clone();
+                let url = format!("{}/v1/blocks/{height}", self.node_url);
+                reads.spawn(async move {
+                    let response: Option<ApiResponse<BlockAtHeightResponse>> =
+                        client.get_json(&url).await.ok();
+                    (height, response.and_then(|r| r.data))
+                });
+            }
+            let mut blocks = std::collections::BTreeMap::new();
+            while let Some(Ok((height, block))) = reads.join_next().await {
+                blocks.insert(height, block);
+            }
+            for height in *from..=end {
+                let Some(Some(block)) = blocks.remove(&height) else {
+                    return 1;
+                };
+                let arrived = arrival_of(&heights, height).unwrap_or(at);
+                let mut tracker = lock(&self.tracker);
+                for task_id in &block.contents.receipts {
+                    tracker.confirm_receipt_by_task(task_id, arrived);
+                }
+                *from = height + 1;
+            }
         }
+        0
+    }
+
+    /// Highest committed height of the observer node, if readable.
+    async fn latest_height(&self) -> Option<u64> {
+        let url = format!("{}/v1/blocks/latest", self.node_url);
+        let response: ApiResponse<LatestBlockResponse> = self.client.get_json(&url).await.ok()?;
+        response.data?.height
+    }
+
+    /// Read each pending receipt's task (events without heights).
+    async fn scan_receipts(&self, at: Instant) -> usize {
+        let streams = lock(&self.tracker).receipt_streams();
+        let mut reads = JoinSet::new();
         for stream in 0..streams {
             let client = self.client.clone();
             let base = self.node_url.clone();
@@ -212,6 +268,40 @@ impl Observer {
         }
         errors
     }
+
+    /// Read committed state for every pending sender; returns read errors.
+    async fn read_round(&self, at: Instant) -> usize {
+        let senders = lock(&self.tracker).senders_with_pending();
+        let mut reads = JoinSet::new();
+        for sender in senders {
+            let client = self.client.clone();
+            let url = format!("{}/v1/accounts/{}", self.node_url, self.senders[sender]);
+            let tracker = Arc::clone(&self.tracker);
+            reads.spawn(async move {
+                let account: ApiResponse<AccountState> = client.get_json(&url).await.ok()?;
+                let nonce = account.data?.nonce;
+                lock(&tracker).confirm_txs(sender, nonce, at);
+                Some(())
+            });
+        }
+        let mut errors = 0;
+        while let Some(result) = reads.join_next().await {
+            if !matches!(result, Ok(Some(()))) {
+                errors += 1;
+            }
+        }
+        errors
+    }
+}
+
+/// Arrival of the first event at or above `height` (a block is committed no later than the
+/// event of a block above it).
+fn arrival_of(events: &[(u64, Instant)], height: u64) -> Option<Instant> {
+    events
+        .iter()
+        .filter(|(h, _)| *h >= height)
+        .min_by_key(|(h, _)| *h)
+        .map(|(_, at)| *at)
 }
 
 /// Confirm a stream's settled receipts. A node proposes a stream's receipts in task order, so
@@ -284,6 +374,18 @@ mod tests {
         assert_eq!(report.max_interval_ms, Some(600.0));
         assert_eq!(report.mean_txs_per_block, 10.0);
         assert_eq!(report.max_txs_per_block, 20);
+    }
+
+    #[test]
+    fn test_a_block_is_stamped_with_the_next_event_at_or_above_it() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        // Events for heights 5 and 8 (6 and 7 had none: a dropped or coalesced stream).
+        let events = [(5, at(100)), (8, at(400))];
+        assert_eq!(arrival_of(&events, 5), Some(at(100)));
+        assert_eq!(arrival_of(&events, 6), Some(at(400)));
+        assert_eq!(arrival_of(&events, 8), Some(at(400)));
+        assert_eq!(arrival_of(&events, 9), None);
     }
 
     #[test]

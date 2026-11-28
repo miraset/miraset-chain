@@ -32,7 +32,7 @@ document records the engineering contract chosen for the devnet, not a productio
 | `GET /v1/epochs/current`, `/v1/epochs/{id}` | committed epoch | `200`, `404` |
 | `GET /v1/tasks/{task_id}` | `{task_id, settled}`: whether a receipt for the task committed; unknown tasks are `settled: false`, which on a stale node can be a false negative | `200` |
 | `GET /v1/blocks/latest` | `{highest_committed_block, height}` from one snapshot | `200` |
-| `GET /v1/blocks/{height}` | `{height, hash}` of a committed block | `200`, `404` above the tip |
+| `GET /v1/blocks/{height}` | `{height, hash, timestamp_ms, transactions, receipts}` of a committed block: proposer time (Unix ms, 0 without data) and the ids of its items in block order, transactions as `"<sender>:<nonce>"` and receipts as task ids (the ids the submit calls return); at most one 8 MiB block's worth (≈ 2.5 MB of JSON for a full block; at most 4 such reads decode at once per node, others wait within the request timeout) | `200`, `404` above the tip, `500` if the committed block cannot be read |
 | `GET /v1/mempool` | `{pending_txs, pending_receipts}` on this node | `200` |
 | `GET /v1/params` | genesis protocol parameters: `coordinators`, `governance` (hex keys), `price_per_token`, `epoch_reward_budget`, `epoch_seconds`, `consensus_epoch_length` | `200` |
 | `GET /v1/allowances/{client}/{coordinator}` | `{client, coordinator, remaining}`: what the coordinator may still charge the client through receipts | `200` |

@@ -7,7 +7,7 @@
 
 use super::stats::LatencySummary;
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -65,6 +65,8 @@ pub struct Tracker {
     window: Window,
     tx_pending: Vec<VecDeque<Pending<u64>>>,
     receipt_pending: Vec<VecDeque<Pending<String>>>,
+    /// Stream of each pending receipt, for confirmations read from block contents.
+    receipt_stream: HashMap<String, usize>,
     tx: KindLog,
     receipt: KindLog,
 }
@@ -108,6 +110,7 @@ impl Tracker {
             window,
             tx_pending: (0..senders).map(|_| VecDeque::new()).collect(),
             receipt_pending: (0..receipt_streams).map(|_| VecDeque::new()).collect(),
+            receipt_stream: HashMap::new(),
             tx: KindLog::default(),
             receipt: KindLog::default(),
         }
@@ -147,6 +150,7 @@ impl Tracker {
 
     pub fn record_admitted_receipt(&mut self, stream: usize, task_id: String, scheduled: Instant) {
         self.record_admitted(Kind::Receipt, scheduled);
+        self.receipt_stream.insert(task_id.clone(), stream);
         self.receipt_pending[stream].push_back(Pending {
             key: task_id,
             scheduled,
@@ -217,12 +221,21 @@ impl Tracker {
     /// Task `task_id` of a stream is settled, observed at `at`. Receipts commit independently
     /// (a receipt the chain refuses must not hide the ones after it), so any position matches.
     pub fn confirm_receipt(&mut self, stream: usize, task_id: &str, at: Instant) {
+        self.receipt_stream.remove(task_id);
         let queue = &mut self.receipt_pending[stream];
         let Some(position) = queue.iter().position(|p| p.key == task_id) else {
             return;
         };
         if let Some(pending) = queue.remove(position) {
             self.record_commit(Kind::Receipt, pending.scheduled, at);
+        }
+    }
+
+    /// Task `task_id` is in a committed block observed at `at`; ignored unless it is one of
+    /// this run's pending receipts.
+    pub fn confirm_receipt_by_task(&mut self, task_id: &str, at: Instant) {
+        if let Some(stream) = self.receipt_stream.get(task_id).copied() {
+            self.confirm_receipt(stream, task_id, at);
         }
     }
 
@@ -351,6 +364,20 @@ mod tests {
         assert_eq!(report.committed, 3);
         assert_eq!(report.lost, 3);
         assert_eq!(report.uncommitted, 0);
+    }
+
+    #[test]
+    fn test_receipts_are_confirmed_by_task_id_from_block_contents() {
+        let base = Instant::now();
+        let mut tracker = Tracker::new(window(base, 0, 1000), 0, 2);
+        tracker.record_admitted_receipt(0, "a".into(), base);
+        tracker.record_admitted_receipt(1, "b".into(), base);
+        tracker.confirm_receipt_by_task("b", at(base, 50));
+        tracker.confirm_receipt_by_task("b", at(base, 90)); // already confirmed
+        tracker.confirm_receipt_by_task("someone-else", at(base, 90));
+        assert_eq!(tracker.pending(), 1);
+        assert_eq!(tracker.pending_tasks(0, 10), vec!["a".to_string()]);
+        assert_eq!(tracker.report(Kind::Receipt).committed, 1);
     }
 
     #[test]

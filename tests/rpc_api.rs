@@ -522,6 +522,50 @@ async fn test_rpc_block_height_queries_match_latest() {
 }
 
 #[tokio::test]
+async fn test_rpc_block_lists_the_ids_of_the_items_it_committed() {
+    let (node, chain_id) = setup_test_node();
+    let app = create_router(RpcState {
+        node: Arc::clone(&node),
+        chain_id,
+    });
+    let tx = signed_transfer(&payer(), 0, 200);
+    let receipt = signed_receipt("task_in_block", &client_address());
+    assert_eq!(
+        post(&app, "/v1/transactions", &tx).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        post(&app, "/v1/receipts", &receipt).await,
+        StatusCode::ACCEPTED
+    );
+
+    let tx_id = format!("{}:0", address(&payer()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (mut transactions, mut receipts) = (Vec::new(), Vec::new());
+    let mut next_height = 1;
+    while !(transactions.contains(&tx_id) && receipts.iter().any(|id| id == "task_in_block")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "items not found in committed blocks"
+        );
+        let (status, block) =
+            get_json::<BlockAtHeightResponse>(&app, &format!("/v1/blocks/{next_height}")).await;
+        if status == StatusCode::OK {
+            let block = block.data.unwrap();
+            assert!(
+                block.contents.timestamp_ms > 0,
+                "committed blocks carry their time"
+            );
+            transactions.extend(block.contents.transactions);
+            receipts.extend(block.contents.receipts);
+            next_height += 1;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_rpc_contract_is_versioned_and_admission_is_not_finality() {
     let (node, chain_id) = setup_test_node();
     let app = create_router(RpcState { node, chain_id });

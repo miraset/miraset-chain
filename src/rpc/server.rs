@@ -35,7 +35,7 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 /// Longest a request (other than the event stream) may take, including reading its body;
 /// slower ones get 408.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-use crate::node::{AdmissionError, MirasetNode};
+use crate::node::{AdmissionError, BlockContents, MirasetNode};
 
 /// Response for health check.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -173,6 +173,9 @@ pub struct LatestBlockResponse {
 pub struct BlockAtHeightResponse {
     pub height: u64,
     pub hash: String,
+    /// Proposer time, transaction ids (`sender:nonce`) and receipt task ids (TODO 8.5.3).
+    #[serde(flatten)]
+    pub contents: BlockContents,
 }
 
 /// Task settlement status response for Coordinator / client tracking.
@@ -501,6 +504,9 @@ where
     )
 }
 
+/// Block-content reads decoding at once, process-wide.
+static BLOCK_CONTENT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 async fn block_at_height_handler<K, N>(
     State(state): State<RpcState<K, N>>,
     Path(height): Path<u64>,
@@ -510,18 +516,36 @@ where
     N: Network + Send + Sync + 'static,
 {
     let meta = read_meta(&state);
-    match state.node.committed_block_at_height(height) {
-        Some(hash) => (
+    // A full block decodes 8 MiB into ~2.5 MB of ids: off the async workers, and only a few at
+    // once per process (the request timeout bounds the wait).
+    let Ok(_permit) = BLOCK_CONTENT_READS.acquire().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiResponse::err("block reads unavailable").with_meta(meta)),
+        );
+    };
+    let node = Arc::clone(&state.node);
+    let read = tokio::task::spawn_blocking(move || node.committed_block_contents(height)).await;
+    match read.unwrap_or_else(|e| Err(format!("block read task failed: {e}"))) {
+        Err(error) => {
+            tracing::error!(height, %error, "committed block contents unreadable");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::err("committed block unreadable").with_meta(meta)),
+            )
+        }
+        Ok(Some((hash, contents))) => (
             StatusCode::OK,
             Json(
                 ApiResponse::ok(BlockAtHeightResponse {
                     height,
                     hash: hex::encode(hash.bytes()),
+                    contents,
                 })
                 .with_meta(meta),
             ),
         ),
-        None => (
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(ApiResponse::err("no committed block at this height").with_meta(meta)),
         ),
