@@ -58,6 +58,7 @@ pub fn worker_id(run_id: u64, stream: usize) -> String {
 /// A receipt for `RECEIPT_TOKENS` paid by `client_address`, priced at `price_per_token`, signed
 /// by the coordinator and by the worker's owner key.
 pub fn signed_receipt(
+    chain_id: u64,
     coordinator: &SigningKey,
     worker_owner: &SigningKey,
     task_id: String,
@@ -77,8 +78,8 @@ pub fn signed_receipt(
         cost,
         cost,
     );
-    receipt.sign_with(coordinator);
-    receipt.sign_as_worker(worker_owner);
+    receipt.sign_with(coordinator, chain_id);
+    receipt.sign_as_worker(worker_owner, chain_id);
     receipt
 }
 
@@ -117,6 +118,7 @@ mod tests {
         let coordinator = derive_key(3, "coordinator", 0);
         let owner = derive_key(3, "worker", 0);
         let receipt = signed_receipt(
+            7,
             &coordinator,
             &owner,
             task_id(3, 0, 1),
@@ -124,8 +126,15 @@ mod tests {
             "w",
             2,
         );
-        assert!(receipt.verify_signature().is_ok());
-        assert!(receipt.verify_worker_signature(&address(&owner)).is_ok());
+        assert!(receipt.verify_signature(7).is_ok());
+        assert!(receipt.verify_worker_signature(&address(&owner), 7).is_ok());
+        // Signed for chain 7: neither signature holds on another chain.
+        assert!(receipt.verify_signature(8).is_err());
+        assert!(
+            receipt
+                .verify_worker_signature(&address(&owner), 8)
+                .is_err()
+        );
         assert_eq!(receipt.client_cost, RECEIPT_TOKENS * 2);
         assert_eq!(receipt.worker_reward, RECEIPT_TOKENS * 2);
         assert!(receipt.client_confirmed);

@@ -980,8 +980,8 @@ async fn run_devnet_demo() {
         500,
         500,
     );
-    receipt1.sign_with(&coordinator_key);
-    receipt1.sign_as_worker(&worker_owner_key);
+    receipt1.sign_with(&coordinator_key, chain_id);
+    receipt1.sign_as_worker(&worker_owner_key, chain_id);
     println!(
         "    - Worker: {} completed task '{}' (250 tokens; Alice pays 500 to the worker's owner)",
         receipt1.worker_id, receipt1.task_id

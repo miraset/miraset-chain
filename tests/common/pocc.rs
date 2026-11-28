@@ -7,6 +7,9 @@ use miraset_chain::core::types::{
     AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, ProtocolParams, Transaction, WorkerBondAction,
 };
 
+/// The chain the PoCC test node runs (genesis and `NodeConfig::devnet`): receipts are signed
+/// for it.
+pub const CHAIN_ID: u64 = 1337;
 pub const PRICE_PER_TOKEN: u64 = 2;
 pub const EPOCH_REWARD_BUDGET: u64 = 6_944;
 /// Short epochs so tests can close one; production default is 3600.
@@ -108,8 +111,8 @@ impl Pocc {
 
     /// (Re-)sign a receipt as coordinator and worker.
     pub fn sign(&self, receipt: &mut ComputeReceipt) {
-        receipt.sign_with(&self.coordinator);
-        receipt.sign_as_worker(&self.worker_owner);
+        receipt.sign_with(&self.coordinator, CHAIN_ID);
+        receipt.sign_as_worker(&self.worker_owner, CHAIN_ID);
     }
 
     /// A governance transaction to a system recipient.

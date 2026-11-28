@@ -38,6 +38,8 @@ pub(super) struct BlockExecution {
     epoch_modified: bool,
     /// Genesis protocol parameters (coordinators, governance, price, reward budget).
     params: ProtocolParams,
+    /// The chain receipt signatures must be made for.
+    chain_id: u64,
     /// Which transaction signatures were already verified outside execution.
     signatures: SignatureCheck,
 }
@@ -45,7 +47,7 @@ pub(super) struct BlockExecution {
 type Tree<'a, 'b, K> = AppBlockTreeView<'a, K>;
 
 impl BlockExecution {
-    pub(super) fn new<K: KVStore>(tree: &Tree<'_, '_, K>) -> Self {
+    pub(super) fn new<K: KVStore>(tree: &Tree<'_, '_, K>, chain_id: u64) -> Self {
         Self {
             updates: AppStateUpdates::new(),
             committed_entries: BTreeMap::new(),
@@ -62,6 +64,7 @@ impl BlockExecution {
             current_epoch: MirasetApp::read_current_epoch(tree),
             epoch_modified: false,
             params: MirasetApp::read_protocol_params(tree),
+            chain_id,
             signatures: SignatureCheck::Inline,
         }
     }
@@ -457,7 +460,7 @@ impl BlockExecution {
         if !self.params.is_coordinator(&receipt.coordinator_pubkey) {
             return None;
         }
-        receipt.verify_signature().ok()?;
+        receipt.verify_signature(self.chain_id).ok()?;
 
         let t_key = MirasetApp::task_key(&receipt.task_id);
         if tree.app_state(&t_key).is_some() || self.local_tasks.contains(&receipt.task_id) {
@@ -474,7 +477,7 @@ impl BlockExecution {
             return None;
         }
         receipt
-            .verify_worker_signature(&worker.owner_address)
+            .verify_worker_signature(&worker.owner_address, self.chain_id)
             .ok()?;
 
         // Every settled job is paid: JobCost = output tokens × PRICE_PER_TOKEN (REWARDS §6),

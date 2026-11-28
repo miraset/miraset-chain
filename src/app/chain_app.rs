@@ -68,6 +68,8 @@ const MAX_FAILED_CANDIDATES: usize = 256;
 /// Application state machine implementing `hotstuff_rs::app::App`.
 pub struct MirasetApp {
     mempool: Mempool,
+    /// The chain receipts are signed for (TODO 8.5.1: receipt signing bytes carry it).
+    chain_id: u64,
     /// Block production and validation timings, when the node exports metrics.
     metrics: Option<std::sync::Arc<crate::observability::NodeMetrics>>,
     empty_block_interval: std::time::Duration,
@@ -77,9 +79,10 @@ pub struct MirasetApp {
 }
 
 impl MirasetApp {
-    pub fn new(mempool: Mempool) -> Self {
+    pub fn new(mempool: Mempool, chain_id: u64) -> Self {
         Self {
             mempool,
+            chain_id,
             metrics: None,
             empty_block_interval: std::time::Duration::ZERO,
             min_block_interval: std::time::Duration::ZERO,
@@ -330,10 +333,17 @@ impl MirasetApp {
     fn compute_state_updates_with_commitment<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
         payload: &BlockPayload,
+        chain_id: u64,
     ) -> Option<(AppStateUpdates, [u8; 32])> {
         // Only used where no cache is at hand (empty blocks, tests): nothing to skip.
         let no_cache = crate::mempool::SignatureCache::with_capacity(1);
-        Self::execute_payload(tree, payload, &mut ValidationPhases::default(), &no_cache)
+        Self::execute_payload(
+            tree,
+            payload,
+            &mut ValidationPhases::default(),
+            &no_cache,
+            chain_id,
+        )
     }
 
     /// Execute `payload` as validators do, recording how long each phase took in `phases`.
@@ -342,6 +352,7 @@ impl MirasetApp {
         payload: &BlockPayload,
         phases: &mut ValidationPhases,
         cache: &crate::mempool::SignatureCache,
+        chain_id: u64,
     ) -> Option<(AppStateUpdates, [u8; 32])> {
         // Signatures first, across threads; execution then skips them (see signatures.rs).
         let start = std::time::Instant::now();
@@ -351,7 +362,8 @@ impl MirasetApp {
             return None;
         }
         let start = std::time::Instant::now();
-        let mut execution = BlockExecution::new(tree).with_signatures(SignatureCheck::AllVerified);
+        let mut execution =
+            BlockExecution::new(tree, chain_id).with_signatures(SignatureCheck::AllVerified);
         execution.set_block_time(tree, payload.timestamp_ms)?;
         for tx in &payload.transactions {
             execution.apply_transaction(tree, tx)?;
@@ -394,8 +406,8 @@ impl<K: KVStore> App<K> for MirasetApp {
         );
         // Block time: the local clock, but always after the parent block's (TODO 8.5.1).
         let timestamp_ms = now_ms().max(Self::read_chain_time_ms(tree).saturating_add(1));
-        let mut execution =
-            BlockExecution::new(tree).with_signatures(SignatureCheck::Verified(verified));
+        let mut execution = BlockExecution::new(tree, self.chain_id)
+            .with_signatures(SignatureCheck::Verified(verified));
         execution
             .set_block_time(tree, timestamp_ms)
             .expect("a timestamp after the parent's is always accepted");
@@ -480,7 +492,7 @@ impl<K: KVStore> App<K> for MirasetApp {
                     .with_state_root(state_root),
                 updates,
             ),
-            None => Self::empty_block(tree, timestamp_ms),
+            None => Self::empty_block(tree, timestamp_ms, self.chain_id),
         };
         // Validators refuse anything over the limit; the byte accounting above keeps blocks
         // within it, and this check keeps an accounting error from stalling the chain.
@@ -490,7 +502,7 @@ impl<K: KVStore> App<K> for MirasetApp {
                 receipts = payload.compute_receipts.len(),
                 "produced block exceeds MAX_BLOCK_BYTES; proposing an empty block instead"
             );
-            Self::empty_block(tree, timestamp_ms)
+            Self::empty_block(tree, timestamp_ms, self.chain_id)
         } else {
             (payload, app_state_updates)
         };
@@ -522,6 +534,7 @@ impl<K: KVStore> App<K> for MirasetApp {
             Some(now_ms()),
             &mut phases,
             self.mempool.signature_cache(),
+            self.chain_id,
         );
         if let Some(metrics) = &self.metrics {
             // Phases only for blocks that ran every phase: an invalid block stops early and
@@ -545,6 +558,7 @@ impl<K: KVStore> App<K> for MirasetApp {
             None,
             &mut ValidationPhases::default(),
             self.mempool.signature_cache(),
+            self.chain_id,
         )
     }
 }
@@ -554,10 +568,12 @@ impl MirasetApp {
     fn empty_block<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
         timestamp_ms: u64,
+        chain_id: u64,
     ) -> (BlockPayload, AppStateUpdates) {
         let payload = BlockPayload::default().with_timestamp_ms(timestamp_ms);
-        let (updates, state_root) = Self::compute_state_updates_with_commitment(tree, &payload)
-            .expect("empty block state commitment must succeed");
+        let (updates, state_root) =
+            Self::compute_state_updates_with_commitment(tree, &payload, chain_id)
+                .expect("empty block state commitment must succeed");
         (payload.with_state_root(state_root), updates)
     }
 
@@ -588,6 +604,7 @@ impl MirasetApp {
         clock_ms: Option<u64>,
         phases: &mut ValidationPhases,
         cache: &crate::mempool::SignatureCache,
+        chain_id: u64,
     ) -> ValidateBlockResponse {
         let block = request.proposed_block();
         let start = std::time::Instant::now();
@@ -610,7 +627,7 @@ impl MirasetApp {
             return ValidateBlockResponse::Invalid;
         }
 
-        match Self::execute_payload(request.block_tree(), &payload, phases, cache) {
+        match Self::execute_payload(request.block_tree(), &payload, phases, cache, chain_id) {
             Some((updates, computed_state_root)) if computed_state_root == payload.state_root => {
                 ValidateBlockResponse::Valid {
                     app_state_updates: Some(updates),
@@ -670,7 +687,7 @@ mod tests {
         );
         mempool.insert_receipt(receipt).unwrap();
 
-        let app = MirasetApp::new(mempool);
+        let app = MirasetApp::new(mempool, 1337);
         assert_eq!(app.mempool().tx_count(), 1);
         assert_eq!(app.mempool().receipt_count(), 1);
     }
@@ -693,19 +710,20 @@ mod tests {
         );
 
         // Before signing, signature is empty and must be rejected.
-        assert!(receipt.verify_signature().is_err());
+        assert!(receipt.verify_signature(1337).is_err());
 
         // Sign with key
-        receipt.sign_with(&signing_key);
+        receipt.sign_with(&signing_key, 1337);
         assert!(!receipt.signature.is_empty());
         assert!(!receipt.coordinator_pubkey.is_empty());
 
-        // Valid signature verifies ok
-        assert!(receipt.verify_signature().is_ok());
+        // Valid signature verifies ok, on its own chain only
+        assert!(receipt.verify_signature(1337).is_ok());
+        assert!(receipt.verify_signature(1338).is_err());
 
         // Tampering with payload fails verification
         receipt.tokens_computed = 9999;
-        assert!(receipt.verify_signature().is_err());
+        assert!(receipt.verify_signature(1337).is_err());
     }
 
     #[test]

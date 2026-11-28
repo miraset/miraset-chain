@@ -162,6 +162,8 @@ pub fn check_system_transaction(
 
 /// Committed state a receipt is judged against.
 pub struct ReceiptContext<'a> {
+    /// The chain the node runs: receipts must be signed for it.
+    pub chain_id: u64,
     pub params: &'a ProtocolParams,
     pub task_settled: bool,
     /// The committed worker the receipt names, if registered.
@@ -237,10 +239,10 @@ pub fn check_receipt(
         ));
     }
     receipt
-        .verify_signature()
+        .verify_signature(ctx.chain_id)
         .map_err(AdmissionError::Invalid)?;
     receipt
-        .verify_worker_signature(&worker.owner_address)
+        .verify_worker_signature(&worker.owner_address, ctx.chain_id)
         .map_err(AdmissionError::Invalid)
 }
 
@@ -270,6 +272,7 @@ mod tests {
         AccountState { balance, nonce }
     }
 
+    const CHAIN: u64 = 1337;
     const COORDINATOR: u8 = 9;
     const WORKER_OWNER: u8 = 8;
     const PRICE: u64 = 2;
@@ -302,14 +305,14 @@ mod tests {
     fn signed_receipt() -> ComputeReceipt {
         let mut receipt =
             ComputeReceipt::new("task-1", "client", "worker-1", "coord", "m", "p", 5, 10, 10);
-        receipt.sign_with(&key(COORDINATOR));
-        receipt.sign_as_worker(&key(WORKER_OWNER));
+        receipt.sign_with(&key(COORDINATOR), CHAIN);
+        receipt.sign_as_worker(&key(WORKER_OWNER), CHAIN);
         receipt
     }
 
     fn resign(mut receipt: ComputeReceipt) -> ComputeReceipt {
-        receipt.sign_with(&key(COORDINATOR));
-        receipt.sign_as_worker(&key(WORKER_OWNER));
+        receipt.sign_with(&key(COORDINATOR), CHAIN);
+        receipt.sign_as_worker(&key(WORKER_OWNER), CHAIN);
         receipt
     }
 
@@ -323,6 +326,7 @@ mod tests {
         check_receipt(
             receipt,
             &ReceiptContext {
+                chain_id: CHAIN,
                 params: &params,
                 task_settled: settled,
                 worker,
@@ -430,16 +434,21 @@ mod tests {
                 Err(AdmissionError::Invalid(_))
             )
         };
+        // Signed correctly, but for another chain that shares the keys (TODO 8.5.1).
+        let mut other_chain = signed_receipt();
+        other_chain.sign_with(&key(COORDINATOR), CHAIN + 1);
+        other_chain.sign_as_worker(&key(WORKER_OWNER), CHAIN + 1);
+        assert!(invalid(&other_chain));
         // Self-signed by a key that is not a genesis coordinator.
         let mut forged = signed_receipt();
-        forged.sign_with(&key(77));
+        forged.sign_with(&key(77), CHAIN);
         assert!(invalid(&forged));
         // No worker signature, or one by another key.
         let mut unsigned = signed_receipt();
         unsigned.worker_signature.clear();
         assert!(invalid(&unsigned));
         let mut other = signed_receipt();
-        other.sign_as_worker(&key(78));
+        other.sign_as_worker(&key(78), CHAIN);
         assert!(invalid(&other));
         // Payload changed after signing.
         let mut tampered = signed_receipt();
@@ -620,6 +629,7 @@ mod tests {
         let (w, funded) = (worker(), account(100, 0));
         let params = params();
         let ctx = |allowance| ReceiptContext {
+            chain_id: CHAIN,
             params: &params,
             task_settled: false,
             worker: Some(&w),

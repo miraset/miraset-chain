@@ -26,7 +26,7 @@ document records the engineering contract chosen for the devnet, not a productio
 | Method and path | Purpose | Success |
 |---|---|---|
 | `POST /v1/transactions` | submit a signed `Transaction` | `202 {status: "pending", id: "<sender>:<nonce>"}` |
-| `POST /v1/receipts` | submit a `ComputeReceipt` co-signed by a genesis coordinator and the worker | `202 {status: "pending", id: "<task_id>"}` |
+| `POST /v1/receipts` | submit a `ComputeReceipt` co-signed by a genesis coordinator and the worker, each over `domain ‖ chain_id (u64 BE) ‖ version ‖ fields` (`MIRASET:RECEIPT:SIGN:v2` / `MIRASET:RECEIPT:WORKER:v2`; `chain_id` as in `GET /v1/health`) | `202 {status: "pending", id: "<task_id>"}` |
 | `GET /v1/accounts/{address}` | committed balance and nonce | `200`, `404` if absent |
 | `GET /v1/workers/{id}` | committed worker record | `200`, `404` |
 | `GET /v1/epochs/current`, `/v1/epochs/{id}` | committed epoch | `200`, `404` |

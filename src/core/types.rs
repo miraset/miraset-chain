@@ -7,10 +7,12 @@ pub const PROTOCOL_ENCODING_VERSION: u8 = 1;
 /// Domain-separation tags for cryptographic signing and commitments (PRD R03).
 pub const DOMAIN_TX_SIGN_V1: &[u8] = b"MIRASET:TX:SIGN:v1";
 pub const DOMAIN_TX_COMMIT_V1: &[u8] = b"MIRASET:TX:COMMIT:v1";
-pub const DOMAIN_RECEIPT_SIGN_V1: &[u8] = b"MIRASET:RECEIPT:SIGN:v1";
-/// Worker signatures sign the receipt under their own domain, so a coordinator signature can
-/// never stand in for a worker's (or the reverse).
-pub const DOMAIN_RECEIPT_WORKER_SIGN_V1: &[u8] = b"MIRASET:RECEIPT:WORKER:v1";
+/// Coordinator signatures over a receipt. v2 (TODO 8.5.1, 2026-11-28) adds the chain id after
+/// the domain, so a receipt signed for one chain never verifies on another that shares keys.
+pub const DOMAIN_RECEIPT_SIGN_V2: &[u8] = b"MIRASET:RECEIPT:SIGN:v2";
+/// Worker signatures sign the receipt under their own domain (the signer's role), so a
+/// coordinator signature can never stand in for a worker's (or the reverse).
+pub const DOMAIN_RECEIPT_WORKER_SIGN_V2: &[u8] = b"MIRASET:RECEIPT:WORKER:v2";
 pub const DOMAIN_RECEIPT_COMMIT_V1: &[u8] = b"MIRASET:RECEIPT:COMMIT:v1";
 pub const DOMAIN_BLOCK_COMMIT_V1: &[u8] = b"MIRASET:BLOCK:COMMIT:v1";
 pub const DOMAIN_STATE_COMMIT_V1: &[u8] = b"MIRASET:STATE:COMMIT:v1";
@@ -453,10 +455,17 @@ impl ComputeReceipt {
         }
     }
 
-    /// Canonical message bytes for cryptographic signature verification (domain-separated, length-prefixed).
-    pub fn canonical_sign_bytes(&self) -> Vec<u8> {
+    /// Bytes the coordinator signs on chain `chain_id`: domain, chain id, then the receipt's
+    /// fields (length-prefixed).
+    pub fn canonical_sign_bytes(&self, chain_id: u64) -> Vec<u8> {
+        self.sign_bytes_under(DOMAIN_RECEIPT_SIGN_V2, chain_id)
+    }
+
+    /// `domain ‖ chain_id (u64 BE) ‖ version ‖ fields`: the role is the domain.
+    fn sign_bytes_under(&self, domain: &[u8], chain_id: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(DOMAIN_RECEIPT_SIGN_V1);
+        bytes.extend_from_slice(domain);
+        bytes.extend_from_slice(&chain_id.to_be_bytes());
         bytes.push(self.version);
         write_length_prefixed(&mut bytes, self.task_id.as_bytes());
         write_length_prefixed(&mut bytes, self.client_address.as_bytes());
@@ -557,45 +566,50 @@ impl ComputeReceipt {
         Ok(hasher.finalize().into())
     }
 
-    /// Sign this receipt using an Ed25519 signing key.
-    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey) {
+    /// Sign this receipt as coordinator for chain `chain_id`.
+    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, chain_id: u64) {
         use ed25519_dalek::Signer;
-        let sign_bytes = self.canonical_sign_bytes();
+        let sign_bytes = self.canonical_sign_bytes(chain_id);
         let sig = signing_key.sign(&sign_bytes);
         self.signature = hex::encode(sig.to_bytes());
         self.coordinator_pubkey = hex::encode(signing_key.verifying_key().to_bytes());
     }
 
-    /// Bytes the worker signs: the receipt's signing bytes under the worker domain.
-    pub fn worker_sign_bytes(&self) -> Vec<u8> {
-        let mut bytes = DOMAIN_RECEIPT_WORKER_SIGN_V1.to_vec();
-        bytes.extend_from_slice(&self.canonical_sign_bytes()[DOMAIN_RECEIPT_SIGN_V1.len()..]);
-        bytes
+    /// Bytes the worker signs on chain `chain_id`: the same fields under the worker domain.
+    pub fn worker_sign_bytes(&self, chain_id: u64) -> Vec<u8> {
+        self.sign_bytes_under(DOMAIN_RECEIPT_WORKER_SIGN_V2, chain_id)
     }
 
-    /// Sign this receipt as the worker whose registered key is `signing_key`.
-    pub fn sign_as_worker(&mut self, signing_key: &ed25519_dalek::SigningKey) {
+    /// Sign this receipt, for chain `chain_id`, as the worker whose registered key is
+    /// `signing_key`.
+    pub fn sign_as_worker(&mut self, signing_key: &ed25519_dalek::SigningKey, chain_id: u64) {
         use ed25519_dalek::Signer;
-        let sig = signing_key.sign(&self.worker_sign_bytes());
+        let sig = signing_key.sign(&self.worker_sign_bytes(chain_id));
         self.worker_signature = hex::encode(sig.to_bytes());
     }
 
-    /// Verify the worker signature against the worker's registered key (hex).
-    pub fn verify_worker_signature(&self, worker_pubkey: &str) -> Result<(), &'static str> {
+    /// Verify the worker signature, made for chain `chain_id`, against the worker's registered
+    /// key (hex).
+    pub fn verify_worker_signature(
+        &self,
+        worker_pubkey: &str,
+        chain_id: u64,
+    ) -> Result<(), &'static str> {
         if self.worker_signature.is_empty() {
             return Err("missing worker signature");
         }
         verify_ed25519(
             worker_pubkey,
             &self.worker_signature,
-            &self.worker_sign_bytes(),
+            &self.worker_sign_bytes(chain_id),
         )
         .map_err(|_| "worker signature verification failed")
     }
 
-    /// Verify the coordinator signature against the key the receipt names. Whether that key is
-    /// an authorized coordinator is checked by the caller against `ProtocolParams`.
-    pub fn verify_signature(&self) -> Result<(), &'static str> {
+    /// Verify the coordinator signature, made for chain `chain_id`, against the key the receipt
+    /// names. Whether that key is an authorized coordinator is checked by the caller against
+    /// `ProtocolParams`.
+    pub fn verify_signature(&self, chain_id: u64) -> Result<(), &'static str> {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
         if self.version != PROTOCOL_ENCODING_VERSION {
@@ -624,7 +638,7 @@ impl ComputeReceipt {
         sig_arr.copy_from_slice(&sig_bytes);
         let sig = Signature::from_bytes(&sig_arr);
 
-        let sign_bytes = self.canonical_sign_bytes();
+        let sign_bytes = self.canonical_sign_bytes(chain_id);
         verifying_key
             .verify(&sign_bytes, &sig)
             .map_err(|_| "Ed25519 signature verification failed")
@@ -1533,7 +1547,7 @@ mod tests {
         let mut receipt = ComputeReceipt::new("t1", "alice", "w1", "c1", "m1", "p1", 10, 5, 4);
         receipt.version = 0;
         assert!(receipt.to_canonical_bytes().is_err());
-        assert!(receipt.verify_signature().is_err());
+        assert!(receipt.verify_signature(1).is_err());
 
         let block = BlockPayload {
             version: 2,
@@ -1619,12 +1633,12 @@ mod tests {
     fn test_coordinator_and_worker_signatures_are_not_interchangeable() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
         let mut receipt = ComputeReceipt::new("t", "c", "w", "co", "m", "p", 1, 1, 1);
-        receipt.sign_with(&key);
+        receipt.sign_with(&key, 1);
         // The coordinator signature, copied into the worker slot, is not a worker signature.
         receipt.worker_signature = receipt.signature.clone();
-        assert!(receipt.verify_worker_signature(&hex_key(5)).is_err());
-        receipt.sign_as_worker(&key);
-        assert!(receipt.verify_worker_signature(&hex_key(5)).is_ok());
+        assert!(receipt.verify_worker_signature(&hex_key(5), 1).is_err());
+        receipt.sign_as_worker(&key, 1);
+        assert!(receipt.verify_worker_signature(&hex_key(5), 1).is_ok());
         assert_ne!(receipt.worker_signature, receipt.signature);
     }
 }

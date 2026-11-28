@@ -40,6 +40,7 @@ pub struct MirasetNode<K: KVStore, N: Network + 'static> {
     pub network: N,
     pub commit_sender: broadcast::Sender<CommitEvent>,
     pub safety_halt: SafetyHalt,
+    chain_id: u64,
     metrics: Arc<NodeMetrics>,
     block_budget: Arc<BlockBudget>,
     lifecycle: Arc<Lifecycle>,
@@ -211,7 +212,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         let safety_halt = config.safety_halt.clone();
         let metrics = Arc::new(NodeMetrics::default());
         let block_budget = Arc::new(BlockBudget::new());
-        let app = MirasetApp::new(mempool.clone())
+        let app = MirasetApp::new(mempool.clone(), config.chain_id)
             .with_empty_block_interval(config.effective_empty_block_interval())
             .with_min_block_interval(config.effective_min_block_interval())
             .with_block_budget(Arc::clone(&block_budget))
@@ -352,6 +353,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             network,
             commit_sender,
             safety_halt,
+            chain_id: config.chain_id,
             metrics,
             block_budget,
             lifecycle: Arc::new(Lifecycle::default()),
@@ -604,6 +606,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 .then(|| self.get_account(&receipt.client_address))
                 .flatten();
             let ctx = admission::ReceiptContext {
+                chain_id: self.chain_id,
                 params: &params,
                 task_settled: self.is_task_settled(&receipt.task_id),
                 worker: worker.as_ref(),

@@ -391,6 +391,8 @@ const RECEIPTS_PER_CLIENT_PER_SEC: f64 = 32.0;
 /// Owners and the price for receipt streams: one worker per stream, funded with the minimum
 /// bond and registered before load starts (TODO 8.5.1).
 struct ReceiptWorkers {
+    /// The observer node's chain id: receipts are signed for it.
+    chain_id: u64,
     owners: Vec<SigningKey>,
     /// `clients_per_stream` client accounts per stream, stream after stream (receipts are paid
     /// by them, out of their allowances).
@@ -407,6 +409,7 @@ async fn prepare_receipt_workers(
         return Ok(None);
     }
     let params = driver::protocol_params(client, observer_url).await?;
+    let chain_id = driver::chain_id(client, observer_url).await?;
     let owners: Vec<SigningKey> = (0..config.receipt_streams())
         .map(|i| workload::derive_key(config.run_id, "worker", i))
         .collect();
@@ -459,6 +462,7 @@ async fn prepare_receipt_workers(
     )
     .await?;
     Ok(Some(ReceiptWorkers {
+        chain_id,
         owners,
         clients,
         price_per_token: params.price_per_token,
@@ -514,6 +518,7 @@ fn spawn_generators(
             };
             let stream = ReceiptStream {
                 index,
+                chain_id: workers.chain_id,
                 run_id: config.run_id,
                 coordinator: coordinator.clone(),
                 worker_owner: workers.owners[index].clone(),

@@ -161,7 +161,11 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   Since 2026-11-28 a zero allowance (revoked or spent) is deleted from state, which changes the
   state root of every block that zeroes one: recreate devnets created before (`docker compose
   down -v`), or a node resyncing old blocks refuses them. A node whose stored protocol
-  parameters do not parse refuses to start.
+  parameters do not parse refuses to start. Also since 2026-11-28 receipts are signed for the
+  chain (`MIRASET:RECEIPT:SIGN:v2` / `WORKER:v2`, chain id after the domain): receipts signed
+  the old way are refused, so coordinator and worker software must sign the new bytes. The
+  binding is the numeric chain id only: devnets that share coordinator or worker keys need
+  distinct `chain_id`s (the default is 1337). Transactions are not yet bound to the chain.
 - A consensus safety halt (guard fault, chain write failure, or a panic on any `hs-*` consensus
   thread) makes `/v1/health` return 503
   `{"status":"halted","reason":…}` and the process exit with code 3 after 5s; compose restarts it

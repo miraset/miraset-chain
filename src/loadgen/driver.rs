@@ -12,7 +12,7 @@ use crate::core::types::{
     AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, ProtocolParams, Transaction,
     WorkerBondAction,
 };
-use crate::rpc::{AllowanceResponse, ApiResponse, TaskSettlementResponse};
+use crate::rpc::{AllowanceResponse, ApiResponse, HealthResponse, TaskSettlementResponse};
 use ed25519_dalek::SigningKey;
 use hyper::StatusCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -187,6 +187,8 @@ pub async fn run_transfers(
 
 pub struct ReceiptStream {
     pub index: usize,
+    /// The chain receipts are signed for.
+    pub chain_id: u64,
     pub run_id: u64,
     /// The devnet's genesis coordinator key.
     pub coordinator: SigningKey,
@@ -230,6 +232,7 @@ pub async fn run_receipts(
                 let client_address = &stream.clients[seq as usize % stream.clients.len()];
                 let task_id = workload::task_id(stream.run_id, stream.index, seq);
                 let item = workload::signed_receipt(
+                    stream.chain_id,
                     &stream.coordinator,
                     &stream.worker_owner,
                     task_id,
@@ -270,6 +273,16 @@ pub enum FundingError {
     Timeout(Duration),
     #[error("receipt setup failed: {0}")]
     Setup(String),
+}
+
+/// The node's chain id from `GET /v1/health`: receipts are signed for it (TODO 8.5.1).
+pub async fn chain_id(client: &RpcClient, node_url: &str) -> Result<u64, FundingError> {
+    let url = format!("{node_url}/v1/health");
+    let health: HealthResponse = client
+        .get_json(&url)
+        .await
+        .map_err(|e| FundingError::Setup(format!("{url}: {e}")))?;
+    Ok(health.chain_id)
 }
 
 /// Genesis protocol parameters (price per token) from `GET /v1/params`.

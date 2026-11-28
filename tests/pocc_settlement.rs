@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
-use common::pocc::{PRICE_PER_TOKEN, Pocc, address, key, wait_epoch_over};
+use common::pocc::{CHAIN_ID, PRICE_PER_TOKEN, Pocc, address, key, wait_epoch_over};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CLIENT_BALANCE: u64 = 10_000;
@@ -91,14 +91,14 @@ fn test_only_authorized_paid_worker_signed_receipts_settle() {
 
     // Co-signed by a key that is not a genesis coordinator.
     let mut forged = pocc.receipt("forged-coordinator", &client, TOKENS);
-    forged.sign_with(&key(160));
+    forged.sign_with(&key(160), CHAIN_ID);
     insert(forged);
     // Not signed by the worker, or signed by someone else's key.
     let mut unsigned = pocc.receipt("no-worker-signature", &client, TOKENS);
     unsigned.worker_signature.clear();
     insert(unsigned);
     let mut impostor = pocc.receipt("impostor-worker", &client, TOKENS);
-    impostor.sign_as_worker(&key(161));
+    impostor.sign_as_worker(&key(161), CHAIN_ID);
     insert(impostor);
     // A worker that never registered (before this, settlement created it with a default
     // record and counted its tokens).

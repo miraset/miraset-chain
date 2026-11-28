@@ -178,15 +178,26 @@ fn test_transport_identity_is_signed_outside_the_vote_guard() {
 #[test]
 fn test_transport_identity_domain_differs_from_payload_domains() {
     use crate::core::types::{
-        DOMAIN_RECEIPT_SIGN_V1, DOMAIN_RECEIPT_WORKER_SIGN_V1, DOMAIN_TX_SIGN_V1,
+        DOMAIN_RECEIPT_SIGN_V2, DOMAIN_RECEIPT_WORKER_SIGN_V2, DOMAIN_TX_SIGN_V1,
     };
     use hotstuff_rs::types::signer::TRANSPORT_IDENTITY_DOMAIN;
     for domain in [
         DOMAIN_TX_SIGN_V1,
-        DOMAIN_RECEIPT_SIGN_V1,
-        DOMAIN_RECEIPT_WORKER_SIGN_V1,
+        DOMAIN_RECEIPT_SIGN_V2,
+        DOMAIN_RECEIPT_WORKER_SIGN_V2,
     ] {
         assert!(!domain.starts_with(TRANSPORT_IDENTITY_DOMAIN));
         assert!(!TRANSPORT_IDENTITY_DOMAIN.starts_with(domain));
+    }
+    // Nor is any payload domain a prefix of another (the chain id follows at a fixed offset).
+    let domains = [
+        DOMAIN_TX_SIGN_V1,
+        DOMAIN_RECEIPT_SIGN_V2,
+        DOMAIN_RECEIPT_WORKER_SIGN_V2,
+    ];
+    for (i, a) in domains.iter().enumerate() {
+        for b in &domains[i + 1..] {
+            assert!(!a.starts_with(b) && !b.starts_with(a));
+        }
     }
 }
