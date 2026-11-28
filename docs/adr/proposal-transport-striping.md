@@ -1,6 +1,6 @@
 # Proposal: Stripe large frames over several TCP lanes (TODO 8.4.6)
 
-**Status**: Draft for owner review (2026-11-28). It amends `proposal-transport-identity.md`
+**Status**: Approved by the project owner 2026-11-28 (all three §6 decisions); implementation pending. It amends `proposal-transport-identity.md`
 (approved 2026-11-12) at T5 (framing) and T6 (limits). It is not a numbered ADR.
 **Date**: 2026-11-28
 **Requirement**: TODO 8.4.6. Block propagation must be fast on validator hosts without TCP BBR.
@@ -142,3 +142,11 @@ review must confirm this against the vendored library before implementation (ope
   dialled one after another (each waits for the previous handshake), or the per-IP cap must
   scale with `p2p_lanes`. The proposal is to dial in sequence: it keeps the pre-authentication
   bound unchanged.
+
+## 8. Approval record (2026-11-28)
+
+| # | Decision |
+|---|---|
+| 1 | S1–S5 approved: lanes, lane byte in the handshake payload, prologue `MIRASET:P2P:v2`, fragments, bounds, ordering. |
+| 2 | `p2p_lanes` defaults to 1 (opt-in); a recommended N follows the measurement. |
+| 3 | Acceptance as in §5: the best N within 10 % of the BBR result on `wan-far-nojitter`. |
