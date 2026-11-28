@@ -284,7 +284,7 @@ impl MirasetApp {
         tx: &Transaction,
         sender_acc: &AccountState,
     ) -> Result<AccountState, &'static str> {
-        tx.verify_signature()?;
+        tx.verify_signature(TEST_CHAIN_ID)?;
         Self::apply_signed_transaction_to_sender(tx, sender_acc)
     }
 
@@ -356,7 +356,7 @@ impl MirasetApp {
     ) -> Option<(AppStateUpdates, [u8; 32])> {
         // Signatures first, across threads; execution then skips them (see signatures.rs).
         let start = std::time::Instant::now();
-        let signatures_ok = signatures::all_valid(cache, &payload.transactions);
+        let signatures_ok = signatures::all_valid(cache, &payload.transactions, chain_id);
         phases.signatures = start.elapsed();
         if !signatures_ok {
             return None;
@@ -403,6 +403,7 @@ impl<K: KVStore> App<K> for MirasetApp {
         let verified = signatures::verified_pending(
             self.mempool.signature_cache(),
             &self.mempool.pending_txs(),
+            self.chain_id,
         );
         // Block time: the local clock, but always after the parent block's (TODO 8.5.1).
         let timestamp_ms = now_ms().max(Self::read_chain_time_ms(tree).saturating_add(1));
@@ -640,6 +641,9 @@ impl MirasetApp {
 }
 
 #[cfg(test)]
+const TEST_CHAIN_ID: u64 = 1337;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::types::EpochRewardConfig;
@@ -743,7 +747,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[21u8; 32]);
         let addr = hex::encode(key.verifying_key().to_bytes());
         let mut tx = Transaction::new(&addr, 5, "bob", 100, 5); // account is at nonce 0
-        tx.sign_with(&key);
+        tx.sign_with(&key, TEST_CHAIN_ID);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -759,7 +763,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[23u8; 32]);
         let addr = hex::encode(key.verifying_key().to_bytes());
         let mut tx = Transaction::new(&addr, 0, "bob", 100, 5);
-        tx.sign_with(&key);
+        tx.sign_with(&key, TEST_CHAIN_ID);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -781,7 +785,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[22u8; 32]);
         let addr = hex::encode(key.verifying_key().to_bytes());
         let mut tx = Transaction::new(&addr, 0, "bob", 100, 5);
-        tx.sign_with(&key);
+        tx.sign_with(&key, TEST_CHAIN_ID);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -801,7 +805,7 @@ mod tests {
         let addr = hex::encode(key.verifying_key().to_bytes());
         // amount + fee overflows u64::MAX
         let mut tx = Transaction::new(&addr, 0, "bob", u64::MAX, 10);
-        tx.sign_with(&key);
+        tx.sign_with(&key, TEST_CHAIN_ID);
 
         let sender_acc = AccountState {
             balance: u64::MAX,

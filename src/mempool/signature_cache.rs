@@ -29,6 +29,10 @@ struct Entries {
 }
 
 /// Shared, bounded set of verified transaction digests. Cloning shares the same cache.
+///
+/// One cache per chain id: digests do not include the chain id the signature was checked
+/// for (TX:SIGN:v2), so a cache must never be shared between nodes of different chains or
+/// persisted across a chain id change.
 #[derive(Clone, Debug)]
 pub struct SignatureCache {
     entries: Arc<Mutex<Entries>>,

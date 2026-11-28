@@ -220,10 +220,13 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
         .map(|i| workload::derive_key(config.run_id, "sender", i))
         .collect();
     let senders: Vec<String> = sender_keys.iter().map(workload::address).collect();
+    // Every transaction and receipt is signed for the observer node's chain (TX:SIGN:v2).
+    let chain_id = driver::chain_id(&client, &observer_url).await?;
     tracing::info!(run_id = %format!("{:016x}", config.run_id), senders = senders.len(), "funding senders");
     driver::fund(
         &client,
         &observer_url,
+        chain_id,
         &config.faucet,
         &senders,
         config.fund_amount,
@@ -231,7 +234,7 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
     )
     .await?;
     tracing::info!(senders = senders.len(), "senders funded");
-    let workers = prepare_receipt_workers(config, &client, &observer_url).await?;
+    let workers = prepare_receipt_workers(config, &client, &observer_url, chain_id).await?;
     let scheduled = launched + config.start_delay;
     if Instant::now() < scheduled {
         tokio::time::sleep_until(scheduled).await;
@@ -290,6 +293,7 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
         &client,
         sender_keys,
         &senders,
+        chain_id,
         workers,
         end,
         &tracker,
@@ -404,12 +408,12 @@ async fn prepare_receipt_workers(
     config: &LoadConfig,
     client: &RpcClient,
     observer_url: &str,
+    chain_id: u64,
 ) -> Result<Option<ReceiptWorkers>, LoadError> {
     if config.receipt_interval().is_none() {
         return Ok(None);
     }
     let params = driver::protocol_params(client, observer_url).await?;
-    let chain_id = driver::chain_id(client, observer_url).await?;
     let owners: Vec<SigningKey> = (0..config.receipt_streams())
         .map(|i| workload::derive_key(config.run_id, "worker", i))
         .collect();
@@ -421,6 +425,7 @@ async fn prepare_receipt_workers(
     driver::fund(
         client,
         observer_url,
+        chain_id,
         &config.faucet,
         &addresses,
         MIN_WORKER_BOND + workload::TRANSFER_FEE,
@@ -432,7 +437,14 @@ async fn prepare_receipt_workers(
         .enumerate()
         .map(|(i, owner)| (owner.clone(), workload::worker_id(config.run_id, i)))
         .collect();
-    driver::register_workers(client, observer_url, &registrations, FUNDING_TIMEOUT).await?;
+    driver::register_workers(
+        client,
+        observer_url,
+        chain_id,
+        &registrations,
+        FUNDING_TIMEOUT,
+    )
+    .await?;
 
     // Receipt clients: funded for their stream, each allowing the coordinator its whole balance.
     let client_fund = config.receipt_client_fund(params.price_per_token);
@@ -446,6 +458,7 @@ async fn prepare_receipt_workers(
     driver::fund(
         client,
         observer_url,
+        chain_id,
         &config.faucet,
         &clients,
         client_fund,
@@ -455,6 +468,7 @@ async fn prepare_receipt_workers(
     driver::set_allowances(
         client,
         observer_url,
+        chain_id,
         &client_keys,
         &workload::address(coordinator),
         client_fund,
@@ -475,6 +489,7 @@ fn spawn_generators(
     client: &RpcClient,
     sender_keys: Vec<SigningKey>,
     senders: &[String],
+    chain_id: u64,
     workers: Option<ReceiptWorkers>,
     end: Instant,
     tracker: &Arc<Mutex<Tracker>>,
@@ -492,6 +507,7 @@ fn spawn_generators(
             };
             let stream = TransferStream {
                 index,
+                chain_id,
                 key,
                 recipient: senders[(index + 1) % senders.len()].clone(),
             };

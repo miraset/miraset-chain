@@ -103,6 +103,8 @@ async fn next_tick(next: &mut Instant, generator: &Generator, lag: &Lag) -> Opti
 
 pub struct TransferStream {
     pub index: usize,
+    /// The chain the transfers are signed for.
+    pub chain_id: u64,
     pub key: SigningKey,
     pub recipient: String,
 }
@@ -141,6 +143,7 @@ pub async fn run_transfers(
             None => {
                 let item = workload::signed_transfer(
                     &stream.key,
+                    stream.chain_id,
                     nonce,
                     &stream.recipient,
                     TRANSFER_AMOUNT,
@@ -305,6 +308,7 @@ pub async fn protocol_params(
 pub async fn set_allowances(
     client: &RpcClient,
     node_url: &str,
+    chain_id: u64,
     clients: &[SigningKey],
     coordinator: &str,
     amount: u64,
@@ -326,7 +330,7 @@ pub async fn set_allowances(
         tx.payload = action
             .to_bytes()
             .map_err(|e| FundingError::Setup(e.to_string()))?;
-        tx.sign_with(key);
+        tx.sign_with(key, chain_id);
         match client.post_json(&submit, &tx).await {
             Ok(status) if status.is_success() => {}
             Ok(status) => {
@@ -363,6 +367,7 @@ pub async fn set_allowances(
 pub async fn register_workers(
     client: &RpcClient,
     node_url: &str,
+    chain_id: u64,
     workers: &[(SigningKey, String)],
     timeout: Duration,
 ) -> Result<(), FundingError> {
@@ -377,7 +382,7 @@ pub async fn register_workers(
         let mut tx =
             Transaction::new_worker_bond(workload::address(owner), 0, TRANSFER_FEE, action)
                 .map_err(|e| FundingError::Setup(e.to_string()))?;
-        tx.sign_with(owner);
+        tx.sign_with(owner, chain_id);
         match client.post_json(&submit, &tx).await {
             Ok(status) if status.is_success() => {}
             Ok(status) => {
@@ -410,6 +415,7 @@ pub async fn register_workers(
 pub async fn fund(
     client: &RpcClient,
     node_url: &str,
+    chain_id: u64,
     faucet: &SigningKey,
     recipients: &[String],
     amount: u64,
@@ -434,7 +440,8 @@ pub async fn fund(
         let first = start.nonce + (batch_index * FUNDING_BATCH) as u64;
         for (offset, recipient) in batch.iter().enumerate() {
             let nonce = first + offset as u64;
-            let tx = workload::signed_transfer(faucet, nonce, recipient, amount, TRANSFER_FEE);
+            let tx =
+                workload::signed_transfer(faucet, chain_id, nonce, recipient, amount, TRANSFER_FEE);
             submit_funding(client, &submit, &tx, nonce, deadline).await?;
         }
         let target = first + batch.len() as u64;

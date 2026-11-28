@@ -61,6 +61,7 @@ pub fn check_transaction(
     committed: &AccountState,
     next_nonce: u64,
     min_fee: u64,
+    chain_id: u64,
 ) -> Result<(), AdmissionError> {
     if tx.sender.is_empty() || tx.recipient.is_empty() {
         return Err(AdmissionError::Invalid("missing sender or recipient"));
@@ -84,7 +85,8 @@ pub fn check_transaction(
     if required > committed.balance {
         return Err(AdmissionError::Invalid("insufficient committed balance"));
     }
-    tx.verify_signature().map_err(AdmissionError::Invalid)
+    tx.verify_signature(chain_id)
+        .map_err(AdmissionError::Invalid)
 }
 
 /// Check a transaction to a system recipient against who may send it (TODO 8.5.1), so a
@@ -264,7 +266,7 @@ mod tests {
     fn signed_tx(nonce: u64, amount: u64, fee: u64) -> Transaction {
         let sender = key(1);
         let mut tx = Transaction::new(address(&sender), nonce, "bob", amount, fee);
-        tx.sign_with(&sender);
+        tx.sign_with(&sender, CHAIN);
         tx
     }
 
@@ -339,12 +341,12 @@ mod tests {
     #[test]
     fn test_valid_transaction_is_admitted() {
         assert_eq!(
-            check_transaction(&signed_tx(3, 90, 10), &account(100, 3), 3, MIN_FEE),
+            check_transaction(&signed_tx(3, 90, 10), &account(100, 3), 3, MIN_FEE, CHAIN),
             Ok(())
         );
         // Extending a pending chain: committed nonce 3, nonces 3..=5 pending.
         assert_eq!(
-            check_transaction(&signed_tx(6, 1, 1), &account(100, 3), 6, MIN_FEE),
+            check_transaction(&signed_tx(6, 1, 1), &account(100, 3), 6, MIN_FEE, CHAIN),
             Ok(())
         );
     }
@@ -354,12 +356,17 @@ mod tests {
         let mut forged = signed_tx(0, 1, 1);
         forged.amount = 2; // signature no longer covers the payload
         assert!(matches!(
-            check_transaction(&forged, &account(100, 0), 0, MIN_FEE),
+            check_transaction(&forged, &account(100, 0), 0, MIN_FEE, CHAIN),
             Err(AdmissionError::Invalid(_))
         ));
         let unsigned = Transaction::new(address(&key(1)), 0, "bob", 1, 1);
         assert!(matches!(
-            check_transaction(&unsigned, &account(100, 0), 0, MIN_FEE),
+            check_transaction(&unsigned, &account(100, 0), 0, MIN_FEE, CHAIN),
+            Err(AdmissionError::Invalid(_))
+        ));
+        // Signed for another chain that shares the key, balance and nonce (TX:SIGN:v2).
+        assert!(matches!(
+            check_transaction(&signed_tx(0, 1, 1), &account(100, 0), 0, MIN_FEE, CHAIN + 1),
             Err(AdmissionError::Invalid(_))
         ));
     }
@@ -367,16 +374,16 @@ mod tests {
     #[test]
     fn test_used_nonce_is_a_replay_and_far_nonce_is_invalid() {
         assert_eq!(
-            check_transaction(&signed_tx(2, 1, 1), &account(100, 3), 3, MIN_FEE),
+            check_transaction(&signed_tx(2, 1, 1), &account(100, 3), 3, MIN_FEE, CHAIN),
             Err(AdmissionError::Replay("nonce already used"))
         );
         // A gap, before or after pending nonces, is refused.
         assert!(matches!(
-            check_transaction(&signed_tx(4, 1, 1), &account(100, 3), 3, MIN_FEE),
+            check_transaction(&signed_tx(4, 1, 1), &account(100, 3), 3, MIN_FEE, CHAIN),
             Err(AdmissionError::Invalid(_))
         ));
         assert!(matches!(
-            check_transaction(&signed_tx(7, 1, 1), &account(100, 3), 6, MIN_FEE),
+            check_transaction(&signed_tx(7, 1, 1), &account(100, 3), 6, MIN_FEE, CHAIN),
             Err(AdmissionError::Invalid(_))
         ));
     }
@@ -384,7 +391,7 @@ mod tests {
     #[test]
     fn test_unfunded_or_overflowing_transaction_is_invalid() {
         assert_eq!(
-            check_transaction(&signed_tx(0, 95, 10), &account(100, 0), 0, MIN_FEE),
+            check_transaction(&signed_tx(0, 95, 10), &account(100, 0), 0, MIN_FEE, CHAIN),
             Err(AdmissionError::Invalid("insufficient committed balance"))
         );
         assert_eq!(
@@ -392,7 +399,8 @@ mod tests {
                 &signed_tx(0, u64::MAX, 1),
                 &account(u64::MAX, 0),
                 0,
-                MIN_FEE
+                MIN_FEE,
+                CHAIN
             ),
             Err(AdmissionError::Invalid("amount + fee overflow"))
         );
@@ -401,13 +409,13 @@ mod tests {
     #[test]
     fn test_fee_floor_and_uppercase_sender_are_invalid() {
         assert_eq!(
-            check_transaction(&signed_tx(0, 1, 0), &account(100, 0), 0, MIN_FEE),
+            check_transaction(&signed_tx(0, 1, 0), &account(100, 0), 0, MIN_FEE, CHAIN),
             Err(AdmissionError::Invalid("fee below the node minimum"))
         );
         let mut upper = signed_tx(0, 1, 1);
         upper.sender = upper.sender.to_ascii_uppercase();
         assert_eq!(
-            check_transaction(&upper, &account(100, 0), 0, MIN_FEE),
+            check_transaction(&upper, &account(100, 0), 0, MIN_FEE, CHAIN),
             Err(AdmissionError::Invalid("sender must be lowercase hex"))
         );
     }

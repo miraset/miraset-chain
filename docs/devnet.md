@@ -165,7 +165,11 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   chain (`MIRASET:RECEIPT:SIGN:v2` / `WORKER:v2`, chain id after the domain): receipts signed
   the old way are refused, so coordinator and worker software must sign the new bytes. The
   binding is the numeric chain id only: devnets that share coordinator or worker keys need
-  distinct `chain_id`s (the default is 1337). Transactions are not yet bound to the chain.
+  distinct `chain_id`s (the default is 1337). Transactions are bound the same way
+  (`MIRASET:TX:SIGN:v2`, also since 2026-11-28): a transfer signed for one chain is refused on
+  every other, transactions signed the old way are refused, wallets must sign the new bytes,
+  and `sign-transfer` takes `--chain-id` (`scripts/devnet/transfer.sh` reads it from
+  `/v1/health`).
 - A consensus safety halt (guard fault, chain write failure, or a panic on any `hs-*` consensus
   thread) makes `/v1/health` return 503
   `{"status":"halted","reason":…}` and the process exit with code 3 after 5s; compose restarts it

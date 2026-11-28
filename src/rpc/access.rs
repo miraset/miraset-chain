@@ -7,7 +7,12 @@
 //! - **Rate limits.** Each client gets a token bucket for submissions: per key name when keys are
 //!   configured, otherwise per client IP. The number of tracked clients is bounded.
 //!
-//! Reads stay open. Payload validity (signatures, nonces, replay) is checked separately by
+//! - **Read rate limit (opt-in).** `GET /v1/...` routes, the event stream included, can get a
+//!   separate per-client token bucket (`--rpc-read-rate`): per key name when the client presents
+//!   a valid key, otherwise per client IP. Reads never require a key. Probes and `/metrics` are
+//!   not limited (orchestrators and scrapers).
+//!
+//! Reads need no key. Payload validity (signatures, nonces, replay) is checked separately by
 //! admission; an API key authorizes a client to submit, it does not make its items valid.
 
 use axum::Json;
@@ -199,6 +204,9 @@ struct LimiterState {
     last_sweep: Option<Instant>,
 }
 
+/// Longest wait a refusal reports (`Retry-After`), whatever the configured rate.
+const MAX_RETRY_AFTER_SECS: f64 = 3600.0;
+
 /// Shortest interval between sweeps for idle buckets (each sweep walks the whole map).
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -257,8 +265,12 @@ impl RateLimiter {
             bucket.tokens -= 1.0;
             Ok(())
         } else {
+            // Clamped: a tiny configured rate would make the wait infinite, and
+            // `Duration::from_secs_f64` panics on that.
             let wait = (1.0 - bucket.tokens) / rate_per_sec;
-            Err(Duration::from_secs_f64(wait.max(0.0)))
+            Err(Duration::from_secs_f64(
+                wait.clamp(0.0, MAX_RETRY_AFTER_SECS),
+            ))
         }
     }
 }
@@ -272,6 +284,7 @@ fn refilled(bucket: &Bucket, now: Instant, rate_per_sec: f64) -> f64 {
 pub struct RpcAccess {
     api_keys: Option<ApiKeys>,
     limiter: Option<RateLimiter>,
+    read_limiter: Option<RateLimiter>,
     metrics: Option<Arc<NodeMetrics>>,
 }
 
@@ -285,8 +298,15 @@ impl RpcAccess {
         Self {
             api_keys,
             limiter: limit.map(RateLimiter::new),
+            read_limiter: None,
             metrics: None,
         }
+    }
+
+    /// Limit reads per client as well (`None`: reads unlimited, the devnet default).
+    pub fn with_read_limit(mut self, limit: Option<RateLimit>) -> Self {
+        self.read_limiter = limit.map(RateLimiter::new);
+        self
     }
 
     /// Count refusals in the node's metrics.
@@ -368,18 +388,51 @@ pub async fn guard_submission(
         .as_ref()
         .map(|limiter| limiter.check(&client, Instant::now()))
     {
-        let mut response = (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ApiResponse::<()>::err("submission rate limit exceeded")),
-        )
-            .into_response();
-        let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-        if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
+        let response = too_many_requests(wait, "submission rate limit exceeded");
         return access.reject(RpcReject::RateLimited, response);
     }
     next.run(request).await
+}
+
+/// Middleware for read routes: rate limit per client when a read limit is configured. A valid
+/// key gives the client its key's bucket; anything else (no key, an unknown one) counts against
+/// its IP, so a wrong token neither fails the read nor escapes the limit.
+pub async fn guard_read(
+    State(access): State<Arc<RpcAccess>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(limiter) = &access.read_limiter else {
+        return next.run(request).await;
+    };
+    let key_name = access
+        .api_keys
+        .as_ref()
+        .zip(bearer_token(&request))
+        .and_then(|(keys, token)| keys.authenticate(token));
+    let client = match key_name {
+        Some(name) => format!("key:{name}"),
+        None => format!("ip:{}", client_ip(&request)),
+    };
+    if let Err(wait) = limiter.check(&client, Instant::now()) {
+        let response = too_many_requests(wait, "read rate limit exceeded");
+        return access.reject(RpcReject::ReadRateLimited, response);
+    }
+    next.run(request).await
+}
+
+/// `429` with `Retry-After` in whole seconds (at least 1).
+fn too_many_requests(wait: Duration, message: &'static str) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ApiResponse::<()>::err(message)),
+    )
+        .into_response();
+    let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+    if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 #[cfg(test)]
@@ -431,6 +484,20 @@ mod tests {
         assert_eq!(keys.authenticate(&token), Some("ops"));
         assert!(!file_line.contains(&token), "the file holds only the hash");
         assert!(generate_key("bad name").is_none());
+    }
+
+    /// A rate so small the wait overflows still refuses with a bounded wait instead of
+    /// panicking in the middleware (review of the read limit, 2026-11-28).
+    #[test]
+    fn test_a_tiny_rate_reports_a_bounded_wait() {
+        let limiter = RateLimiter::new(RateLimit {
+            rate_per_sec: 1e-320,
+            burst: 1,
+        });
+        let now = Instant::now();
+        assert!(limiter.check("a", now).is_ok());
+        let wait = limiter.check("a", now).unwrap_err();
+        assert_eq!(wait, Duration::from_secs_f64(MAX_RETRY_AFTER_SECS));
     }
 
     #[test]

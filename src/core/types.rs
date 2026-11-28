@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 pub const PROTOCOL_ENCODING_VERSION: u8 = 1;
 
 /// Domain-separation tags for cryptographic signing and commitments (PRD R03).
-pub const DOMAIN_TX_SIGN_V1: &[u8] = b"MIRASET:TX:SIGN:v1";
+pub const DOMAIN_TX_SIGN_V2: &[u8] = b"MIRASET:TX:SIGN:v2";
 pub const DOMAIN_TX_COMMIT_V1: &[u8] = b"MIRASET:TX:COMMIT:v1";
 /// Coordinator signatures over a receipt. v2 (TODO 8.5.1, 2026-11-28) adds the chain id after
 /// the domain, so a receipt signed for one chain never verifies on another that shares keys.
@@ -225,10 +225,13 @@ impl Transaction {
         }
     }
 
-    /// Canonical message bytes for cryptographic signature verification (domain-separated).
-    pub fn canonical_sign_bytes(&self) -> Vec<u8> {
+    /// Canonical message bytes for cryptographic signature verification: domain, then the
+    /// chain id, so a transaction signed for one chain never verifies on another that shares
+    /// keys, state and nonces (TX:SIGN:v2, TODO 8.5.1).
+    pub fn canonical_sign_bytes(&self, chain_id: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(DOMAIN_TX_SIGN_V1);
+        bytes.extend_from_slice(DOMAIN_TX_SIGN_V2);
+        bytes.extend_from_slice(&chain_id.to_be_bytes());
         bytes.push(self.version);
         write_length_prefixed(&mut bytes, self.sender.as_bytes());
         bytes.extend_from_slice(&self.nonce.to_be_bytes());
@@ -305,11 +308,11 @@ impl Transaction {
     /// Sign this transaction using an Ed25519 signing key. Sets `sender` and `pubkey`
     /// to the signer's hex-encoded verifying key, so the signed sender always matches
     /// the key that produced the signature.
-    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey) {
+    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, chain_id: u64) {
         use ed25519_dalek::Signer;
         self.pubkey = hex::encode(signing_key.verifying_key().to_bytes());
         self.sender = self.pubkey.clone();
-        let sign_bytes = self.canonical_sign_bytes();
+        let sign_bytes = self.canonical_sign_bytes(chain_id);
         let sig = signing_key.sign(&sign_bytes);
         self.signature = hex::encode(sig.to_bytes());
     }
@@ -325,8 +328,8 @@ impl Transaction {
 
     /// Verify the sender's signature. Unlike `ComputeReceipt::verify_signature`, a
     /// missing signature is always rejected — transactions move funds and must always
-    /// be authenticated.
-    pub fn verify_signature(&self) -> Result<(), &'static str> {
+    /// be authenticated. `chain_id` is the chain the verifier runs.
+    pub fn verify_signature(&self, chain_id: u64) -> Result<(), &'static str> {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
         if self.version != PROTOCOL_ENCODING_VERSION {
@@ -358,7 +361,7 @@ impl Transaction {
         sig_arr.copy_from_slice(&sig_bytes);
         let sig = Signature::from_bytes(&sig_arr);
 
-        let sign_bytes = self.canonical_sign_bytes();
+        let sign_bytes = self.canonical_sign_bytes(chain_id);
         verifying_key
             .verify(&sign_bytes, &sig)
             .map_err(|_| "Ed25519 transaction signature verification failed")
@@ -1328,15 +1331,15 @@ mod tests {
         let mut tx = Transaction::new("placeholder", 0, "bob", 100, 5);
 
         // Unsigned transactions must never verify.
-        assert!(tx.verify_signature().is_err());
+        assert!(tx.verify_signature(7).is_err());
 
-        tx.sign_with(&key);
+        tx.sign_with(&key, 7);
         assert_eq!(tx.sender, hex::encode(key.verifying_key().to_bytes()));
-        assert!(tx.verify_signature().is_ok());
+        assert!(tx.verify_signature(7).is_ok());
 
         // Tampering with any signed field invalidates the signature.
         tx.amount = 999;
-        assert!(tx.verify_signature().is_err());
+        assert!(tx.verify_signature(7).is_err());
     }
 
     #[test]
@@ -1345,10 +1348,10 @@ mod tests {
 
         let signer = SigningKey::from_bytes(&[12u8; 32]);
         let mut tx = Transaction::new("not-the-signer", 0, "bob", 100, 5);
-        tx.sign_with(&signer);
+        tx.sign_with(&signer, 7);
         // Force a mismatch between the claimed sender and the actual signing key.
         tx.sender = "0".repeat(64);
-        assert!(tx.verify_signature().is_err());
+        assert!(tx.verify_signature(7).is_err());
     }
 
     #[test]
@@ -1536,7 +1539,7 @@ mod tests {
         let mut tx = Transaction::new("alice", 1, "bob", 500, 10);
         tx.version = 2;
         assert!(tx.to_canonical_bytes().is_err());
-        assert!(tx.verify_signature().is_err());
+        assert!(tx.verify_signature(7).is_err());
 
         let mut valid_tx_bytes = Transaction::new("alice", 1, "bob", 500, 10)
             .to_canonical_bytes()

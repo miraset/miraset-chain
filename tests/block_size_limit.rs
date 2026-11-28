@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 mod common;
 use common::pocc::Pocc;
 
+/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+const TEST_CHAIN_ID: u64 = 1337;
+
 const VIEW_TIME: Duration = Duration::from_millis(4_000);
 const SENDERS: u8 = 20;
 const PER_SENDER: u64 = 100;
@@ -72,7 +75,7 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender);
+            tx.sign_with(sender, TEST_CHAIN_ID);
             node.submit_transaction(tx).expect("admitted");
         }
     }
@@ -165,7 +168,7 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender);
+            tx.sign_with(sender, TEST_CHAIN_ID);
             node.submit_transaction(tx).expect("admitted");
         }
     }
@@ -249,7 +252,7 @@ fn test_an_item_larger_than_the_shrunk_budget_still_commits() {
     };
     let mut tx = Transaction::new(&addr, 0, "bob", 1, 1);
     tx.payload = vec![7; 300 * 1024];
-    tx.sign_with(&sender);
+    tx.sign_with(&sender, TEST_CHAIN_ID);
     let tx_bytes = tx.to_canonical_bytes().expect("canonical").len();
     assert!(tx_bytes > MIN_BLOCK_BUDGET_BYTES);
     node.submit_transaction(tx).expect("admitted");

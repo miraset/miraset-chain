@@ -595,7 +595,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 .and_then(|last| last.checked_add(1))
                 .map_or(committed.nonce, |next| next.max(committed.nonce));
             let min_fee = self.mempool.limits().min_fee;
-            admission::check_transaction(&tx, &committed, next_nonce, min_fee)?;
+            admission::check_transaction(&tx, &committed, next_nonce, min_fee, self.chain_id)?;
             admission::check_system_transaction(
                 &tx,
                 &self.protocol_params(),

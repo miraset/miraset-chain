@@ -181,7 +181,7 @@ mod tests {
             1,
             1,
         );
-        tx.sign_with(&key);
+        tx.sign_with(&key, crate::app::chain_app::TEST_CHAIN_ID);
         assert!(mempool.insert_tx(tx).is_ok());
         assert!(has_work(&mempool));
     }

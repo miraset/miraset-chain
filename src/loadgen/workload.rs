@@ -34,13 +34,14 @@ pub fn address(key: &SigningKey) -> String {
 
 pub fn signed_transfer(
     key: &SigningKey,
+    chain_id: u64,
     nonce: u64,
     recipient: &str,
     amount: u64,
     fee: u64,
 ) -> Transaction {
     let mut tx = Transaction::new(address(key), nonce, recipient, amount, fee);
-    tx.sign_with(key);
+    tx.sign_with(key, chain_id);
     tx
 }
 
@@ -111,8 +112,9 @@ mod tests {
     #[test]
     fn test_generated_items_carry_valid_signatures() {
         let sender = derive_key(3, "sender", 0);
-        let tx = signed_transfer(&sender, 4, "recipient", TRANSFER_AMOUNT, TRANSFER_FEE);
-        assert!(tx.verify_signature().is_ok());
+        let tx = signed_transfer(&sender, 9, 4, "recipient", TRANSFER_AMOUNT, TRANSFER_FEE);
+        assert!(tx.verify_signature(9).is_ok());
+        assert!(tx.verify_signature(10).is_err(), "signed for chain 9 only");
         assert_eq!(tx.nonce, 4);
 
         let coordinator = derive_key(3, "coordinator", 0);

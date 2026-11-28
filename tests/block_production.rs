@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+const TEST_CHAIN_ID: u64 = 1337;
+
 const VIEW_TIME: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(20);
 const BALANCE: u64 = 1_000_000;
@@ -34,7 +37,7 @@ fn address(key: &SigningKey) -> String {
 
 fn transfer(from: &SigningKey, nonce: u64, to: &str, amount: u64) -> Transaction {
     let mut tx = Transaction::new(address(from), nonce, to, amount, 1);
-    tx.sign_with(from);
+    tx.sign_with(from, TEST_CHAIN_ID);
     tx
 }
 
@@ -111,7 +114,7 @@ fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
     );
     // Carol: signed by someone else (forged sender).
     let mut forged = Transaction::new(&carol_addr, 0, "bob", 10, 1);
-    forged.sign_with(&forger);
+    forged.sign_with(&forger, TEST_CHAIN_ID);
     assert!(mempool.insert_tx(forged).is_ok());
     // Dave: first transfer spends almost everything, the second cannot be funded after it.
     assert!(mempool.insert_tx(transfer(&dave, 0, "bob", 90)).is_ok());
@@ -181,7 +184,7 @@ fn test_unappliable_high_fee_chains_do_not_crowd_out_valid_transactions() {
         let bytes = Sha256::digest(seed.to_be_bytes());
         let squatter = SigningKey::from_bytes(&bytes.into());
         let mut tx = Transaction::new(address(&squatter), 1, "bob", 1, 1_000);
-        tx.sign_with(&squatter);
+        tx.sign_with(&squatter, TEST_CHAIN_ID);
         assert!(mempool.insert_tx(tx).is_ok());
     }
     assert!(mempool.insert_tx(transfer(&alice, 0, "bob", 7)).is_ok());
@@ -210,7 +213,7 @@ fn test_candidates_that_fail_execution_are_evicted_and_do_not_block_progress() {
     for squatter in &squatters {
         let mut tx = Transaction::new(address(squatter), 0, "system:worker_registry", 1, 1_000);
         tx.payload = b"not a worker action".to_vec();
-        tx.sign_with(squatter);
+        tx.sign_with(squatter, TEST_CHAIN_ID);
         assert!(mempool.insert_tx(tx).is_ok());
     }
     assert!(mempool.insert_tx(transfer(&alice, 0, "bob", 7)).is_ok());
@@ -252,7 +255,7 @@ fn test_self_transfer_plain_system_recipient_and_failed_system_call() {
     // An allowance must carry amount 0; this one fails inside the system call, after the
     // sender's nonce and fee were already applied on the trial copy.
     let mut bad_allowance = Transaction::new(&erin_addr, 0, "system:allowance", 5, 1);
-    bad_allowance.sign_with(&erin);
+    bad_allowance.sign_with(&erin, TEST_CHAIN_ID);
     assert!(mempool.insert_tx(bad_allowance).is_ok());
 
     let node = start(

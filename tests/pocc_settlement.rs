@@ -229,7 +229,7 @@ fn test_rewards_are_minted_only_by_governance_once_per_epoch() {
         1,
     );
     rogue.payload = 0u64.to_be_bytes().to_vec();
-    rogue.sign_with(&stranger);
+    rogue.sign_with(&stranger, CHAIN_ID);
     assert!(node.mempool().insert_tx(rogue).is_ok());
     assert!(node.mempool().insert_tx(pocc.close_epoch(0, 5)).is_ok());
     let height = node.highest_committed_height().unwrap_or(0);
@@ -302,7 +302,7 @@ fn test_receipts_need_the_clients_allowance() {
         serde_json::from_slice(&stray.payload).unwrap();
     action.coordinator = address(&key(168));
     stray.payload = action.to_bytes().unwrap();
-    stray.sign_with(&client_key);
+    stray.sign_with(&client_key, CHAIN_ID);
     assert!(node.submit_transaction(stray).is_err());
 
     let height = node.highest_committed_height().unwrap();
@@ -375,7 +375,7 @@ fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
         unbond,
     )
     .unwrap();
-    tx.sign_with(&pocc.worker_owner);
+    tx.sign_with(&pocc.worker_owner, CHAIN_ID);
     assert!(node.submit_transaction(tx).is_ok());
     wait("unbonded", || {
         node.get_worker(&pocc.worker_id).is_some_and(|w| !w.active)

@@ -2,7 +2,7 @@
 
 **Status:** implemented on the experimental devnet node. Decisions (2026-11-11, project owner):
 REST over HTTP under `/v1` only; submissions require a valid signed payload **and** a bearer
-API key when the node has a key file; reads are open; per-client token-bucket rate limits.
+API key when the node has a key file; reads are open; per-client token-bucket rate limits (for reads opt-in).
 ADR-0016 (Proposed) lists public RPC authentication and rate limits as open decisions; this
 document records the engineering contract chosen for the devnet, not a production approval.
 
@@ -25,7 +25,7 @@ document records the engineering contract chosen for the devnet, not a productio
 
 | Method and path | Purpose | Success |
 |---|---|---|
-| `POST /v1/transactions` | submit a signed `Transaction` | `202 {status: "pending", id: "<sender>:<nonce>"}` |
+| `POST /v1/transactions` | submit a `Transaction` signed by its sender over `domain ‖ chain_id (u64 BE) ‖ version ‖ fields` (`MIRASET:TX:SIGN:v2`; `chain_id` as in `GET /v1/health`) | `202 {status: "pending", id: "<sender>:<nonce>"}` |
 | `POST /v1/receipts` | submit a `ComputeReceipt` co-signed by a genesis coordinator and the worker, each over `domain ‖ chain_id (u64 BE) ‖ version ‖ fields` (`MIRASET:RECEIPT:SIGN:v2` / `MIRASET:RECEIPT:WORKER:v2`; `chain_id` as in `GET /v1/health`) | `202 {status: "pending", id: "<task_id>"}` |
 | `GET /v1/accounts/{address}` | committed balance and nonce | `200`, `404` if absent |
 | `GET /v1/workers/{id}` | committed worker record | `200`, `404` |
@@ -122,7 +122,16 @@ for a worker that unbonds before settlement is evicted silently (the `202` was o
   client shares the proxy's address, so use keys there. Up to 10 000 clients are tracked; others
   share one overflow bucket. The key and the rate limit are checked before the body is read: a
   `401` uses no token, every later refusal (`400`, `409`, `413`, ...) does.
-- `miraset_rpc_rejected_total{reason="unauthorized"|"rate_limited"}` and
+- Read rate limit (opt-in since 2026-11-28; off when absent, and the node logs a warning):
+  `--rpc-read-rate <per second>` and `--rpc-read-burst` (default 200) give every client a
+  separate bucket for `GET /v1/...`, the event stream included: per key name when a valid key is
+  sent, otherwise per IPv4 address / IPv6 /64 (a wrong key is neither refused nor exempt).
+  Reads never need a key. `/livez`, `/readyz` and `/metrics` are not limited. Over the limit:
+  `429` with `Retry-After`. Set it before exposing the RPC publicly; a full block's
+  `GET /v1/blocks/{height}` is ≈ 2.5 MB. Like the submission limit it keys on the peer
+  address, so behind a reverse proxy clients need keys to get their own bucket, and a client
+  holding more than 10 000 IPv6 /64s can push new clients into the shared overflow bucket.
+- `miraset_rpc_rejected_total{reason="unauthorized"|"rate_limited"|"read_rate_limited"}` and
   `miraset_admission_rejected_total{kind, reason}` count refusals.
 
 `loadgen` sends the token from `MIRASET_RPC_API_KEY`.

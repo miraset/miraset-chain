@@ -274,7 +274,7 @@ impl Cluster {
 
     fn transfer(&self, via: usize, nonce: u64, signer: &SigningKey) {
         let mut tx = Transaction::new(&self.accounts[0].0, nonce, "bob", TRANSFER, FEE);
-        tx.sign_with(signer);
+        tx.sign_with(signer, CHAIN_ID);
         assert!(self.node(via).submit_transaction(tx).is_ok());
     }
 

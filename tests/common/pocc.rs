@@ -86,7 +86,7 @@ impl Pocc {
         };
         let mut tx =
             Transaction::new_worker_bond(self.owner_address(), nonce, FEE, action).unwrap();
-        tx.sign_with(&self.worker_owner);
+        tx.sign_with(&self.worker_owner, CHAIN_ID);
         tx
     }
 
@@ -119,7 +119,7 @@ impl Pocc {
     pub fn governance_tx(&self, nonce: u64, recipient: &str, payload: Vec<u8>) -> Transaction {
         let mut tx = Transaction::new(self.governance_address(), nonce, recipient, 0, FEE);
         tx.payload = payload;
-        tx.sign_with(&self.governance);
+        tx.sign_with(&self.governance, CHAIN_ID);
         tx
     }
 
@@ -131,7 +131,7 @@ impl Pocc {
         };
         let mut tx = Transaction::new(address(client), nonce, "system:allowance", 0, FEE);
         tx.payload = action.to_bytes().unwrap();
-        tx.sign_with(client);
+        tx.sign_with(client, CHAIN_ID);
         tx
     }
 

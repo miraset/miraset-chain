@@ -17,6 +17,9 @@ use miraset_chain::storage::MemKVStore;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+const TEST_CHAIN_ID: u64 = 1337;
+
 /// Funded account whose key signs the submissions in these tests.
 fn payer() -> SigningKey {
     SigningKey::from_bytes(&[21u8; 32])
@@ -41,7 +44,7 @@ fn address(key: &SigningKey) -> String {
 
 fn signed_transfer(key: &SigningKey, nonce: u64, amount: u64) -> Transaction {
     let mut tx = Transaction::new(address(key), nonce, "bob", amount, 10);
-    tx.sign_with(key);
+    tx.sign_with(key, TEST_CHAIN_ID);
     tx
 }
 
@@ -330,7 +333,7 @@ async fn test_rpc_worker_bond_submission() {
         endpoint: "127.0.0.1:8080".to_string(),
     };
     let mut tx = Transaction::new_worker_bond(address(&payer()), 0, 5, bond_action).unwrap();
-    tx.sign_with(&payer());
+    tx.sign_with(&payer(), TEST_CHAIN_ID);
     assert_eq!(
         post(&app, "/v1/transactions", &tx).await,
         StatusCode::ACCEPTED
@@ -350,7 +353,7 @@ async fn test_rpc_rejects_items_that_can_never_apply() {
     );
     // Signed by a key other than the sender's.
     let mut forged = Transaction::new(address(&payer()), 0, "bob", 1, 10);
-    forged.sign_with(&coordinator());
+    forged.sign_with(&coordinator(), TEST_CHAIN_ID);
     assert_eq!(
         post(&app, "/v1/transactions", &forged).await,
         StatusCode::BAD_REQUEST
@@ -606,6 +609,7 @@ async fn test_rpc_contract_is_versioned_and_admission_is_not_finality() {
 /// TODO 8.4.3 access decisions: API key on submissions, per-client rate limits, body limit.
 mod access {
     use super::*;
+
     use axum::extract::ConnectInfo;
     use miraset_chain::rpc::{ApiKeys, RateLimit, RpcAccess, create_router_with_access};
     use std::net::SocketAddr;
@@ -741,6 +745,111 @@ mod access {
                 .await
                 .contains("miraset_rpc_rejected_total{reason=\"rate_limited\"} 1")
         );
+    }
+
+    fn read(path: &str, token: Option<&str>, ip: [u8; 4]) -> Request<Body> {
+        let mut builder = Request::builder().uri(path).method("GET");
+        if let Some(token) = token {
+            builder = builder.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((ip, 40_000))));
+        req
+    }
+
+    /// Reads get their own per-client bucket when a read limit is set: 429 with Retry-After
+    /// past the burst, other clients and probes unaffected, a valid key its own bucket, and a
+    /// wrong key neither refused nor exempt (TODO 8.4.3 follow-up).
+    #[tokio::test]
+    async fn test_read_rate_limit_is_per_client_and_spares_probes() {
+        let (node, chain_id) = setup_test_node();
+        let slow = RateLimit {
+            rate_per_sec: 0.01,
+            burst: 2,
+        };
+        let access = RpcAccess::new(Some(keys()), None)
+            .with_read_limit(Some(slow))
+            .with_metrics(Arc::clone(node.metrics()));
+        let app = create_router_with_access(
+            RpcState {
+                node: Arc::clone(&node),
+                chain_id,
+            },
+            Arc::new(access),
+        );
+        let status = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+        let first = [10, 0, 0, 1];
+        assert_eq!(
+            status(read("/v1/health", None, first)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(read("/v1/blocks/latest", None, first)).await,
+            StatusCode::OK
+        );
+        let resp = app
+            .clone()
+            .oneshot(read("/v1/params", None, first))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key("retry-after"));
+        // A wrong token counts against the same IP bucket instead of failing as 401.
+        assert_eq!(
+            status(read("/v1/health", Some("wrong"), first)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // The event stream is a read too.
+        assert_eq!(
+            status(read("/v1/events/blocks", None, first)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Probes and metrics are not limited; another IP and a valid key have their own bucket.
+        for probe in ["/livez", "/readyz", "/metrics"] {
+            assert_ne!(
+                status(read(probe, None, first)).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(
+            status(read("/v1/health", None, [10, 0, 0, 2])).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(read("/v1/health", Some(TOKEN), first)).await,
+            StatusCode::OK
+        );
+        assert!(
+            metrics_text(&app)
+                .await
+                .contains("miraset_rpc_rejected_total{reason=\"read_rate_limited\"} 3")
+        );
+    }
+
+    /// Without a read limit (the default) reads are never throttled, however many.
+    #[tokio::test]
+    async fn test_reads_are_unlimited_by_default() {
+        let (node, chain_id) = setup_test_node();
+        let access = RpcAccess::new(
+            None,
+            Some(RateLimit {
+                rate_per_sec: 0.01,
+                burst: 1,
+            }),
+        );
+        let app = create_router_with_access(RpcState { node, chain_id }, Arc::new(access));
+        for _ in 0..20 {
+            let resp = app
+                .clone()
+                .oneshot(read("/v1/health", None, [10, 0, 0, 1]))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
     }
 
     #[tokio::test]

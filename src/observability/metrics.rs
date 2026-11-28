@@ -68,15 +68,22 @@ impl From<AdmissionError> for AdmissionReject {
 pub enum RpcReject {
     Unauthorized,
     RateLimited,
+    /// A read (`GET /v1/...`) over the per-client read rate.
+    ReadRateLimited,
 }
 
 impl RpcReject {
-    const ALL: [RpcReject; 2] = [RpcReject::Unauthorized, RpcReject::RateLimited];
+    const ALL: [RpcReject; 3] = [
+        RpcReject::Unauthorized,
+        RpcReject::RateLimited,
+        RpcReject::ReadRateLimited,
+    ];
 
     fn as_str(self) -> &'static str {
         match self {
             RpcReject::Unauthorized => "unauthorized",
             RpcReject::RateLimited => "rate_limited",
+            RpcReject::ReadRateLimited => "read_rate_limited",
         }
     }
 
@@ -562,8 +569,9 @@ mod tests {
         };
         let series = text.lines().filter(|l| !l.starts_with('#')).count() - runtime_series;
         assert_eq!(
-            series, 26,
-            "fixed series without a commit, the p2p counter or vote refusals"
+            series, 27,
+            "fixed series without a commit, the p2p counter or vote refusals \
+             (27 since `read_rate_limited`)"
         );
     }
 

@@ -25,7 +25,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
 
-use super::access::{RpcAccess, guard_submission};
+use super::access::{RpcAccess, guard_read, guard_submission};
 use crate::core::types::{CommitEvent, ComputeReceipt, Transaction};
 
 /// Largest request body accepted (a transaction or receipt is well below this); larger ones
@@ -223,14 +223,13 @@ where
     let submissions = Router::new()
         .route("/v1/transactions", post(submit_tx_handler))
         .route("/v1/receipts", post(submit_receipt_handler))
-        .route_layer(middleware::from_fn_with_state(access, guard_submission));
-
-    Router::new()
-        // Operational probes and metrics: unversioned, for orchestrators and scrapers.
-        .route("/livez", get(livez_handler))
-        .route("/readyz", get(readyz_handler))
-        .route("/metrics", get(metrics_handler))
-        // Client contract, version 1 (TODO 8.4.3, docs/rpc-v1.md).
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&access),
+            guard_submission,
+        ));
+    // Client contract, version 1 (TODO 8.4.3, docs/rpc-v1.md): reads, rate limited per client
+    // when `--rpc-read-rate` is set.
+    let reads = Router::new()
         .route("/v1/health", get(health_handler))
         .route("/v1/accounts/{address}", get(get_account_handler))
         .route("/v1/workers/{worker_id}", get(get_worker_handler))
@@ -245,13 +244,27 @@ where
             "/v1/allowances/{client}/{coordinator}",
             get(allowance_handler),
         )
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&access),
+            guard_read,
+        ));
+    let events = Router::new()
+        .route("/v1/events/blocks", get(sse_block_events_handler))
+        .route_layer(middleware::from_fn_with_state(access, guard_read));
+
+    Router::new()
+        // Operational probes and metrics: unversioned, for orchestrators and scrapers.
+        .route("/livez", get(livez_handler))
+        .route("/readyz", get(readyz_handler))
+        .route("/metrics", get(metrics_handler))
+        .merge(reads)
         .merge(submissions)
         // Bounded request time for everything except the event stream, added below.
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
         ))
-        .route("/v1/events/blocks", get(sse_block_events_handler))
+        .merge(events)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(cors)
         .with_state(state)

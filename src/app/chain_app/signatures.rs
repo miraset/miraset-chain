@@ -49,7 +49,7 @@ impl SignatureCheck {
 
 /// Whether every transaction's signature verifies. Transactions in `cache` are skipped; the
 /// rest are verified across threads and, if all pass, recorded in `cache`.
-pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction]) -> bool {
+pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction], chain_id: u64) -> bool {
     let digests = parallel_map(txs, Transaction::canonical_digest);
     let cached = cache.contains_each(&digests);
     let unchecked: Vec<(Option<TxDigest>, &Transaction)> = digests
@@ -59,7 +59,7 @@ pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction]) -> bool {
         .filter(|((_, hit), _)| !**hit)
         .map(|((digest, _), tx)| (*digest, tx))
         .collect();
-    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature().is_ok());
+    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(chain_id).is_ok());
     let all_ok = results.iter().all(|ok| *ok);
     // Each transaction's signature stands on its own: record the ones that verified even when
     // another fails, so a proposal re-sent with one forgery does not cost the whole pass again.
@@ -78,6 +78,7 @@ pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction]) -> bool {
 pub(super) fn verified_pending(
     cache: &SignatureCache,
     pending: &[Transaction],
+    chain_id: u64,
 ) -> Arc<HashSet<TxDigest>> {
     let digests = parallel_map(pending, Transaction::canonical_digest);
     let cached = cache.contains_each(&digests);
@@ -92,7 +93,7 @@ pub(super) fn verified_pending(
         .zip(pending)
         .filter_map(|((digest, hit), tx)| digest.filter(|_| !*hit).map(|d| (d, tx)))
         .collect();
-    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature().is_ok());
+    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(chain_id).is_ok());
     let newly: Vec<TxDigest> = unchecked
         .iter()
         .zip(results)
@@ -134,6 +135,8 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
 
+    const CHAIN: u64 = 1337;
+
     fn signed(seed: u8, nonce: u64) -> Transaction {
         let key = SigningKey::from_bytes(&[seed; 32]);
         let mut tx = Transaction::new(
@@ -143,7 +146,7 @@ mod tests {
             1,
             1,
         );
-        tx.sign_with(&key);
+        tx.sign_with(&key, CHAIN);
         tx
     }
 
@@ -176,21 +179,21 @@ mod tests {
     fn bench_signature_passes_on_a_full_pool() {
         let txs: Vec<Transaction> = (0..20_000u64).map(|n| signed((n % 200) as u8, n)).collect();
         let start = std::time::Instant::now();
-        assert!(all_valid(&SignatureCache::default(), &txs));
+        assert!(all_valid(&SignatureCache::default(), &txs, CHAIN));
         eprintln!(
             "validator pass over 20 000, uncached: {:?}",
             start.elapsed()
         );
         let cache = SignatureCache::default();
         let start = std::time::Instant::now();
-        let set = verified_pending(&cache, &txs);
+        let set = verified_pending(&cache, &txs, CHAIN);
         eprintln!("leader pre-pass, uncached: {:?}", start.elapsed());
         assert_eq!(set.len(), 20_000);
         let start = std::time::Instant::now();
-        let _ = verified_pending(&cache, &txs);
+        let _ = verified_pending(&cache, &txs, CHAIN);
         eprintln!("leader pre-pass, all cached: {:?}", start.elapsed());
         let start = std::time::Instant::now();
-        assert!(all_valid(&cache, &txs));
+        assert!(all_valid(&cache, &txs, CHAIN));
         eprintln!(
             "validator pass over 20 000, all cached: {:?}",
             start.elapsed()
@@ -202,18 +205,18 @@ mod tests {
         let cache = SignatureCache::default();
         let mut txs: Vec<Transaction> = (0..1_000).map(|n| signed(3, n)).collect();
         txs[777].amount += 1; // signature no longer covers the contents
-        assert!(!all_valid(&cache, &txs));
+        assert!(!all_valid(&cache, &txs, CHAIN));
         assert_eq!(
             cache.len(),
             999,
             "the ones that verified are recorded, the forgery is not"
         );
         assert!(
-            !all_valid(&cache, &txs),
+            !all_valid(&cache, &txs, CHAIN),
             "the forgery still fails when the rest is cached"
         );
         txs[777] = signed(3, 777);
-        assert!(all_valid(&cache, &txs));
+        assert!(all_valid(&cache, &txs, CHAIN));
         assert_eq!(cache.len(), 1_000);
     }
 
@@ -224,12 +227,27 @@ mod tests {
         cache.record_verified(&good);
         let mut forged = signed(5, 1);
         forged.amount += 1;
-        assert!(all_valid(&cache, std::slice::from_ref(&good)));
-        assert!(!all_valid(&cache, &[good.clone(), forged.clone()]));
+        assert!(all_valid(&cache, std::slice::from_ref(&good), CHAIN));
+        assert!(!all_valid(&cache, &[good.clone(), forged.clone()], CHAIN));
         // A tampered copy of a cached transaction is not a hit.
         let mut tampered = good.clone();
         tampered.amount += 1;
-        assert!(!all_valid(&cache, &[tampered]));
+        assert!(!all_valid(&cache, &[tampered], CHAIN));
+    }
+
+    /// A block carrying a transaction signed for another chain fails validation, not only
+    /// admission (TX:SIGN:v2): both the batch pass and the leader's pre-pass refuse it.
+    #[test]
+    fn test_a_transaction_signed_for_another_chain_fails_the_block() {
+        let cache = SignatureCache::default();
+        let txs = vec![signed(6, 0), signed(6, 1)];
+        assert!(!all_valid(&cache, &txs, CHAIN + 1));
+        assert!(verified_pending(&cache, &txs, CHAIN + 1).is_empty());
+        assert!(
+            cache.is_empty(),
+            "nothing verified for the wrong chain is cached"
+        );
+        assert!(all_valid(&cache, &txs, CHAIN));
     }
 
     #[test]
@@ -240,7 +258,11 @@ mod tests {
         cache.record_verified(&admitted); // as RPC admission does
         let mut forged = signed(4, 1);
         forged.amount += 1;
-        let set = verified_pending(&cache, &[good.clone(), forged.clone(), admitted.clone()]);
+        let set = verified_pending(
+            &cache,
+            &[good.clone(), forged.clone(), admitted.clone()],
+            CHAIN,
+        );
         let check = SignatureCheck::Verified(set);
         assert!(!check.needs_check(&good));
         assert!(!check.needs_check(&admitted));

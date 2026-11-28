@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 mod common;
 use common::pocc::Pocc;
 
+/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+const TEST_CHAIN_ID: u64 = 1337;
+
 fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !condition() {
@@ -67,7 +70,7 @@ fn test_node_consensus_with_durable_redb() {
         node.allowance(&alice_addr, &coordinator) == 500
     });
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 2_000, 100);
-    tx.sign_with(&alice_key);
+    tx.sign_with(&alice_key, TEST_CHAIN_ID);
     assert!(node.submit_transaction(tx).is_ok());
     assert!(
         node.submit_receipt(pocc.receipt("redb_task_01", &alice_addr, 250))

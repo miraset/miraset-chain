@@ -17,6 +17,9 @@ use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+const TEST_CHAIN_ID: u64 = 1337;
+
 const VALIDATORS: usize = 5;
 const LATE: usize = 4;
 const SENDERS: u8 = 25;
@@ -109,7 +112,7 @@ fn late_validator_syncs(lanes: u8) {
         for (sender, addr) in senders.iter().zip(&sender_addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender);
+            tx.sign_with(sender, TEST_CHAIN_ID);
             for (node, _) in &running {
                 node.submit_transaction(tx.clone()).expect("admitted");
             }

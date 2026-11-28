@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 mod common;
 use common::pocc::Pocc;
 
+/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+const TEST_CHAIN_ID: u64 = 1337;
+
 const VIEW_TIME: Duration = Duration::from_millis(2000);
 const INTERVAL: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(4);
@@ -110,7 +113,7 @@ fn test_transfer_on_an_idle_chain_commits_without_waiting_for_the_heartbeat() {
     thread::sleep(VIEW_TIME);
 
     let mut tx = Transaction::new(&alice_addr, 0, "bob", 7, 1);
-    tx.sign_with(&alice);
+    tx.sign_with(&alice, TEST_CHAIN_ID);
     node.submit_transaction(tx).expect("admitted");
     let took = wait(IDLE_TX_DEADLINE, "transfer committed", || {
         node.get_account("bob").map(|a| a.balance) == Some(7)
@@ -158,7 +161,7 @@ fn test_transfers_commit_promptly_with_a_crashed_validator() {
     for (sender, to) in senders.iter().zip(1..) {
         thread::sleep(VIEW_TIME);
         let mut tx = Transaction::new(address(sender), 0, format!("to{to}"), 7, 1);
-        tx.sign_with(sender);
+        tx.sign_with(sender, TEST_CHAIN_ID);
         for node in &nodes {
             node.submit_transaction(tx.clone()).expect("admitted");
         }
@@ -209,7 +212,7 @@ fn test_min_block_interval_limits_blocks_even_with_work() {
     for nonce in 0..10 {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
-            tx.sign_with(sender);
+            tx.sign_with(sender, TEST_CHAIN_ID);
             let _ = node.submit_transaction(tx);
         }
     }

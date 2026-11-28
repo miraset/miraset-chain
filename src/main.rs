@@ -125,6 +125,16 @@ struct StartArgs {
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
     rpc_submit_burst: u32,
 
+    /// Reads per second each client may sustain on `GET /v1/...` (the event stream included):
+    /// per API key name when a valid key is presented, otherwise per client IP (IPv6 /64).
+    /// Off when absent (private devnet); set it before exposing the RPC publicly
+    #[arg(long, value_parser = parse_positive_rate)]
+    rpc_read_rate: Option<f64>,
+
+    /// Reads each client may send at once before `--rpc-read-rate` applies
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    rpc_read_burst: u32,
+
     /// Strict block-rate limit in milliseconds: no block (empty or not) sooner than this after
     /// its parent; 0 = off (only the 1 s empty-block heartbeat). Capped at half the view time.
     #[arg(long, default_value_t = 0)]
@@ -240,6 +250,10 @@ enum Commands {
         fee: u64,
         #[arg(long)]
         nonce: u64,
+        /// Chain the transfer is valid on (`chain_id` of `GET /v1/health`); a transfer signed
+        /// for one chain is refused by every other
+        #[arg(long)]
+        chain_id: u64,
     },
     /// Run a validator signer holding the key and its slashing-protection guard, serving
     /// gRPC on a Unix socket (only the same uid may connect)
@@ -350,7 +364,8 @@ async fn main() -> CliResult {
             amount,
             fee,
             nonce,
-        } => sign_transfer(&key_file, &to, amount, fee, nonce),
+            chain_id,
+        } => sign_transfer(&key_file, &to, amount, fee, nonce, chain_id),
         Commands::Signer {
             genesis,
             key_file,
@@ -426,7 +441,21 @@ fn rpc_access(cli: &StartArgs) -> Result<RpcAccess, Box<dyn std::error::Error>> 
         rate_per_sec: cli.rpc_submit_rate,
         burst: cli.rpc_submit_burst,
     };
-    Ok(RpcAccess::new(keys, Some(limit)))
+    let read_limit = cli.rpc_read_rate.map(|rate_per_sec| RateLimit {
+        rate_per_sec,
+        burst: cli.rpc_read_burst,
+    });
+    match read_limit {
+        Some(limit) => tracing::info!(
+            rate_per_sec = limit.rate_per_sec,
+            burst = limit.burst,
+            "RPC reads are rate limited per client"
+        ),
+        None => tracing::warn!(
+            "RPC reads are not rate limited: no --rpc-read-rate (acceptable on a private devnet only)"
+        ),
+    }
+    Ok(RpcAccess::new(keys, Some(limit)).with_read_limit(read_limit))
 }
 
 /// Run one offline maintenance command and print its JSON report on stdout. Errors carry their
@@ -525,11 +554,18 @@ fn devnet_init(spec: &DevnetSpec<'_>) -> CliResult {
     Ok(())
 }
 
-fn sign_transfer(key_file: &Path, to: &str, amount: u64, fee: u64, nonce: u64) -> CliResult {
+fn sign_transfer(
+    key_file: &Path,
+    to: &str,
+    amount: u64,
+    fee: u64,
+    nonce: u64,
+    chain_id: u64,
+) -> CliResult {
     let key = devnet::read_key_file(key_file)?;
     let sender = hex::encode(key.verifying_key().to_bytes());
     let mut tx = Transaction::new(&sender, nonce, to, amount, fee);
-    tx.sign_with(&key);
+    tx.sign_with(&key, chain_id);
     println!("{}", serde_json::to_string(&tx)?);
     Ok(())
 }
@@ -936,7 +972,7 @@ async fn run_devnet_demo() {
     // 6. Submit sample transaction, signed by Alice's key
     println!("\n[4] Submitting Transactions to Mempool:");
     let mut tx1 = Transaction::new(&alice_addr, 0, "bob", 75_000, 150);
-    tx1.sign_with(&alice_key);
+    tx1.sign_with(&alice_key, chain_id);
     println!("    - Tx: Alice -> Bob (Amount: 75,000, Fee: 150)");
     node.submit_transaction(tx1).expect("Tx submission failed");
 
@@ -951,7 +987,7 @@ async fn run_devnet_demo() {
     };
     let mut bond_tx = Transaction::new_worker_bond(&worker_owner, 0, 10, register)
         .expect("worker bond transaction");
-    bond_tx.sign_with(&worker_owner_key);
+    bond_tx.sign_with(&worker_owner_key, chain_id);
     node.submit_transaction(bond_tx)
         .expect("Worker registration failed");
     // Alice allows the coordinator to charge her up to 1 000 (her nonce 1; nonce 0 was the
@@ -963,7 +999,7 @@ async fn run_devnet_demo() {
     }
     .to_bytes()
     .expect("allowance payload");
-    allow.sign_with(&alice_key);
+    allow.sign_with(&alice_key, chain_id);
     node.submit_transaction(allow)
         .expect("Allowance submission failed");
     let coordinator_hex = hex::encode(coordinator_key.verifying_key().to_bytes());
