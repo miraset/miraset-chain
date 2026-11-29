@@ -9,8 +9,8 @@ use super::http::{HttpError, RpcClient};
 use super::tracker::{Kind, Tracker, lock};
 use super::workload::{self, TRANSFER_AMOUNT, TRANSFER_FEE};
 use crate::core::types::{
-    AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, ProtocolParams, Transaction,
-    WorkerBondAction,
+    AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams,
+    Transaction, WorkerBondAction,
 };
 use crate::rpc::{AllowanceResponse, ApiResponse, HealthResponse, TaskSettlementResponse};
 use ed25519_dalek::SigningKey;
@@ -104,7 +104,7 @@ async fn next_tick(next: &mut Instant, generator: &Generator, lag: &Lag) -> Opti
 pub struct TransferStream {
     pub index: usize,
     /// The chain the transfers are signed for.
-    pub chain_id: u64,
+    pub network: NetworkId,
     pub key: SigningKey,
     pub recipient: String,
 }
@@ -143,7 +143,7 @@ pub async fn run_transfers(
             None => {
                 let item = workload::signed_transfer(
                     &stream.key,
-                    stream.chain_id,
+                    stream.network,
                     nonce,
                     &stream.recipient,
                     TRANSFER_AMOUNT,
@@ -191,7 +191,7 @@ pub async fn run_transfers(
 pub struct ReceiptStream {
     pub index: usize,
     /// The chain receipts are signed for.
-    pub chain_id: u64,
+    pub network: NetworkId,
     pub run_id: u64,
     /// The devnet's genesis coordinator key.
     pub coordinator: SigningKey,
@@ -235,7 +235,7 @@ pub async fn run_receipts(
                 let client_address = &stream.clients[seq as usize % stream.clients.len()];
                 let task_id = workload::task_id(stream.run_id, stream.index, seq);
                 let item = workload::signed_receipt(
-                    stream.chain_id,
+                    stream.network,
                     &stream.coordinator,
                     &stream.worker_owner,
                     task_id,
@@ -278,14 +278,15 @@ pub enum FundingError {
     Setup(String),
 }
 
-/// The node's chain id from `GET /v1/health`: receipts are signed for it (TODO 8.5.1).
-pub async fn chain_id(client: &RpcClient, node_url: &str) -> Result<u64, FundingError> {
+/// The node's network id from `GET /v1/health`: transactions and receipts are signed for it.
+/// A test tool may trust the node it drives; a wallet pins the id from the genesis file.
+pub async fn network_id(client: &RpcClient, node_url: &str) -> Result<NetworkId, FundingError> {
     let url = format!("{node_url}/v1/health");
     let health: HealthResponse = client
         .get_json(&url)
         .await
         .map_err(|e| FundingError::Setup(format!("{url}: {e}")))?;
-    Ok(health.chain_id)
+    Ok(health.network_id)
 }
 
 /// Genesis protocol parameters (price per token) from `GET /v1/params`.
@@ -308,7 +309,7 @@ pub async fn protocol_params(
 pub async fn set_allowances(
     client: &RpcClient,
     node_url: &str,
-    chain_id: u64,
+    network: NetworkId,
     clients: &[SigningKey],
     coordinator: &str,
     amount: u64,
@@ -330,7 +331,7 @@ pub async fn set_allowances(
         tx.payload = action
             .to_bytes()
             .map_err(|e| FundingError::Setup(e.to_string()))?;
-        tx.sign_with(key, chain_id);
+        tx.sign_with(key, network);
         match client.post_json(&submit, &tx).await {
             Ok(status) if status.is_success() => {}
             Ok(status) => {
@@ -367,7 +368,7 @@ pub async fn set_allowances(
 pub async fn register_workers(
     client: &RpcClient,
     node_url: &str,
-    chain_id: u64,
+    network: NetworkId,
     workers: &[(SigningKey, String)],
     timeout: Duration,
 ) -> Result<(), FundingError> {
@@ -382,7 +383,7 @@ pub async fn register_workers(
         let mut tx =
             Transaction::new_worker_bond(workload::address(owner), 0, TRANSFER_FEE, action)
                 .map_err(|e| FundingError::Setup(e.to_string()))?;
-        tx.sign_with(owner, chain_id);
+        tx.sign_with(owner, network);
         match client.post_json(&submit, &tx).await {
             Ok(status) if status.is_success() => {}
             Ok(status) => {
@@ -415,7 +416,7 @@ pub async fn register_workers(
 pub async fn fund(
     client: &RpcClient,
     node_url: &str,
-    chain_id: u64,
+    network: NetworkId,
     faucet: &SigningKey,
     recipients: &[String],
     amount: u64,
@@ -441,7 +442,7 @@ pub async fn fund(
         for (offset, recipient) in batch.iter().enumerate() {
             let nonce = first + offset as u64;
             let tx =
-                workload::signed_transfer(faucet, chain_id, nonce, recipient, amount, TRANSFER_FEE);
+                workload::signed_transfer(faucet, network, nonce, recipient, amount, TRANSFER_FEE);
             submit_funding(client, &submit, &tx, nonce, deadline).await?;
         }
         let target = first + batch.len() as u64;

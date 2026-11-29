@@ -25,8 +25,8 @@ document records the engineering contract chosen for the devnet, not a productio
 
 | Method and path | Purpose | Success |
 |---|---|---|
-| `POST /v1/transactions` | submit a `Transaction` signed by its sender over `domain ‖ chain_id (u64 BE) ‖ version ‖ fields` (`MIRASET:TX:SIGN:v2`; `chain_id` as in `GET /v1/health`) | `202 {status: "pending", id: "<sender>:<nonce>"}` |
-| `POST /v1/receipts` | submit a `ComputeReceipt` co-signed by a genesis coordinator and the worker, each over `domain ‖ chain_id (u64 BE) ‖ version ‖ fields` (`MIRASET:RECEIPT:SIGN:v2` / `MIRASET:RECEIPT:WORKER:v2`; `chain_id` as in `GET /v1/health`) | `202 {status: "pending", id: "<task_id>"}` |
+| `POST /v1/transactions` | submit a `Transaction` signed by its sender over `domain ‖ network_id (32 bytes) ‖ version ‖ fields` (`MIRASET:TX:SIGN:v3`; see [Network id](#network-id)) | `202 {status: "pending", id: "<sender>:<nonce>"}` |
+| `POST /v1/receipts` | submit a `ComputeReceipt` co-signed by a genesis coordinator and the worker, each over `domain ‖ network_id (32 bytes) ‖ version ‖ fields` (`MIRASET:RECEIPT:SIGN:v3` / `MIRASET:RECEIPT:WORKER:v3`; see [Network id](#network-id)) | `202 {status: "pending", id: "<task_id>"}` |
 | `GET /v1/accounts/{address}` | committed balance and nonce | `200`, `404` if absent |
 | `GET /v1/workers/{id}` | committed worker record | `200`, `404` |
 | `GET /v1/epochs/current`, `/v1/epochs/{id}` | committed epoch | `200`, `404` |
@@ -37,7 +37,25 @@ document records the engineering contract chosen for the devnet, not a productio
 | `GET /v1/params` | genesis protocol parameters: `coordinators`, `governance` (hex keys), `price_per_token`, `epoch_reward_budget`, `epoch_seconds`, `consensus_epoch_length` | `200` |
 | `GET /v1/allowances/{client}/{coordinator}` | `{client, coordinator, remaining}`: what the coordinator may still charge the client through receipts | `200` |
 | `GET /v1/events/blocks` | Server-Sent Events, see below | `200 text/event-stream` |
-| `GET /v1/health` | `{status: ok|halted, chain_id, reason?}` (not enveloped) | `200`, `503` when halted |
+| `GET /v1/health` | `{status: ok|halted, chain_id, network_id, reason?}` (not enveloped; `network_id` is 64 hex characters) | `200`, `503` when halted |
+
+### Network id
+
+Signatures bind a 32-byte network id, not the numeric `chain_id` (network-binding proposal,
+2026-11-29). Anyone can compute it from the network's `genesis.json`:
+
+```
+network_id           = SHA-256("MIRASET:NETWORK:v1" ‖ chain_id (u64 BE) ‖ genesis_salt (32)
+                               ‖ validator_set_digest (32) ‖ genesis_state_commitment (32))
+validator_set_digest = SHA-256("MIRASET:VALIDATORS:v1" ‖ count (u32 BE)
+                               ‖ per validator, sorted by key: pubkey (32) ‖ power (u64 BE))
+```
+
+`genesis_state_commitment` is the state commitment of the genesis accounts, protocol parameters
+and epoch 0. `miraset-chain sign-transfer --genesis <file>` computes the id. A wallet must pin
+the id from the published genesis file (or another source it trusts), not from the RPC node it
+talks to: a hostile node could report the id of another network where the same key holds funds.
+`network_id` in `GET /v1/health` lets a client check that a node serves the pinned network.
 
 Operational endpoints are unversioned and outside this contract: `/livez`, `/readyz`
 (readiness, see `docs/devnet.md`), `/metrics` (Prometheus). They are public on the RPC port;

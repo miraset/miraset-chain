@@ -6,11 +6,11 @@ use hotstuff_rs::block_tree::accessors::public::BlockTreeCamera;
 use hotstuff_rs::block_tree::pluggables::{KVStore, WriteBatch};
 use hotstuff_rs::block_tree::variables;
 use hotstuff_rs::types::data_types::BlockHeight;
-use miraset_chain::core::types::BlockPayload;
+use miraset_chain::core::types::{BlockPayload, NetworkId, ProtocolParams};
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{
-    MirasetNode, NodeConfig, genesis_state_commitment, init_genesis_with_chain_id,
+    MirasetNode, NodeConfig, UNSALTED_GENESIS, init_genesis_with_chain_id, network_id_for,
 };
 use miraset_chain::storage::RedbKVStore;
 use miraset_chain::storage::maintenance::{self, ExpectedChain};
@@ -52,9 +52,16 @@ fn committed_chain(dir: &Path) -> PathBuf {
 }
 
 fn expected() -> ExpectedChain {
+    let validator = SigningKey::from_bytes(&[33u8; 32]).verifying_key();
     ExpectedChain {
         chain_id: CHAIN_ID,
-        genesis_hash: genesis_state_commitment(&ACCOUNTS),
+        network_id: network_id_for(
+            CHAIN_ID,
+            &UNSALTED_GENESIS,
+            &[(validator, 1)],
+            &ACCOUNTS,
+            &ProtocolParams::default(),
+        ),
     }
 }
 
@@ -88,14 +95,14 @@ fn test_verify_rejects_another_chain_or_genesis() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("chain_id mismatch"), "{err}");
-    let wrong_genesis = ExpectedChain {
-        genesis_hash: [7; 32],
+    let wrong_network = ExpectedChain {
+        network_id: NetworkId::from_bytes([7; 32]),
         ..expected()
     };
-    let err = maintenance::verify(&path, Some(wrong_genesis))
+    let err = maintenance::verify(&path, Some(wrong_network))
         .unwrap_err()
         .to_string();
-    assert!(err.contains("genesis_hash mismatch"), "{err}");
+    assert!(err.contains("network_id mismatch"), "{err}");
 }
 
 /// Overwrite one key in the stopped node's database, as a corruption or a bad restore would.

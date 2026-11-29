@@ -4,11 +4,11 @@
 
 use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::{
-    AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, ProtocolParams, Transaction, WorkerBondAction,
+    AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
+    WorkerBondAction,
 };
 
-/// The chain the PoCC test node runs (genesis and `NodeConfig::devnet`): receipts are signed
-/// for it.
+/// The chain id the PoCC test node runs (genesis and `NodeConfig::devnet`).
 pub const CHAIN_ID: u64 = 1337;
 pub const PRICE_PER_TOKEN: u64 = 2;
 pub const EPOCH_REWARD_BUDGET: u64 = 6_944;
@@ -31,6 +31,8 @@ pub struct Pocc {
     pub governance: SigningKey,
     pub worker_owner: SigningKey,
     pub worker_id: String,
+    /// What the parties sign for: set it to the node's `network_id()` once the node runs.
+    pub network: NetworkId,
 }
 
 impl Default for Pocc {
@@ -46,6 +48,7 @@ impl Pocc {
             governance: key(201),
             worker_owner: key(owner_seed),
             worker_id: worker_id.to_string(),
+            network: NetworkId::default(),
         }
     }
 
@@ -86,7 +89,7 @@ impl Pocc {
         };
         let mut tx =
             Transaction::new_worker_bond(self.owner_address(), nonce, FEE, action).unwrap();
-        tx.sign_with(&self.worker_owner, CHAIN_ID);
+        tx.sign_with(&self.worker_owner, self.network);
         tx
     }
 
@@ -111,15 +114,15 @@ impl Pocc {
 
     /// (Re-)sign a receipt as coordinator and worker.
     pub fn sign(&self, receipt: &mut ComputeReceipt) {
-        receipt.sign_with(&self.coordinator, CHAIN_ID);
-        receipt.sign_as_worker(&self.worker_owner, CHAIN_ID);
+        receipt.sign_with(&self.coordinator, self.network);
+        receipt.sign_as_worker(&self.worker_owner, self.network);
     }
 
     /// A governance transaction to a system recipient.
     pub fn governance_tx(&self, nonce: u64, recipient: &str, payload: Vec<u8>) -> Transaction {
         let mut tx = Transaction::new(self.governance_address(), nonce, recipient, 0, FEE);
         tx.payload = payload;
-        tx.sign_with(&self.governance, CHAIN_ID);
+        tx.sign_with(&self.governance, self.network);
         tx
     }
 
@@ -131,7 +134,7 @@ impl Pocc {
         };
         let mut tx = Transaction::new(address(client), nonce, "system:allowance", 0, FEE);
         tx.payload = action.to_bytes().unwrap();
-        tx.sign_with(client, CHAIN_ID);
+        tx.sign_with(client, self.network);
         tx
     }
 

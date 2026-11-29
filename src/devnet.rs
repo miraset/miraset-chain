@@ -125,6 +125,7 @@ pub fn init_devnet(spec: &DevnetSpec<'_>) -> Result<bool, String> {
     let governance = create_role_key(spec, "governance", GOVERNANCE_KEY_FILE)?;
     let genesis = GenesisConfig {
         chain_id: spec.chain_id,
+        genesis_salt: hex::encode(rand::random::<[u8; 32]>()),
         validators,
         accounts: vec![GenesisAccount {
             address: hex::encode(faucet.verifying_key().to_bytes()),

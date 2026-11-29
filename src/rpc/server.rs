@@ -29,7 +29,7 @@ use super::access::{RpcAccess, guard_read, guard_submission};
 use super::event_streams::{
     EventStreams, MAX_EVENT_STREAMS, MAX_EVENT_STREAMS_PER_CLIENT, StreamSlot, guard_events,
 };
-use crate::core::types::{CommitEvent, ComputeReceipt, Transaction};
+use crate::core::types::{CommitEvent, ComputeReceipt, NetworkId, Transaction};
 
 /// Largest request body accepted (a transaction or receipt is well below this); larger ones
 /// get 413.
@@ -45,6 +45,9 @@ use crate::node::{AdmissionError, BlockContents, MirasetNode};
 pub struct HealthResponse {
     pub status: String,
     pub chain_id: u64,
+    /// What transactions and receipts must be signed for (network-binding proposal). A wallet
+    /// pins this from the genesis file; this field lets it check it talks to that network.
+    pub network_id: NetworkId,
     /// Present when consensus is halted for safety (TODO 8.3.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -299,6 +302,7 @@ where
         Json(HealthResponse {
             status: status.to_string(),
             chain_id: state.chain_id,
+            network_id: state.node.network_id(),
             reason,
         }),
     )

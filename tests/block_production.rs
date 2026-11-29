@@ -3,10 +3,12 @@
 //! mempool no longer makes a leader miss its views.
 
 use ed25519_dalek::SigningKey;
-use miraset_chain::core::types::Transaction;
+use miraset_chain::core::types::{NetworkId, Transaction};
 use miraset_chain::mempool::{InsertError, Mempool};
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
-use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
+use miraset_chain::node::{
+    MirasetNode, NodeConfig, UNSALTED_GENESIS, init_genesis_with_params, network_id_for,
+};
 
 mod common;
 use common::pocc::Pocc;
@@ -15,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+/// `NodeConfig`'s default chain id.
 const TEST_CHAIN_ID: u64 = 1337;
 
 const VIEW_TIME: Duration = Duration::from_millis(500);
@@ -35,10 +37,41 @@ fn address(key: &SigningKey) -> String {
     hex::encode(key.verifying_key().to_bytes())
 }
 
-fn transfer(from: &SigningKey, nonce: u64, to: &str, amount: u64) -> Transaction {
+fn transfer(net: NetworkId, from: &SigningKey, nonce: u64, to: &str, amount: u64) -> Transaction {
     let mut tx = Transaction::new(address(from), nonce, to, amount, 1);
-    tx.sign_with(from, TEST_CHAIN_ID);
+    tx.sign_with(from, net);
     tx
+}
+
+/// Genesis of `start`: the fixture parties plus `accounts`, one validator (seed 40).
+fn genesis_accounts<'a>(
+    parties: &'a [(String, u64)],
+    accounts: &[(&'a str, u64)],
+) -> Vec<(&'a str, u64)> {
+    let mut all: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    all.extend_from_slice(accounts);
+    all
+}
+
+/// The network `start(accounts, ..)` runs: what its transactions must be signed for.
+fn network(accounts: &[(&str, u64)]) -> NetworkId {
+    let pocc = Pocc::default();
+    let parties = pocc.genesis_accounts();
+    network_id_for(
+        TEST_CHAIN_ID,
+        &UNSALTED_GENESIS,
+        &[(key(40).verifying_key(), 1)],
+        &genesis_accounts(&parties, accounts),
+        &pocc.params(),
+    )
+}
+
+/// A fixture `Pocc` signing for `network(accounts)`.
+fn pocc_for(accounts: &[(&str, u64)]) -> Pocc {
+    Pocc {
+        network: network(accounts),
+        ..Pocc::default()
+    }
 }
 
 fn start(accounts: &[(&str, u64)], mempool: Mempool) -> MirasetNode<MemKVStore, ChannelNetwork> {
@@ -47,9 +80,8 @@ fn start(accounts: &[(&str, u64)], mempool: Mempool) -> MirasetNode<MemKVStore, 
     let kv = MemKVStore::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
-    let mut all: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
-    all.extend_from_slice(accounts);
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &all, &pocc.params());
+    let all = genesis_accounts(&parties, accounts);
+    init_genesis_with_params(kv.clone(), TEST_CHAIN_ID, &[(vk, 1)], &all, &pocc.params());
     let config = NodeConfig {
         max_view_time: VIEW_TIME,
         ..NodeConfig::devnet(validator)
@@ -75,11 +107,17 @@ fn wait(deadline: Duration, what: &str, mut done: impl FnMut() -> bool) -> Durat
 fn test_full_mempool_is_finalized_quickly() {
     let alice = key(41);
     let alice_addr = address(&alice);
+    let accounts = [(alice_addr.as_str(), BALANCE)];
+    let net = network(&accounts);
     let mempool = Mempool::new();
     for nonce in 0..FULL_BLOCK_TXS * 2 {
-        assert!(mempool.insert_tx(transfer(&alice, nonce, "bob", 1)).is_ok());
+        assert!(
+            mempool
+                .insert_tx(transfer(net, &alice, nonce, "bob", 1))
+                .is_ok()
+        );
     }
-    let node = start(&[(alice_addr.as_str(), BALANCE)], mempool);
+    let node = start(&accounts, mempool);
 
     let took = wait(FULL_MEMPOOL_DEADLINE, "two full blocks committed", || {
         node.get_account(&alice_addr).map(|a| a.nonce) == Some(FULL_BLOCK_TXS * 2)
@@ -98,31 +136,45 @@ fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
     let dave = key(44);
     let forger = key(45);
     let (alice_addr, carol_addr, dave_addr) = (address(&alice), address(&carol), address(&dave));
+    let accounts = [
+        (alice_addr.as_str(), 1_000),
+        (carol_addr.as_str(), 1_000),
+        (dave_addr.as_str(), 100),
+    ];
+    let net = network(&accounts);
 
     let mempool = Mempool::new();
     // Alice: nonces 0..5 apply in order; the pool refuses nonce 7 (it would leave a gap).
     for nonce in 0..5 {
         assert!(
             mempool
-                .insert_tx(transfer(&alice, nonce, "bob", 10))
+                .insert_tx(transfer(net, &alice, nonce, "bob", 10))
                 .is_ok()
         );
     }
     assert_eq!(
-        mempool.insert_tx(transfer(&alice, 7, "bob", 10)),
+        mempool.insert_tx(transfer(net, &alice, 7, "bob", 10)),
         Err(InsertError::NonceGap)
     );
     // Carol: signed by someone else (forged sender).
     let mut forged = Transaction::new(&carol_addr, 0, "bob", 10, 1);
-    forged.sign_with(&forger, TEST_CHAIN_ID);
+    forged.sign_with(&forger, net);
     assert!(mempool.insert_tx(forged).is_ok());
     // Dave: first transfer spends almost everything, the second cannot be funded after it.
-    assert!(mempool.insert_tx(transfer(&dave, 0, "bob", 90)).is_ok());
-    assert!(mempool.insert_tx(transfer(&dave, 1, "bob", 90)).is_ok());
+    assert!(
+        mempool
+            .insert_tx(transfer(net, &dave, 0, "bob", 90))
+            .is_ok()
+    );
+    assert!(
+        mempool
+            .insert_tx(transfer(net, &dave, 1, "bob", 90))
+            .is_ok()
+    );
     // Receipts: one valid; one whose client did not confirm delivery.
     // Receipts (fixture coordinator and worker, registered in the same block): one valid; one
     // whose client did not confirm delivery.
-    let pocc = Pocc::default();
+    let pocc = pocc_for(&accounts);
     assert!(mempool.insert_tx(pocc.register(0)).is_ok());
     // Alice's nonce 5 allows the coordinator to charge her (applied before receipts).
     assert!(mempool.insert_tx(pocc.allow(&alice, 5, 1_000)).is_ok());
@@ -133,11 +185,6 @@ fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
     assert!(mempool.insert_receipt(settled).is_ok());
     assert!(mempool.insert_receipt(unconfirmed).is_ok());
 
-    let accounts = [
-        (alice_addr.as_str(), 1_000),
-        (carol_addr.as_str(), 1_000),
-        (dave_addr.as_str(), 100),
-    ];
     let node = start(&accounts, mempool);
     wait(FULL_MEMPOOL_DEADLINE, "valid candidates committed", || {
         node.is_task_settled("task-ok")
@@ -179,17 +226,23 @@ fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
 fn test_unappliable_high_fee_chains_do_not_crowd_out_valid_transactions() {
     let alice = key(47);
     let alice_addr = address(&alice);
+    let accounts = [(alice_addr.as_str(), BALANCE)];
+    let net = network(&accounts);
     let mempool = Mempool::new();
     for seed in 0..500u32 {
         let bytes = Sha256::digest(seed.to_be_bytes());
         let squatter = SigningKey::from_bytes(&bytes.into());
         let mut tx = Transaction::new(address(&squatter), 1, "bob", 1, 1_000);
-        tx.sign_with(&squatter, TEST_CHAIN_ID);
+        tx.sign_with(&squatter, net);
         assert!(mempool.insert_tx(tx).is_ok());
     }
-    assert!(mempool.insert_tx(transfer(&alice, 0, "bob", 7)).is_ok());
+    assert!(
+        mempool
+            .insert_tx(transfer(net, &alice, 0, "bob", 7))
+            .is_ok()
+    );
 
-    let node = start(&[(alice_addr.as_str(), BALANCE)], mempool);
+    let node = start(&accounts, mempool);
     wait(FULL_MEMPOOL_DEADLINE, "honest transfer committed", || {
         node.get_account("bob").map(|a| a.balance) == Some(7)
     });
@@ -208,15 +261,20 @@ fn test_candidates_that_fail_execution_are_evicted_and_do_not_block_progress() {
     let addresses: Vec<String> = squatters.iter().map(address).collect();
     let mut accounts: Vec<(&str, u64)> = addresses.iter().map(|a| (a.as_str(), 10_000)).collect();
     accounts.push((alice_addr.as_str(), BALANCE));
+    let net = network(&accounts);
 
     let mempool = Mempool::new();
     for squatter in &squatters {
         let mut tx = Transaction::new(address(squatter), 0, "system:worker_registry", 1, 1_000);
         tx.payload = b"not a worker action".to_vec();
-        tx.sign_with(squatter, TEST_CHAIN_ID);
+        tx.sign_with(squatter, net);
         assert!(mempool.insert_tx(tx).is_ok());
     }
-    assert!(mempool.insert_tx(transfer(&alice, 0, "bob", 7)).is_ok());
+    assert!(
+        mempool
+            .insert_tx(transfer(net, &alice, 0, "bob", 7))
+            .is_ok()
+    );
 
     let node = start(&accounts, mempool.clone());
     wait(FULL_MEMPOOL_DEADLINE, "honest transfer committed", || {
@@ -241,27 +299,26 @@ fn test_self_transfer_plain_system_recipient_and_failed_system_call() {
     let frank = key(46);
     let erin = key(47);
     let (frank_addr, erin_addr) = (address(&frank), address(&erin));
+    let accounts = [(frank_addr.as_str(), 1_000), (erin_addr.as_str(), 1_000)];
+    let net = network(&accounts);
     let mempool = Mempool::new();
     assert!(
         mempool
-            .insert_tx(transfer(&frank, 0, &frank_addr, 300))
+            .insert_tx(transfer(net, &frank, 0, &frank_addr, 300))
             .is_ok()
     );
     assert!(
         mempool
-            .insert_tx(transfer(&frank, 1, "system:worker_registry", 50))
+            .insert_tx(transfer(net, &frank, 1, "system:worker_registry", 50))
             .is_ok()
     );
     // An allowance must carry amount 0; this one fails inside the system call, after the
     // sender's nonce and fee were already applied on the trial copy.
     let mut bad_allowance = Transaction::new(&erin_addr, 0, "system:allowance", 5, 1);
-    bad_allowance.sign_with(&erin, TEST_CHAIN_ID);
+    bad_allowance.sign_with(&erin, net);
     assert!(mempool.insert_tx(bad_allowance).is_ok());
 
-    let node = start(
-        &[(frank_addr.as_str(), 1_000), (erin_addr.as_str(), 1_000)],
-        mempool,
-    );
+    let node = start(&accounts, mempool);
     wait(FULL_MEMPOOL_DEADLINE, "frank's transfers committed", || {
         node.get_account(&frank_addr).map(|a| a.nonce) == Some(2)
     });
@@ -287,22 +344,20 @@ fn test_admission_records_signatures_only_for_pooled_transactions() {
     let gina = key(48);
     let gina_addr = address(&gina);
     let node = start(&[(gina_addr.as_str(), 100)], Mempool::new());
+    let net = node.network_id();
     let cache = node.mempool().signature_cache();
 
-    let unfunded = transfer(&gina, 0, "bob", 1_000);
+    let unfunded = transfer(net, &gina, 0, "bob", 1_000);
     assert!(node.submit_transaction(unfunded.clone()).is_err());
-    let mut forged = transfer(&gina, 0, "bob", 1);
+    let mut forged = transfer(net, &gina, 0, "bob", 1);
     forged.amount += 1;
     assert!(node.submit_transaction(forged).is_err());
     assert!(cache.is_empty(), "refused submissions are not recorded");
 
-    let ok = transfer(&gina, 0, "bob", 10);
+    let ok = transfer(net, &gina, 0, "bob", 10);
     node.submit_transaction(ok.clone()).expect("admitted");
     assert_eq!(
-        cache.contains_each(&[
-            ok.canonical_digest(TEST_CHAIN_ID),
-            unfunded.canonical_digest(TEST_CHAIN_ID)
-        ]),
+        cache.contains_each(&[ok.canonical_digest(net), unfunded.canonical_digest(net)]),
         [true, false]
     );
 }

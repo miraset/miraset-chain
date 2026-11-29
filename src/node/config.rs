@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::consensus::SafetyHalt;
+use crate::core::types::NetworkId;
 use crate::observability::DEFAULT_READY_MAX_COMMIT_AGE;
 
 /// Most block data bytes in one block-sync response (vendored hotstuff_rs patch #15). A
@@ -77,8 +78,10 @@ pub struct NodeConfig {
     /// `MAX_BLOCK_BYTES` (8 MiB) of payload per interval.
     pub min_block_interval: Duration,
     pub log_events: bool,
-    /// When set, startup fails unless the store's recorded genesis commitment matches.
-    pub expected_genesis_hash: Option<[u8; 32]>,
+    /// When set, startup fails unless the store was created for this network id (computed
+    /// from the genesis file: chain id, salt, validators and genesis state). `None` trusts the
+    /// store's id: only for in-process tests and the demo; `start` from a genesis file sets it.
+    pub expected_network_id: Option<NetworkId>,
     /// Shared consensus safety halt (TODO 8.3.2). Pass the same handle to the
     /// `GuardedNetwork` and chain store so `/v1/health` reports their faults.
     pub safety_halt: SafetyHalt,
@@ -126,7 +129,7 @@ impl NodeConfig {
             empty_block_interval: DEFAULT_EMPTY_BLOCK_INTERVAL,
             min_block_interval: Duration::ZERO,
             log_events: false,
-            expected_genesis_hash: None,
+            expected_network_id: None,
             safety_halt: SafetyHalt::new(),
             ready_max_commit_age: DEFAULT_READY_MAX_COMMIT_AGE,
         }

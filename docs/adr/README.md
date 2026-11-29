@@ -31,6 +31,11 @@ Design proposals:
   approved 2026-11-12 (§10), implemented.
 - [Transport striping](proposal-transport-striping.md) (TODO 8.4.6): approved 2026-11-28 (§8),
   amends the transport proposal's T5/T6; implementation pending.
+- [Network binding](proposal-network-binding.md) (TODO 8.5.1 follow-up): approved
+  2026-11-29 (§10: network id, salt required, now, transport included); implemented (§11)
+  except the transport prologue, which is next.
+  Signatures bind a network id (chain id, salt, validators, genesis state) instead of the
+  numeric chain id.
 
 Do not assign an engineering number until the original register is recovered
 and the next unused number is verified. Do not write synthetic Accepted records

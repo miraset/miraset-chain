@@ -5,12 +5,15 @@ use miraset_chain::consensus::{
     GuardIdentity, GuardedNetwork, GuardedSigner, OpenMode, SafetyHalt, SigningGuard,
 };
 use miraset_chain::core::types::{
-    AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, ProtocolParams, Transaction, WorkerBondAction,
+    AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
+    WorkerBondAction,
 };
 use miraset_chain::devnet::{self, DevnetSpec};
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub, TcpNetwork, TransportIdentity};
-use miraset_chain::node::{GenesisConfig, MirasetNode, NodeConfig, init_genesis_with_params};
+use miraset_chain::node::{
+    GenesisConfig, MirasetNode, NodeConfig, init_genesis_salted, init_genesis_with_params,
+};
 use miraset_chain::observability::logging::SAFETY_LOG_TARGET;
 use miraset_chain::observability::{LogFormat, StorageFiles, VoteGuardLayer, init_logging};
 use miraset_chain::process_hardening;
@@ -250,10 +253,18 @@ enum Commands {
         fee: u64,
         #[arg(long)]
         nonce: u64,
-        /// Chain the transfer is valid on (`chain_id` of `GET /v1/health`); a transfer signed
-        /// for one chain is refused by every other
+        /// Genesis file of the network the transfer is valid on; its network id is computed
+        /// from the file. A transfer signed for one network is refused by every other
+        #[arg(
+            long,
+            required_unless_present = "network_id",
+            conflicts_with = "network_id"
+        )]
+        genesis: Option<PathBuf>,
+        /// Network id (64 hex characters) from a source you trust, such as the network's
+        /// published genesis file; not from an RPC node you have not checked
         #[arg(long)]
-        chain_id: u64,
+        network_id: Option<String>,
     },
     /// Run a validator signer holding the key and its slashing-protection guard, serving
     /// gRPC on a Unix socket (only the same uid may connect)
@@ -364,8 +375,16 @@ async fn main() -> CliResult {
             amount,
             fee,
             nonce,
-            chain_id,
-        } => sign_transfer(&key_file, &to, amount, fee, nonce, chain_id),
+            genesis,
+            network_id,
+        } => {
+            let network = match (genesis, network_id) {
+                (Some(path), _) => GenesisConfig::load(&path)?.network_id()?,
+                (None, Some(hex)) => NetworkId::from_hex(&hex)?,
+                (None, None) => return Err("--genesis or --network-id is required".into()),
+            };
+            sign_transfer(&key_file, &to, amount, fee, nonce, network)
+        }
         Commands::Signer {
             genesis,
             key_file,
@@ -479,7 +498,9 @@ fn expected_chain(path: &Path) -> Result<ExpectedChain, MaintenanceError> {
         .map_err(|e| MaintenanceError::Io(format!("cannot load {}: {e}", path.display())))?;
     Ok(ExpectedChain {
         chain_id: genesis.chain_id,
-        genesis_hash: genesis.state_commitment(),
+        network_id: genesis
+            .network_id()
+            .map_err(|e| MaintenanceError::Io(format!("invalid {}: {e}", path.display())))?,
     })
 }
 
@@ -560,12 +581,12 @@ fn sign_transfer(
     amount: u64,
     fee: u64,
     nonce: u64,
-    chain_id: u64,
+    network: NetworkId,
 ) -> CliResult {
     let key = devnet::read_key_file(key_file)?;
     let sender = hex::encode(key.verifying_key().to_bytes());
     let mut tx = Transaction::new(&sender, nonce, to, amount, fee);
-    tx.sign_with(&key, chain_id);
+    tx.sign_with(&key, network);
     println!("{}", serde_json::to_string(&tx)?);
     Ok(())
 }
@@ -593,9 +614,11 @@ async fn run_validator(cli: &StartArgs) -> CliResult {
         .with_safety_halt(safety_halt.clone());
     let genesis_hash = genesis.state_commitment();
     let guard = open_signing_guard(cli, &kv_store, genesis.chain_id, &vk, genesis_hash)?;
-    init_genesis_with_params(
+    let network_id = genesis.network_id()?;
+    init_genesis_salted(
         kv_store.clone(),
         genesis.chain_id,
+        &genesis.salt()?,
         &genesis.validator_powers()?,
         &genesis.initial_accounts(),
         &genesis.protocol,
@@ -635,7 +658,7 @@ async fn run_validator(cli: &StartArgs) -> CliResult {
 
     let mut config = NodeConfig::devnet_with_signer(signer);
     config.chain_id = genesis.chain_id;
-    config.expected_genesis_hash = Some(genesis_hash);
+    config.expected_network_id = Some(network_id);
     config.safety_halt = safety_halt.clone();
     config.ready_max_commit_age = Duration::from_secs(cli.ready_max_commit_age_secs);
     config.min_block_interval = Duration::from_millis(cli.min_block_interval_ms);
@@ -947,6 +970,7 @@ async fn run_devnet_demo() {
     let config = NodeConfig::devnet(validator_key);
     let chain_id = config.chain_id;
     let node = Arc::new(MirasetNode::start(config, kv_store, network, mempool));
+    let network_id = node.network_id();
 
     // 5. Start Node RPC API Gateway
     let rpc_addr: SocketAddr = "127.0.0.1:8545".parse().unwrap();
@@ -972,7 +996,7 @@ async fn run_devnet_demo() {
     // 6. Submit sample transaction, signed by Alice's key
     println!("\n[4] Submitting Transactions to Mempool:");
     let mut tx1 = Transaction::new(&alice_addr, 0, "bob", 75_000, 150);
-    tx1.sign_with(&alice_key, chain_id);
+    tx1.sign_with(&alice_key, network_id);
     println!("    - Tx: Alice -> Bob (Amount: 75,000, Fee: 150)");
     node.submit_transaction(tx1).expect("Tx submission failed");
 
@@ -987,7 +1011,7 @@ async fn run_devnet_demo() {
     };
     let mut bond_tx = Transaction::new_worker_bond(&worker_owner, 0, 10, register)
         .expect("worker bond transaction");
-    bond_tx.sign_with(&worker_owner_key, chain_id);
+    bond_tx.sign_with(&worker_owner_key, network_id);
     node.submit_transaction(bond_tx)
         .expect("Worker registration failed");
     // Alice allows the coordinator to charge her up to 1 000 (her nonce 1; nonce 0 was the
@@ -999,7 +1023,7 @@ async fn run_devnet_demo() {
     }
     .to_bytes()
     .expect("allowance payload");
-    allow.sign_with(&alice_key, chain_id);
+    allow.sign_with(&alice_key, network_id);
     node.submit_transaction(allow)
         .expect("Allowance submission failed");
     let coordinator_hex = hex::encode(coordinator_key.verifying_key().to_bytes());
@@ -1022,8 +1046,8 @@ async fn run_devnet_demo() {
         500,
         500,
     );
-    receipt1.sign_with(&coordinator_key, chain_id);
-    receipt1.sign_as_worker(&worker_owner_key, chain_id);
+    receipt1.sign_with(&coordinator_key, network_id);
+    receipt1.sign_as_worker(&worker_owner_key, network_id);
     println!(
         "    - Worker: {} completed task '{}' (250 tokens; Alice pays 500 to the worker's owner)",
         receipt1.worker_id, receipt1.task_id

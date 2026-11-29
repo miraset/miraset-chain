@@ -58,7 +58,8 @@ services:
     image: miraset-chain:devnet
     build: .
     profiles: [tools]
-    volumes: [faucet-key:/keys/faucet:ro]
+    # The genesis file too: `sign-transfer --genesis` computes the network id from it.
+    volumes: [faucet-key:/keys/faucet:ro, devnet-config:/devnet:ro]
     network_mode: none
 
   # Load generator for scripts/devnet/bench.sh and soak.sh (TODO 8.5.3). Holds the faucet key

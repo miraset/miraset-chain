@@ -15,9 +15,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
-/// The chain transactions are signed for: `NodeConfig`'s default chain id.
-const TEST_CHAIN_ID: u64 = 1337;
-
 type TestNode = Arc<MirasetNode<MemKVStore, ChannelNetwork>>;
 
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -201,7 +198,7 @@ async fn test_draining_rejects_admission_with_503_and_withdraws_readiness() {
     let key = SigningKey::from_bytes(&[12u8; 32]);
     let sender = hex::encode(key.verifying_key().to_bytes());
     let mut tx = Transaction::new(&sender, 0, "bob", 1, 1);
-    tx.sign_with(&key, TEST_CHAIN_ID);
+    tx.sign_with(&key, node.network_id());
     assert_eq!(
         node.submit_transaction(tx.clone()),
         Err(AdmissionError::Draining)
@@ -240,7 +237,7 @@ async fn test_metrics_endpoint_exports_commits_admission_and_readiness() {
     let key = SigningKey::from_bytes(&[13u8; 32]);
     let sender = hex::encode(key.verifying_key().to_bytes());
     let mut tx = Transaction::new(&sender, 0, "bob", 1, 1);
-    tx.sign_with(&key, TEST_CHAIN_ID);
+    tx.sign_with(&key, node.network_id());
     assert!(node.submit_transaction(tx.clone()).is_ok());
     assert_eq!(node.submit_transaction(tx), Err(AdmissionError::Duplicate));
 

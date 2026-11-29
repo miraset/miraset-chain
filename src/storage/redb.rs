@@ -1,5 +1,5 @@
 use crate::consensus::SafetyHalt;
-use crate::core::types::compute_state_commitment;
+use crate::core::types::{NetworkId, compute_state_commitment};
 use hotstuff_rs::block_tree::pluggables::{KVGet, KVStore, WriteBatch};
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableHandle,
@@ -26,8 +26,9 @@ const ALL_TABLES: [TableDefinition<&[u8], &[u8]>; 4] = [
 const RECOVERY_META_KEY: &[u8] = b"meta:recovery_v1";
 pub(crate) const COMMIT_SEQ_KEY: &[u8] = b"meta:commit_seq_v1";
 
-/// Current durable storage schema version (PRD R05).
-pub const STORAGE_SCHEMA_VERSION: u32 = 1;
+/// Current durable storage schema version (PRD R05). v2 (2026-11-29) records the network id
+/// in recovery metadata; a v1 store is refused and the devnet is recreated.
+pub const STORAGE_SCHEMA_VERSION: u32 = 2;
 
 /// Versioned deterministic snapshot of finalized application and receipt state (PRD R05/R10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,10 @@ pub struct RecoveryMetadata {
     pub schema_version: u32,
     pub chain_id: u64,
     pub genesis_hash: [u8; 32],
+    /// The network id the store was created for (schema v2). Absent in a v1 store, which then
+    /// reads as zero and is refused by the schema check before this is compared.
+    #[serde(default)]
+    pub network_id: NetworkId,
 }
 
 impl RecoveryMetadata {
@@ -558,11 +563,12 @@ pub fn read_recovery_metadata<K: KVStore>(store: &K) -> Result<Option<RecoveryMe
 }
 
 /// Fail-closed validation of durable storage state on startup/recovery (PRD R05).
-/// Verifies schema version, chain identity, genesis commitment, and committed block payload integrity.
+/// Verifies schema version, chain id, network id (which commits to the genesis state, the
+/// validator set and the salt), and committed block payload integrity.
 pub fn validate_recovery_state<K: KVStore>(
     store: &K,
     expected_chain_id: u64,
-    expected_genesis_hash: Option<[u8; 32]>,
+    expected_network_id: Option<NetworkId>,
 ) -> Result<RecoveryMetadata, String> {
     let meta = read_recovery_metadata(store)?.ok_or_else(|| {
         "missing recovery metadata in store (uninitialized or incomplete genesis)".to_string()
@@ -582,10 +588,13 @@ pub fn validate_recovery_state<K: KVStore>(
         ));
     }
 
-    if let Some(expected_genesis) = expected_genesis_hash
-        && meta.genesis_hash != expected_genesis
+    if let Some(expected) = expected_network_id
+        && meta.network_id != expected
     {
-        return Err("genesis_hash mismatch on recovery".to_string());
+        return Err(format!(
+            "network_id mismatch on recovery: store has {}, genesis file gives {expected}",
+            meta.network_id
+        ));
     }
 
     // Validate block tree camera and highest committed block integrity if present
@@ -775,30 +784,41 @@ mod tests {
         assert!(validate_recovery_state(&store, 1337, None).is_err());
 
         let genesis_hash = [7u8; 32];
+        let network_id = NetworkId::from_bytes([3u8; 32]);
         let meta = RecoveryMetadata {
             schema_version: STORAGE_SCHEMA_VERSION,
             chain_id: 1337,
             genesis_hash,
+            network_id,
         };
         write_recovery_metadata(&mut store, &meta).unwrap();
 
-        // Matching chain_id and genesis_hash succeeds
-        assert!(validate_recovery_state(&store, 1337, Some(genesis_hash)).is_ok());
+        // Matching chain_id and network_id succeeds
+        assert!(validate_recovery_state(&store, 1337, Some(network_id)).is_ok());
 
         // Wrong chain_id fails closed
         assert!(validate_recovery_state(&store, 9999, None).is_err());
 
-        // Wrong genesis_hash fails closed
-        assert!(validate_recovery_state(&store, 1337, Some([8u8; 32])).is_err());
+        // Same chain id, another network fails closed
+        let other = NetworkId::from_bytes([4u8; 32]);
+        let err = validate_recovery_state(&store, 1337, Some(other)).unwrap_err();
+        assert!(err.contains("network_id mismatch"), "{err}");
 
         // Unsupported schema version fails closed
         let bad_schema = RecoveryMetadata {
             schema_version: 99,
-            chain_id: 1337,
-            genesis_hash,
+            ..meta
         };
         write_recovery_metadata(&mut store, &bad_schema).unwrap();
         assert!(validate_recovery_state(&store, 1337, None).is_err());
+
+        // A v1 store (no network id) is refused by its schema version
+        let v1 = br#"{"schema_version":1,"chain_id":1337,"genesis_hash":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]}"#;
+        let mut batch = RedbWriteBatch::new();
+        batch.set(RECOVERY_META_KEY, v1);
+        store.write(batch);
+        let err = validate_recovery_state(&store, 1337, None).unwrap_err();
+        assert!(err.contains("schema version: found 1"), "{err}");
     }
 
     #[test]
@@ -875,6 +895,7 @@ mod tests {
             schema_version: STORAGE_SCHEMA_VERSION,
             chain_id: 1337,
             genesis_hash: [1u8; 32],
+            network_id: NetworkId::default(),
         };
         write_recovery_metadata(&mut store, &meta).unwrap();
 
@@ -903,7 +924,7 @@ mod tests {
                 .migrate_schema(STORAGE_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION)
                 .is_ok()
         );
-        assert!(store.migrate_schema(2, STORAGE_SCHEMA_VERSION).is_err());
+        assert!(store.migrate_schema(1, STORAGE_SCHEMA_VERSION).is_err());
         assert!(store.migrate_schema(STORAGE_SCHEMA_VERSION, 99).is_err());
     }
 }

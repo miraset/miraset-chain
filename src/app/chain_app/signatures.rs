@@ -13,7 +13,7 @@
 //! failed before (validators refuse the block; the leader evicts the candidate), because only
 //! transactions whose signature verified are ever exempted from the inline check.
 
-use crate::core::types::Transaction;
+use crate::core::types::{NetworkId, Transaction};
 use crate::mempool::{SignatureCache, TxDigest};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -38,12 +38,12 @@ pub(super) enum SignatureCheck {
 
 impl SignatureCheck {
     /// Whether `tx` still needs its signature checked inline.
-    pub(super) fn needs_check(&self, tx: &Transaction, chain_id: u64) -> bool {
+    pub(super) fn needs_check(&self, tx: &Transaction, network: NetworkId) -> bool {
         match self {
             Self::Inline => true,
             Self::AllVerified => false,
             Self::Verified(set) => tx
-                .canonical_digest(chain_id)
+                .canonical_digest(network)
                 .is_none_or(|d| !set.contains(&d)),
         }
     }
@@ -51,8 +51,8 @@ impl SignatureCheck {
 
 /// Whether every transaction's signature verifies. Transactions in `cache` are skipped; the
 /// rest are verified across threads and, if all pass, recorded in `cache`.
-pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction], chain_id: u64) -> bool {
-    let digests = parallel_map(txs, |tx| tx.canonical_digest(chain_id));
+pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction], network: NetworkId) -> bool {
+    let digests = parallel_map(txs, |tx| tx.canonical_digest(network));
     let cached = cache.contains_each(&digests);
     let unchecked: Vec<(Option<TxDigest>, &Transaction)> = digests
         .iter()
@@ -61,7 +61,7 @@ pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction], chain_id: u
         .filter(|((_, hit), _)| !**hit)
         .map(|((digest, _), tx)| (*digest, tx))
         .collect();
-    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(chain_id).is_ok());
+    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(network).is_ok());
     let all_ok = results.iter().all(|ok| *ok);
     // Each transaction's signature stands on its own: record the ones that verified even when
     // another fails, so a proposal re-sent with one forgery does not cost the whole pass again.
@@ -80,9 +80,9 @@ pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction], chain_id: u
 pub(super) fn verified_pending(
     cache: &SignatureCache,
     pending: &[Transaction],
-    chain_id: u64,
+    network: NetworkId,
 ) -> Arc<HashSet<TxDigest>> {
-    let digests = parallel_map(pending, |tx| tx.canonical_digest(chain_id));
+    let digests = parallel_map(pending, |tx| tx.canonical_digest(network));
     let cached = cache.contains_each(&digests);
     let mut verified: HashSet<TxDigest> = digests
         .iter()
@@ -95,7 +95,7 @@ pub(super) fn verified_pending(
         .zip(pending)
         .filter_map(|((digest, hit), tx)| digest.filter(|_| !*hit).map(|d| (d, tx)))
         .collect();
-    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(chain_id).is_ok());
+    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(network).is_ok());
     let newly: Vec<TxDigest> = unchecked
         .iter()
         .zip(results)
@@ -137,7 +137,8 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
 
-    const CHAIN: u64 = 1337;
+    const CHAIN: NetworkId = NetworkId::from_bytes([0x13; 32]);
+    const OTHER_NETWORK: NetworkId = NetworkId::from_bytes([0x14; 32]);
 
     fn signed(seed: u8, nonce: u64) -> Transaction {
         let key = SigningKey::from_bytes(&[seed; 32]);
@@ -237,26 +238,26 @@ mod tests {
         assert!(!all_valid(&cache, &[tampered], CHAIN));
     }
 
-    /// A block carrying a transaction signed for another chain fails validation, not only
-    /// admission (TX:SIGN:v2): both the batch pass and the leader's pre-pass refuse it.
+    /// A block carrying a transaction signed for another network fails validation, not only
+    /// admission (TX:SIGN:v3): both the batch pass and the leader's pre-pass refuse it.
     #[test]
-    fn test_a_transaction_signed_for_another_chain_fails_the_block() {
+    fn test_a_transaction_signed_for_another_network_fails_the_block() {
         let cache = SignatureCache::default();
         let txs = vec![signed(6, 0), signed(6, 1)];
-        assert!(!all_valid(&cache, &txs, CHAIN + 1));
-        assert!(verified_pending(&cache, &txs, CHAIN + 1).is_empty());
+        assert!(!all_valid(&cache, &txs, OTHER_NETWORK));
+        assert!(verified_pending(&cache, &txs, OTHER_NETWORK).is_empty());
         assert!(
             cache.is_empty(),
-            "nothing verified for the wrong chain is cached"
+            "nothing verified for the wrong network is cached"
         );
         assert!(all_valid(&cache, &txs, CHAIN));
-        // Entries are bound to the chain: what verified for CHAIN is no hit for another chain,
+        // Entries are bound to the network: what verified for CHAIN is no hit for another one,
         // even through one shared cache (security review, opencode/Kimi, 2026-11-28).
         assert_eq!(cache.len(), 2);
-        assert!(!all_valid(&cache, &txs, CHAIN + 1));
+        assert!(!all_valid(&cache, &txs, OTHER_NETWORK));
         let check = SignatureCheck::Verified(verified_pending(&cache, &txs, CHAIN));
         assert!(!check.needs_check(&txs[0], CHAIN));
-        assert!(check.needs_check(&txs[0], CHAIN + 1));
+        assert!(check.needs_check(&txs[0], OTHER_NETWORK));
     }
 
     #[test]

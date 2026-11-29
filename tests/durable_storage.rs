@@ -1,5 +1,5 @@
 use ed25519_dalek::SigningKey;
-use miraset_chain::core::types::Transaction;
+use miraset_chain::core::types::{NetworkId, Transaction};
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
@@ -9,9 +9,6 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::pocc::Pocc;
-
-/// The chain transactions are signed for: `NodeConfig`'s default chain id.
-const TEST_CHAIN_ID: u64 = 1337;
 
 fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -34,7 +31,7 @@ fn test_node_consensus_with_durable_redb() {
     let network = ChannelNetwork::new(vk, hub);
     let kv_store = RedbKVStore::open(&db_path).expect("failed to open redb store");
 
-    let pocc = Pocc::new("worker_gpu_redb", 206);
+    let mut pocc = Pocc::new("worker_gpu_redb", 206);
     let validators = vec![(vk, 100)];
     let parties = pocc.genesis_accounts();
     let mut initial_accounts: Vec<(&str, u64)> =
@@ -53,6 +50,7 @@ fn test_node_consensus_with_durable_redb() {
 
     // 1. Start node with durable Redb store
     let node = MirasetNode::start(config, kv_store, network, mempool);
+    pocc.network = node.network_id();
 
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     wait_for("worker registration", || {
@@ -70,7 +68,7 @@ fn test_node_consensus_with_durable_redb() {
         node.allowance(&alice_addr, &coordinator) == 500
     });
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 2_000, 100);
-    tx.sign_with(&alice_key, TEST_CHAIN_ID);
+    tx.sign_with(&alice_key, node.network_id());
     assert!(node.submit_transaction(tx).is_ok());
     assert!(
         node.submit_receipt(pocc.receipt("redb_task_01", &alice_addr, 250))
@@ -124,4 +122,18 @@ fn test_node_consensus_with_durable_redb() {
     let mut bad_config = NodeConfig::devnet(SigningKey::from_bytes(&[10u8; 32]));
     bad_config.chain_id = 9999;
     assert!(MirasetNode::try_start(bad_config, reloaded_kv_mismatch, net3, pool3).is_err());
+
+    // 4. Same chain id, another network (the genesis file names a different network id)
+    let reloaded_kv_other = RedbKVStore::open(&db_path).expect("failed to reopen redb");
+    let mut other_config = NodeConfig::devnet(SigningKey::from_bytes(&[10u8; 32]));
+    other_config.expected_network_id = Some(NetworkId::from_bytes([0xee; 32]));
+    let err = MirasetNode::try_start(
+        other_config,
+        reloaded_kv_other,
+        ChannelNetwork::new(vk, ChannelNetworkHub::new()),
+        Mempool::new(),
+    )
+    .err()
+    .expect("a store of another network is refused");
+    assert!(err.contains("network_id mismatch"), "{err}");
 }

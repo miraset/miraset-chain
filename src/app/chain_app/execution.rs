@@ -9,7 +9,7 @@ use super::MirasetApp;
 use super::signatures::SignatureCheck;
 use crate::core::types::{
     AccountState, AllowanceAction, ComputeReceipt, EpochInfo, EpochRewardConfig, EpochStatus,
-    MIN_WORKER_BOND, ProtocolParams, Transaction, WorkerBondAction, WorkerInfo,
+    MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction, WorkerBondAction, WorkerInfo,
     compute_state_commitment,
 };
 use hotstuff_rs::block_tree::accessors::app::AppBlockTreeView;
@@ -38,8 +38,8 @@ pub(super) struct BlockExecution {
     epoch_modified: bool,
     /// Genesis protocol parameters (coordinators, governance, price, reward budget).
     params: ProtocolParams,
-    /// The chain receipt signatures must be made for.
-    chain_id: u64,
+    /// The network transaction and receipt signatures must be made for.
+    network: NetworkId,
     /// Which transaction signatures were already verified outside execution.
     signatures: SignatureCheck,
 }
@@ -47,7 +47,7 @@ pub(super) struct BlockExecution {
 type Tree<'a, 'b, K> = AppBlockTreeView<'a, K>;
 
 impl BlockExecution {
-    pub(super) fn new<K: KVStore>(tree: &Tree<'_, '_, K>, chain_id: u64) -> Self {
+    pub(super) fn new<K: KVStore>(tree: &Tree<'_, '_, K>, network: NetworkId) -> Self {
         Self {
             updates: AppStateUpdates::new(),
             committed_entries: BTreeMap::new(),
@@ -64,7 +64,7 @@ impl BlockExecution {
             current_epoch: MirasetApp::read_current_epoch(tree),
             epoch_modified: false,
             params: MirasetApp::read_protocol_params(tree),
-            chain_id,
+            network,
             signatures: SignatureCheck::Inline,
         }
     }
@@ -77,8 +77,8 @@ impl BlockExecution {
 
     /// `tx`'s sender after paying for it: signature (unless already verified), nonce, funds.
     fn charged_sender(&self, tx: &Transaction, sender: &AccountState) -> Option<AccountState> {
-        if self.signatures.needs_check(tx, self.chain_id) {
-            tx.verify_signature(self.chain_id).ok()?;
+        if self.signatures.needs_check(tx, self.network) {
+            tx.verify_signature(self.network).ok()?;
         }
         MirasetApp::apply_signed_transaction_to_sender(tx, sender).ok()
     }
@@ -460,7 +460,7 @@ impl BlockExecution {
         if !self.params.is_coordinator(&receipt.coordinator_pubkey) {
             return None;
         }
-        receipt.verify_signature(self.chain_id).ok()?;
+        receipt.verify_signature(self.network).ok()?;
 
         let t_key = MirasetApp::task_key(&receipt.task_id);
         if tree.app_state(&t_key).is_some() || self.local_tasks.contains(&receipt.task_id) {
@@ -477,7 +477,7 @@ impl BlockExecution {
             return None;
         }
         receipt
-            .verify_worker_signature(&worker.owner_address, self.chain_id)
+            .verify_worker_signature(&worker.owner_address, self.network)
             .ok()?;
 
         // Every settled job is paid: JobCost = output tokens × PRICE_PER_TOKEN (REWARDS §6),

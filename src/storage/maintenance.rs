@@ -29,7 +29,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-use crate::core::types::BlockPayload;
+use crate::core::types::{BlockPayload, NetworkId};
 use crate::storage::readonly::ReadOnlyRedbStore;
 use crate::storage::redb::copy_all_tables;
 use crate::storage::{RecoveryMetadata, read_recovery_metadata, validate_recovery_state};
@@ -78,6 +78,7 @@ pub struct InspectReport {
     pub schema_version: u32,
     pub chain_id: u64,
     pub genesis_hash: String,
+    pub network_id: String,
     pub commit_sequence: u64,
     /// `None` before the first commit.
     pub committed_height: Option<u64>,
@@ -119,7 +120,8 @@ pub struct BackupReport {
 #[derive(Debug, Clone, Copy)]
 pub struct ExpectedChain {
     pub chain_id: u64,
-    pub genesis_hash: [u8; 32],
+    /// Commits to the genesis state, the validator set and the salt.
+    pub network_id: NetworkId,
 }
 
 fn shown(path: &Path) -> String {
@@ -204,6 +206,7 @@ pub fn inspect(path: &Path) -> Result<InspectReport> {
             schema_version: meta.schema_version,
             chain_id: meta.chain_id,
             genesis_hash: hex::encode(meta.genesis_hash),
+            network_id: meta.network_id.to_hex(),
             commit_sequence: store.commit_sequence(),
             committed_height: tip.map(|(height, _)| height),
             committed_block: tip.map(|(_, hash)| hex::encode(hash.bytes())),
@@ -225,7 +228,7 @@ pub fn verify(path: &Path, expected: Option<ExpectedChain>) -> Result<VerifyRepo
 
 fn verify_store<K: KVStore>(store: &K, expected: Option<ExpectedChain>) -> Result<VerifyReport> {
     let meta = match expected {
-        Some(chain) => validate_recovery_state(store, chain.chain_id, Some(chain.genesis_hash)),
+        Some(chain) => validate_recovery_state(store, chain.chain_id, Some(chain.network_id)),
         None => {
             let meta = metadata(store)?;
             validate_recovery_state(store, meta.chain_id, None)
@@ -367,7 +370,7 @@ pub fn backup(path: &Path, out: &Path) -> Result<BackupReport> {
         out,
         Some(ExpectedChain {
             chain_id: meta.chain_id,
-            genesis_hash: meta.genesis_hash,
+            network_id: meta.network_id,
         }),
     )
     .and_then(|report| {

@@ -1,18 +1,23 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use super::network::NetworkId;
+
 /// Current canonical protocol encoding version (PRD R03).
 pub const PROTOCOL_ENCODING_VERSION: u8 = 1;
 
 /// Domain-separation tags for cryptographic signing and commitments (PRD R03).
-pub const DOMAIN_TX_SIGN_V2: &[u8] = b"MIRASET:TX:SIGN:v2";
+/// Transaction signatures. v3 (network-binding proposal, 2026-11-29) binds the network id in
+/// place of v2's numeric chain id.
+pub const DOMAIN_TX_SIGN_V3: &[u8] = b"MIRASET:TX:SIGN:v3";
 pub const DOMAIN_TX_COMMIT_V1: &[u8] = b"MIRASET:TX:COMMIT:v1";
-/// Coordinator signatures over a receipt. v2 (TODO 8.5.1, 2026-11-28) adds the chain id after
-/// the domain, so a receipt signed for one chain never verifies on another that shares keys.
-pub const DOMAIN_RECEIPT_SIGN_V2: &[u8] = b"MIRASET:RECEIPT:SIGN:v2";
+/// Coordinator signatures over a receipt. v3 binds the network id after the domain, so a
+/// receipt signed for one network never verifies on another that shares keys (v2 bound only
+/// the chain id).
+pub const DOMAIN_RECEIPT_SIGN_V3: &[u8] = b"MIRASET:RECEIPT:SIGN:v3";
 /// Worker signatures sign the receipt under their own domain (the signer's role), so a
 /// coordinator signature can never stand in for a worker's (or the reverse).
-pub const DOMAIN_RECEIPT_WORKER_SIGN_V2: &[u8] = b"MIRASET:RECEIPT:WORKER:v2";
+pub const DOMAIN_RECEIPT_WORKER_SIGN_V3: &[u8] = b"MIRASET:RECEIPT:WORKER:v3";
 pub const DOMAIN_RECEIPT_COMMIT_V1: &[u8] = b"MIRASET:RECEIPT:COMMIT:v1";
 pub const DOMAIN_BLOCK_COMMIT_V1: &[u8] = b"MIRASET:BLOCK:COMMIT:v1";
 pub const DOMAIN_STATE_COMMIT_V1: &[u8] = b"MIRASET:STATE:COMMIT:v1";
@@ -226,12 +231,12 @@ impl Transaction {
     }
 
     /// Canonical message bytes for cryptographic signature verification: domain, then the
-    /// chain id, so a transaction signed for one chain never verifies on another that shares
-    /// keys, state and nonces (TX:SIGN:v2, TODO 8.5.1).
-    pub fn canonical_sign_bytes(&self, chain_id: u64) -> Vec<u8> {
+    /// network id, so a transaction signed for one network never verifies on another that
+    /// shares keys, state and nonces (TX:SIGN:v3).
+    pub fn canonical_sign_bytes(&self, network: NetworkId) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(DOMAIN_TX_SIGN_V2);
-        bytes.extend_from_slice(&chain_id.to_be_bytes());
+        bytes.extend_from_slice(DOMAIN_TX_SIGN_V3);
+        bytes.extend_from_slice(network.as_bytes());
         bytes.push(self.version);
         write_length_prefixed(&mut bytes, self.sender.as_bytes());
         bytes.extend_from_slice(&self.nonce.to_be_bytes());
@@ -308,24 +313,24 @@ impl Transaction {
     /// Sign this transaction using an Ed25519 signing key. Sets `sender` and `pubkey`
     /// to the signer's hex-encoded verifying key, so the signed sender always matches
     /// the key that produced the signature.
-    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, chain_id: u64) {
+    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, network: NetworkId) {
         use ed25519_dalek::Signer;
         self.pubkey = hex::encode(signing_key.verifying_key().to_bytes());
         self.sender = self.pubkey.clone();
-        let sign_bytes = self.canonical_sign_bytes(chain_id);
+        let sign_bytes = self.canonical_sign_bytes(network);
         let sig = signing_key.sign(&sign_bytes);
         self.signature = hex::encode(sig.to_bytes());
     }
 
-    /// SHA-256 of the chain id and this transaction's canonical bytes, signature included: its
-    /// identity for the per-node verified-signature cache (`mempool::SignatureCache`). The chain
-    /// id is in the digest so that a cache entry can only ever mean "verified for this chain",
-    /// even if one cache were shared between chains. `None` when it has no canonical encoding
-    /// (an unsupported version, which also fails `verify_signature`).
-    pub fn canonical_digest(&self, chain_id: u64) -> Option<[u8; 32]> {
+    /// SHA-256 of the network id and this transaction's canonical bytes, signature included:
+    /// its identity for the per-node verified-signature cache (`mempool::SignatureCache`). The
+    /// network id is in the digest so that a cache entry can only ever mean "verified for this
+    /// network", even if one cache were shared between networks. `None` when it has no
+    /// canonical encoding (an unsupported version, which also fails `verify_signature`).
+    pub fn canonical_digest(&self, network: NetworkId) -> Option<[u8; 32]> {
         self.to_canonical_bytes().ok().map(|bytes| {
             let mut hasher = Sha256::new();
-            hasher.update(chain_id.to_be_bytes());
+            hasher.update(network.as_bytes());
             hasher.update(&bytes);
             hasher.finalize().into()
         })
@@ -333,8 +338,8 @@ impl Transaction {
 
     /// Verify the sender's signature. Unlike `ComputeReceipt::verify_signature`, a
     /// missing signature is always rejected — transactions move funds and must always
-    /// be authenticated. `chain_id` is the chain the verifier runs.
-    pub fn verify_signature(&self, chain_id: u64) -> Result<(), &'static str> {
+    /// be authenticated. `network` is the network the verifier runs.
+    pub fn verify_signature(&self, network: NetworkId) -> Result<(), &'static str> {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
         if self.version != PROTOCOL_ENCODING_VERSION {
@@ -366,7 +371,7 @@ impl Transaction {
         sig_arr.copy_from_slice(&sig_bytes);
         let sig = Signature::from_bytes(&sig_arr);
 
-        let sign_bytes = self.canonical_sign_bytes(chain_id);
+        let sign_bytes = self.canonical_sign_bytes(network);
         verifying_key
             .verify(&sign_bytes, &sig)
             .map_err(|_| "Ed25519 transaction signature verification failed")
@@ -463,17 +468,17 @@ impl ComputeReceipt {
         }
     }
 
-    /// Bytes the coordinator signs on chain `chain_id`: domain, chain id, then the receipt's
+    /// Bytes the coordinator signs for network `network`: domain, network id, then the receipt's
     /// fields (length-prefixed).
-    pub fn canonical_sign_bytes(&self, chain_id: u64) -> Vec<u8> {
-        self.sign_bytes_under(DOMAIN_RECEIPT_SIGN_V2, chain_id)
+    pub fn canonical_sign_bytes(&self, network: NetworkId) -> Vec<u8> {
+        self.sign_bytes_under(DOMAIN_RECEIPT_SIGN_V3, network)
     }
 
-    /// `domain ‖ chain_id (u64 BE) ‖ version ‖ fields`: the role is the domain.
-    fn sign_bytes_under(&self, domain: &[u8], chain_id: u64) -> Vec<u8> {
+    /// `domain ‖ network_id (32) ‖ version ‖ fields`: the role is the domain.
+    fn sign_bytes_under(&self, domain: &[u8], network: NetworkId) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(domain);
-        bytes.extend_from_slice(&chain_id.to_be_bytes());
+        bytes.extend_from_slice(network.as_bytes());
         bytes.push(self.version);
         write_length_prefixed(&mut bytes, self.task_id.as_bytes());
         write_length_prefixed(&mut bytes, self.client_address.as_bytes());
@@ -574,34 +579,34 @@ impl ComputeReceipt {
         Ok(hasher.finalize().into())
     }
 
-    /// Sign this receipt as coordinator for chain `chain_id`.
-    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, chain_id: u64) {
+    /// Sign this receipt as coordinator for network `network`.
+    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, network: NetworkId) {
         use ed25519_dalek::Signer;
-        let sign_bytes = self.canonical_sign_bytes(chain_id);
+        let sign_bytes = self.canonical_sign_bytes(network);
         let sig = signing_key.sign(&sign_bytes);
         self.signature = hex::encode(sig.to_bytes());
         self.coordinator_pubkey = hex::encode(signing_key.verifying_key().to_bytes());
     }
 
-    /// Bytes the worker signs on chain `chain_id`: the same fields under the worker domain.
-    pub fn worker_sign_bytes(&self, chain_id: u64) -> Vec<u8> {
-        self.sign_bytes_under(DOMAIN_RECEIPT_WORKER_SIGN_V2, chain_id)
+    /// Bytes the worker signs for network `network`: the same fields under the worker domain.
+    pub fn worker_sign_bytes(&self, network: NetworkId) -> Vec<u8> {
+        self.sign_bytes_under(DOMAIN_RECEIPT_WORKER_SIGN_V3, network)
     }
 
-    /// Sign this receipt, for chain `chain_id`, as the worker whose registered key is
+    /// Sign this receipt, for network `network`, as the worker whose registered key is
     /// `signing_key`.
-    pub fn sign_as_worker(&mut self, signing_key: &ed25519_dalek::SigningKey, chain_id: u64) {
+    pub fn sign_as_worker(&mut self, signing_key: &ed25519_dalek::SigningKey, network: NetworkId) {
         use ed25519_dalek::Signer;
-        let sig = signing_key.sign(&self.worker_sign_bytes(chain_id));
+        let sig = signing_key.sign(&self.worker_sign_bytes(network));
         self.worker_signature = hex::encode(sig.to_bytes());
     }
 
-    /// Verify the worker signature, made for chain `chain_id`, against the worker's registered
+    /// Verify the worker signature, made for network `network`, against the worker's registered
     /// key (hex).
     pub fn verify_worker_signature(
         &self,
         worker_pubkey: &str,
-        chain_id: u64,
+        network: NetworkId,
     ) -> Result<(), &'static str> {
         if self.worker_signature.is_empty() {
             return Err("missing worker signature");
@@ -609,15 +614,15 @@ impl ComputeReceipt {
         verify_ed25519(
             worker_pubkey,
             &self.worker_signature,
-            &self.worker_sign_bytes(chain_id),
+            &self.worker_sign_bytes(network),
         )
         .map_err(|_| "worker signature verification failed")
     }
 
-    /// Verify the coordinator signature, made for chain `chain_id`, against the key the receipt
+    /// Verify the coordinator signature, made for network `network`, against the key the receipt
     /// names. Whether that key is an authorized coordinator is checked by the caller against
     /// `ProtocolParams`.
-    pub fn verify_signature(&self, chain_id: u64) -> Result<(), &'static str> {
+    pub fn verify_signature(&self, network: NetworkId) -> Result<(), &'static str> {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
         if self.version != PROTOCOL_ENCODING_VERSION {
@@ -646,7 +651,7 @@ impl ComputeReceipt {
         sig_arr.copy_from_slice(&sig_bytes);
         let sig = Signature::from_bytes(&sig_arr);
 
-        let sign_bytes = self.canonical_sign_bytes(chain_id);
+        let sign_bytes = self.canonical_sign_bytes(network);
         verifying_key
             .verify(&sign_bytes, &sig)
             .map_err(|_| "Ed25519 signature verification failed")
@@ -1328,6 +1333,8 @@ impl EpochInfo {
 mod tests {
     use super::*;
 
+    const NET: NetworkId = NetworkId::from_bytes([7u8; 32]);
+
     #[test]
     fn test_transaction_signature_roundtrip() {
         use ed25519_dalek::SigningKey;
@@ -1336,15 +1343,15 @@ mod tests {
         let mut tx = Transaction::new("placeholder", 0, "bob", 100, 5);
 
         // Unsigned transactions must never verify.
-        assert!(tx.verify_signature(7).is_err());
+        assert!(tx.verify_signature(NET).is_err());
 
-        tx.sign_with(&key, 7);
+        tx.sign_with(&key, NET);
         assert_eq!(tx.sender, hex::encode(key.verifying_key().to_bytes()));
-        assert!(tx.verify_signature(7).is_ok());
+        assert!(tx.verify_signature(NET).is_ok());
 
         // Tampering with any signed field invalidates the signature.
         tx.amount = 999;
-        assert!(tx.verify_signature(7).is_err());
+        assert!(tx.verify_signature(NET).is_err());
     }
 
     #[test]
@@ -1353,10 +1360,10 @@ mod tests {
 
         let signer = SigningKey::from_bytes(&[12u8; 32]);
         let mut tx = Transaction::new("not-the-signer", 0, "bob", 100, 5);
-        tx.sign_with(&signer, 7);
+        tx.sign_with(&signer, NET);
         // Force a mismatch between the claimed sender and the actual signing key.
         tx.sender = "0".repeat(64);
-        assert!(tx.verify_signature(7).is_err());
+        assert!(tx.verify_signature(NET).is_err());
     }
 
     #[test]
@@ -1544,7 +1551,7 @@ mod tests {
         let mut tx = Transaction::new("alice", 1, "bob", 500, 10);
         tx.version = 2;
         assert!(tx.to_canonical_bytes().is_err());
-        assert!(tx.verify_signature(7).is_err());
+        assert!(tx.verify_signature(NET).is_err());
 
         let mut valid_tx_bytes = Transaction::new("alice", 1, "bob", 500, 10)
             .to_canonical_bytes()
@@ -1555,7 +1562,7 @@ mod tests {
         let mut receipt = ComputeReceipt::new("t1", "alice", "w1", "c1", "m1", "p1", 10, 5, 4);
         receipt.version = 0;
         assert!(receipt.to_canonical_bytes().is_err());
-        assert!(receipt.verify_signature(1).is_err());
+        assert!(receipt.verify_signature(NET).is_err());
 
         let block = BlockPayload {
             version: 2,
@@ -1641,12 +1648,12 @@ mod tests {
     fn test_coordinator_and_worker_signatures_are_not_interchangeable() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
         let mut receipt = ComputeReceipt::new("t", "c", "w", "co", "m", "p", 1, 1, 1);
-        receipt.sign_with(&key, 1);
+        receipt.sign_with(&key, NET);
         // The coordinator signature, copied into the worker slot, is not a worker signature.
         receipt.worker_signature = receipt.signature.clone();
-        assert!(receipt.verify_worker_signature(&hex_key(5), 1).is_err());
-        receipt.sign_as_worker(&key, 1);
-        assert!(receipt.verify_worker_signature(&hex_key(5), 1).is_ok());
+        assert!(receipt.verify_worker_signature(&hex_key(5), NET).is_err());
+        receipt.sign_as_worker(&key, NET);
+        assert!(receipt.verify_worker_signature(&hex_key(5), NET).is_ok());
         assert_ne!(receipt.worker_signature, receipt.signature);
     }
 }

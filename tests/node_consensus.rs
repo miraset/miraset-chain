@@ -42,7 +42,7 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
 /// Single validator with the PoCC parties of `common::pocc` in genesis.
 fn start_single(
     seed: u8,
-    pocc: &Pocc,
+    pocc: &mut Pocc,
     extra: &[(&str, u64)],
 ) -> MirasetNode<MemKVStore, ChannelNetwork> {
     let keypair = SigningKey::from_bytes(&[seed; 32]);
@@ -53,18 +53,20 @@ fn start_single(
     accounts.extend_from_slice(extra);
     init_genesis_with_params(
         kv_store.clone(),
-        1337,
+        TEST_CHAIN_ID,
         &[(vk, 100)],
         &accounts,
         &pocc.params(),
     );
     let network = ChannelNetwork::new(vk, ChannelNetworkHub::new());
-    MirasetNode::start(
+    let node = MirasetNode::start(
         NodeConfig::devnet(keypair),
         kv_store,
         network,
         Mempool::new(),
-    )
+    );
+    pocc.network = node.network_id();
+    node
 }
 
 fn register_worker(node: &MirasetNode<MemKVStore, ChannelNetwork>, pocc: &Pocc) {
@@ -79,10 +81,10 @@ fn register_worker(node: &MirasetNode<MemKVStore, ChannelNetwork>, pocc: &Pocc) 
 
 #[test]
 fn test_single_node_genesis_and_query() {
-    let pocc = Pocc::default();
+    let mut pocc = Pocc::default();
     let alice_key = SigningKey::from_bytes(&[2u8; 32]);
     let alice_addr = hex::encode(alice_key.verifying_key().to_bytes());
-    let node = start_single(1, &pocc, &[(alice_addr.as_str(), 10_000), ("bob", 500)]);
+    let node = start_single(1, &mut pocc, &[(alice_addr.as_str(), 10_000), ("bob", 500)]);
 
     // Genesis state is queryable.
     let alice = node
@@ -102,7 +104,7 @@ fn test_single_node_genesis_and_query() {
             .is_ok()
     );
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 1000, 50);
-    tx.sign_with(&alice_key, TEST_CHAIN_ID);
+    tx.sign_with(&alice_key, node.network_id());
     assert!(node.submit_transaction(tx).is_ok());
     wait_until(CONSENSUS_TIMEOUT, || {
         node.allowance(&alice_addr, &pocc_coordinator(&pocc)) == 1_000
@@ -147,7 +149,7 @@ fn test_single_node_genesis_and_query() {
 
 #[test]
 fn test_three_validator_cluster_consensus() {
-    let pocc = Pocc::new("cluster_worker", 203);
+    let mut pocc = Pocc::new("cluster_worker", 203);
     let hub = ChannelNetworkHub::new();
     let keypairs: Vec<SigningKey> = (1..=3)
         .map(|i| SigningKey::from_bytes(&[i as u8; 32]))
@@ -167,11 +169,18 @@ fn test_three_validator_cluster_consensus() {
         .into_iter()
         .map(|kp| {
             let kv = MemKVStore::new();
-            init_genesis_with_params(kv.clone(), 1337, &validators, &accounts, &pocc.params());
+            init_genesis_with_params(
+                kv.clone(),
+                TEST_CHAIN_ID,
+                &validators,
+                &accounts,
+                &pocc.params(),
+            );
             let net = ChannelNetwork::new(kp.verifying_key(), hub.clone());
             MirasetNode::start(NodeConfig::devnet(kp), kv, net, Mempool::new())
         })
         .collect();
+    pocc.network = nodes[0].network_id();
 
     register_worker(&nodes[0], &pocc);
     assert!(
@@ -183,7 +192,7 @@ fn test_three_validator_cluster_consensus() {
         nodes[0].allowance(&alice_addr, &pocc_coordinator(&pocc)) == 1_000
     });
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 5_000, 100);
-    tx.sign_with(&alice_key, TEST_CHAIN_ID);
+    tx.sign_with(&alice_key, nodes[0].network_id());
     assert!(nodes[0].submit_transaction(tx).is_ok());
     assert!(
         nodes[0]
@@ -210,9 +219,9 @@ fn test_three_validator_cluster_consensus() {
 
 #[test]
 fn test_worker_bond_registration_unbonding_and_slashing() {
-    let pocc = Pocc::new("gpu_worker_pro", 204);
+    let mut pocc = Pocc::new("gpu_worker_pro", 204);
     let owner = pocc.owner_address();
-    let node = start_single(8, &pocc, &[]);
+    let node = start_single(8, &mut pocc, &[]);
 
     // 1. Register with a 500 bond.
     let bond_action = miraset_chain::core::types::WorkerBondAction::Register {
@@ -222,7 +231,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
         endpoint: "10.0.0.5:9090".to_string(),
     };
     let mut bond_tx = Transaction::new_worker_bond(&owner, 0, 10, bond_action).unwrap();
-    bond_tx.sign_with(&pocc.worker_owner, TEST_CHAIN_ID);
+    bond_tx.sign_with(&pocc.worker_owner, pocc.network);
     assert!(node.submit_transaction(bond_tx).is_ok());
     wait_until(CONSENSUS_TIMEOUT, || {
         node.get_worker("gpu_worker_pro").is_some()
@@ -243,7 +252,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
         amount: 100,
     };
     let mut unbond_tx = Transaction::new_worker_bond(&owner, 1, 10, unbond_action).unwrap();
-    unbond_tx.sign_with(&pocc.worker_owner, TEST_CHAIN_ID);
+    unbond_tx.sign_with(&pocc.worker_owner, pocc.network);
     assert!(node.submit_transaction(unbond_tx).is_ok());
     wait_until(CONSENSUS_TIMEOUT, || {
         node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(400)
@@ -260,7 +269,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
 
     // 3. A slash by anyone but governance does not apply (TODO 8.5.1: anyone could burn bonds).
     let mut rogue = Transaction::new_worker_bond(&owner, 2, 5, slash(400)).unwrap();
-    rogue.sign_with(&pocc.worker_owner, TEST_CHAIN_ID);
+    rogue.sign_with(&pocc.worker_owner, pocc.network);
     assert!(matches!(
         node.submit_transaction(rogue.clone()),
         Err(AdmissionError::Invalid(_))
@@ -276,7 +285,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     // 4. Governance slashes 10% (40).
     let mut slash_tx =
         Transaction::new_worker_bond(pocc.governance_address(), 0, 5, slash(40)).unwrap();
-    slash_tx.sign_with(&pocc.governance, TEST_CHAIN_ID);
+    slash_tx.sign_with(&pocc.governance, pocc.network);
     assert!(node.submit_transaction(slash_tx).is_ok());
     wait_until(CONSENSUS_TIMEOUT, || {
         node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(360)
@@ -289,7 +298,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     // of the 100 still unbonding; it is clamped instead of failing.
     let mut big =
         Transaction::new_worker_bond(pocc.governance_address(), 1, 5, slash(380)).unwrap();
-    big.sign_with(&pocc.governance, TEST_CHAIN_ID);
+    big.sign_with(&pocc.governance, pocc.network);
     assert!(node.submit_transaction(big).is_ok());
     wait_until(CONSENSUS_TIMEOUT, || {
         node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(0)
@@ -313,10 +322,10 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
 
 #[test]
 fn test_epoch_token_accumulation_and_system_rollover() {
-    let pocc = Pocc::new("epoch_worker_1", 205);
+    let mut pocc = Pocc::new("epoch_worker_1", 205);
     let client_key = SigningKey::from_bytes(&[12u8; 32]);
     let client = hex::encode(client_key.verifying_key().to_bytes());
-    let node = start_single(10, &pocc, &[(client.as_str(), 5_000)]);
+    let node = start_single(10, &mut pocc, &[(client.as_str(), 5_000)]);
     register_worker(&node, &pocc);
     assert!(
         node.submit_transaction(pocc.allow(&client_key, 0, 5_000))
@@ -347,7 +356,7 @@ fn test_epoch_token_accumulation_and_system_rollover() {
     // 2. Anyone but governance cannot close the epoch (closing mints the budget).
     let mut rogue = Transaction::new(pocc.owner_address(), 1, "system:epoch_manager", 0, 10);
     rogue.payload = 0u64.to_be_bytes().to_vec();
-    rogue.sign_with(&pocc.worker_owner, TEST_CHAIN_ID);
+    rogue.sign_with(&pocc.worker_owner, pocc.network);
     assert!(matches!(
         node.submit_transaction(rogue.clone()),
         Err(AdmissionError::Invalid(_))
@@ -442,7 +451,7 @@ fn test_four_validator_fault_bound_and_partition_healing() {
 
     // Gossip transaction to the honest validators' mempools while validator 3 is isolated
     let mut tx = Transaction::new(&alice_addr, 0, "bob", 2_000, 50);
-    tx.sign_with(&alice_key, TEST_CHAIN_ID);
+    tx.sign_with(&alice_key, nodes[0].network_id());
     for honest_node in &nodes[..3] {
         assert!(honest_node.submit_transaction(tx.clone()).is_ok());
     }
@@ -468,7 +477,7 @@ fn test_four_validator_fault_bound_and_partition_healing() {
     // Heal the partition so validator 3 rejoins and catches up via BlockSync/consensus
     hub.clear_faults();
     let mut tx2 = Transaction::new(&alice_addr, 1, "bob", 1_000, 50);
-    tx2.sign_with(&alice_key, TEST_CHAIN_ID);
+    tx2.sign_with(&alice_key, nodes[0].network_id());
     for honest_node in &nodes[..3] {
         assert!(honest_node.submit_transaction(tx2.clone()).is_ok());
     }

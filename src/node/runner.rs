@@ -17,7 +17,7 @@ use crate::app::MirasetApp;
 use crate::app::chain_app::block_budget::BlockBudget;
 use crate::consensus::SafetyHalt;
 use crate::core::types::{
-    AccountState, BlockPayload, CommitEvent, ComputeReceipt, EpochInfo, ProtocolParams,
+    AccountState, BlockPayload, CommitEvent, ComputeReceipt, EpochInfo, NetworkId, ProtocolParams,
     Transaction, WorkerInfo, compute_state_commitment,
 };
 use crate::mempool::Mempool;
@@ -41,7 +41,8 @@ pub struct MirasetNode<K: KVStore, N: Network + 'static> {
     pub network: N,
     pub commit_sender: broadcast::Sender<CommitEvent>,
     pub safety_halt: SafetyHalt,
-    chain_id: u64,
+    /// What transactions and receipts on this node are signed for (from recovery metadata).
+    network_id: NetworkId,
     metrics: Arc<NodeMetrics>,
     block_budget: Arc<BlockBudget>,
     lifecycle: Arc<Lifecycle>,
@@ -91,9 +92,8 @@ fn genesis_commitment_of(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
     compute_state_commitment(&refs)
 }
 
-/// Genesis state commitment recorded in recovery metadata for the given initial accounts.
-/// Nodes started from a genesis file pass this as `NodeConfig::expected_genesis_hash` so a
-/// store initialized from a different genesis fails closed.
+/// Genesis state commitment recorded in recovery metadata for the given initial accounts. It
+/// is one input of the network id (`network_id_for`).
 pub fn genesis_state_commitment(initial_accounts: &[(&str, u64)]) -> [u8; 32] {
     genesis_state_commitment_with_params(initial_accounts, &ProtocolParams::default())
 }
@@ -139,11 +139,51 @@ pub fn init_genesis_with_chain_id<K: KVStore>(
     );
 }
 
+/// Salt of the in-process genesis helpers (`init_genesis*` without a salt): tests and the
+/// single-process demo. A genesis file always carries its own non-zero salt (`GenesisConfig`).
+pub const UNSALTED_GENESIS: [u8; 32] = [0; 32];
+
+/// Network id of the network `init_genesis_salted` creates from these inputs.
+pub fn network_id_for(
+    chain_id: u64,
+    salt: &[u8; 32],
+    validators: &[(VerifyingKey, u64)],
+    initial_accounts: &[(&str, u64)],
+    params: &ProtocolParams,
+) -> NetworkId {
+    NetworkId::derive(
+        chain_id,
+        salt,
+        validators,
+        &genesis_state_commitment_with_params(initial_accounts, params),
+    )
+}
+
 /// Initialize genesis storage with explicit protocol parameters (coordinators, governance,
-/// price per token, epoch reward budget).
+/// price per token, epoch reward budget) and `UNSALTED_GENESIS`.
 pub fn init_genesis_with_params<K: KVStore>(
+    kv_store: K,
+    chain_id: u64,
+    validators: &[(VerifyingKey, u64)],
+    initial_accounts: &[(&str, u64)],
+    params: &ProtocolParams,
+) {
+    init_genesis_salted(
+        kv_store,
+        chain_id,
+        &UNSALTED_GENESIS,
+        validators,
+        initial_accounts,
+        params,
+    );
+}
+
+/// Initialize genesis storage for the network named by `chain_id`, `salt`, the validators and
+/// the genesis state; the network id goes into recovery metadata.
+pub fn init_genesis_salted<K: KVStore>(
     mut kv_store: K,
     chain_id: u64,
+    salt: &[u8; 32],
     validators: &[(VerifyingKey, u64)],
     initial_accounts: &[(&str, u64)],
     params: &ProtocolParams,
@@ -174,6 +214,7 @@ pub fn init_genesis_with_params<K: KVStore>(
         schema_version: STORAGE_SCHEMA_VERSION,
         chain_id,
         genesis_hash,
+        network_id: NetworkId::derive(chain_id, salt, validators, &genesis_hash),
     };
     write_recovery_metadata(&mut kv_store, &meta)
         .expect("failed to persist genesis recovery metadata");
@@ -207,13 +248,15 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         mempool: Mempool,
     ) -> Result<Self, String> {
         config.validate().map_err(|e| e.to_string())?;
-        validate_recovery_state(&kv_store, config.chain_id, config.expected_genesis_hash)?;
+        let network_id =
+            validate_recovery_state(&kv_store, config.chain_id, config.expected_network_id)?
+                .network_id;
         check_epoch_length_matches_genesis(&kv_store, config.epoch_length)?;
 
         let safety_halt = config.safety_halt.clone();
         let metrics = Arc::new(NodeMetrics::default());
         let block_budget = Arc::new(BlockBudget::new());
-        let app = MirasetApp::new(mempool.clone(), config.chain_id)
+        let app = MirasetApp::new(mempool.clone(), network_id)
             .with_empty_block_interval(config.effective_empty_block_interval())
             .with_min_block_interval(config.effective_min_block_interval())
             .with_block_budget(Arc::clone(&block_budget))
@@ -354,7 +397,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             network,
             commit_sender,
             safety_halt,
-            chain_id: config.chain_id,
+            network_id,
             metrics,
             block_budget,
             lifecycle: Arc::new(Lifecycle::default()),
@@ -374,6 +417,11 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
     }
 
     /// Process metrics (TODO 8.4.4).
+    /// The network id transactions and receipts for this node must be signed for.
+    pub fn network_id(&self) -> NetworkId {
+        self.network_id
+    }
+
     pub fn metrics(&self) -> &Arc<NodeMetrics> {
         &self.metrics
     }
@@ -595,19 +643,19 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 .and_then(|last| last.checked_add(1))
                 .map_or(committed.nonce, |next| next.max(committed.nonce));
             let min_fee = self.mempool.limits().min_fee;
-            admission::check_transaction(&tx, &committed, next_nonce, min_fee, self.chain_id)?;
+            admission::check_transaction(&tx, &committed, next_nonce, min_fee, self.network_id)?;
             admission::check_system_transaction(
                 &tx,
                 &self.protocol_params(),
                 self.epoch_may_close(),
             )?;
             let (sender, nonce) = (tx.sender.clone(), tx.nonce);
-            let digest = tx.canonical_digest(self.chain_id);
+            let digest = tx.canonical_digest(self.network_id);
             self.mempool.insert_tx(tx)?;
             // Its signature verified above and it is now pooled: block production and
             // validation on this node skip it (`mempool::signature_cache`). Recorded only once
             // pooled, so refused submissions cannot churn the cache. `digest` was taken for
-            // `self.chain_id`, the id the signature was verified for: keep the two the same.
+            // `self.network_id`, the id the signature was verified for: keep the two the same.
             self.mempool.signature_cache().insert_verified(digest);
             // A block may have committed this nonce between the check and the insert, after the
             // commit hook pruned the pool; do not leave a stale transaction behind.
@@ -632,7 +680,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 .then(|| self.get_account(&receipt.client_address))
                 .flatten();
             let ctx = admission::ReceiptContext {
-                chain_id: self.chain_id,
+                network: self.network_id,
                 params: &params,
                 task_settled: self.is_task_settled(&receipt.task_id),
                 worker: worker.as_ref(),

@@ -2,10 +2,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
-use miraset_chain::core::types::{ComputeReceipt, Transaction};
+use miraset_chain::core::types::{ComputeReceipt, NetworkId, Transaction};
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
-use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
+use miraset_chain::node::{
+    MirasetNode, NodeConfig, UNSALTED_GENESIS, init_genesis_with_params, network_id_for,
+};
 
 mod common;
 use common::pocc::Pocc;
@@ -17,8 +19,45 @@ use miraset_chain::storage::MemKVStore;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+/// `NodeConfig`'s default chain id.
 const TEST_CHAIN_ID: u64 = 1337;
+
+fn validator() -> SigningKey {
+    SigningKey::from_bytes(&[7u8; 32])
+}
+
+/// Genesis accounts of `setup_test_node`.
+fn genesis_accounts() -> Vec<(String, u64)> {
+    let mut accounts: Vec<(String, u64)> = vec![
+        ("alice".into(), 5000),
+        ("bob".into(), 100),
+        (address(&payer()), 5000),
+        (client_address(), 5_000),
+    ];
+    accounts.extend(Pocc::default().genesis_accounts());
+    accounts
+}
+
+/// The network `setup_test_node` runs: what its transactions and receipts are signed for.
+fn test_network() -> NetworkId {
+    let accounts = genesis_accounts();
+    let refs: Vec<(&str, u64)> = accounts.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    network_id_for(
+        TEST_CHAIN_ID,
+        &UNSALTED_GENESIS,
+        &[(validator().verifying_key(), 100)],
+        &refs,
+        &Pocc::default().params(),
+    )
+}
+
+/// The fixture PoCC parties, signing for `test_network()`.
+fn pocc() -> Pocc {
+    Pocc {
+        network: test_network(),
+        ..Pocc::default()
+    }
+}
 
 /// Funded account whose key signs the submissions in these tests.
 fn payer() -> SigningKey {
@@ -44,13 +83,13 @@ fn address(key: &SigningKey) -> String {
 
 fn signed_transfer(key: &SigningKey, nonce: u64, amount: u64) -> Transaction {
     let mut tx = Transaction::new(address(key), nonce, "bob", amount, 10);
-    tx.sign_with(key, TEST_CHAIN_ID);
+    tx.sign_with(key, test_network());
     tx
 }
 
 /// A receipt for 50 tokens (cost 100) by the fixture's coordinator and registered worker.
 fn signed_receipt(task_id: &str, client: &str) -> ComputeReceipt {
-    Pocc::default().receipt(task_id, client, 50)
+    pocc().receipt(task_id, client, 50)
 }
 
 async fn post<T: serde::Serialize>(app: &axum::Router, path: &str, body: &T) -> StatusCode {
@@ -64,30 +103,20 @@ async fn post<T: serde::Serialize>(app: &axum::Router, path: &str, body: &T) -> 
 }
 
 fn setup_test_node() -> (Arc<MirasetNode<MemKVStore, ChannelNetwork>>, u64) {
-    let keypair = SigningKey::from_bytes(&[7u8; 32]);
+    let keypair = validator();
     let vk = keypair.verifying_key();
     let hub = ChannelNetworkHub::new();
     let network = ChannelNetwork::new(vk, hub);
     let kv_store = MemKVStore::new();
 
-    let validators = vec![(vk, 100)];
-    let payer_address = address(&payer());
-    let initial_accounts = vec![
-        ("alice", 5000),
-        ("bob", 100),
-        (payer_address.as_str(), 5000),
-    ];
-
-    let pocc = Pocc::default();
-    let parties = pocc.genesis_accounts();
-    let client_addr = client_address();
-    let mut initial_accounts = initial_accounts;
-    initial_accounts.push((client_addr.as_str(), 5_000));
-    initial_accounts.extend(parties.iter().map(|(a, b)| (a.as_str(), *b)));
+    let pocc = pocc();
+    let accounts = genesis_accounts();
+    let initial_accounts: Vec<(&str, u64)> =
+        accounts.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     init_genesis_with_params(
         kv_store.clone(),
-        1337,
-        &validators,
+        TEST_CHAIN_ID,
+        &[(vk, 100)],
         &initial_accounts,
         &pocc.params(),
     );
@@ -97,6 +126,7 @@ fn setup_test_node() -> (Arc<MirasetNode<MemKVStore, ChannelNetwork>>, u64) {
     let chain_id = config.chain_id;
 
     let node = Arc::new(MirasetNode::start(config, kv_store, network, mempool));
+    assert_eq!(node.network_id(), test_network());
     // Receipts need a registered, bonded worker (TODO 8.5.1).
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -137,6 +167,7 @@ async fn test_rpc_health() {
     let health: HealthResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(health.status, "ok");
     assert_eq!(health.chain_id, chain_id);
+    assert_eq!(health.network_id, test_network());
 }
 
 #[tokio::test]
@@ -333,7 +364,7 @@ async fn test_rpc_worker_bond_submission() {
         endpoint: "127.0.0.1:8080".to_string(),
     };
     let mut tx = Transaction::new_worker_bond(address(&payer()), 0, 5, bond_action).unwrap();
-    tx.sign_with(&payer(), TEST_CHAIN_ID);
+    tx.sign_with(&payer(), test_network());
     assert_eq!(
         post(&app, "/v1/transactions", &tx).await,
         StatusCode::ACCEPTED
@@ -353,7 +384,7 @@ async fn test_rpc_rejects_items_that_can_never_apply() {
     );
     // Signed by a key other than the sender's.
     let mut forged = Transaction::new(address(&payer()), 0, "bob", 1, 10);
-    forged.sign_with(&coordinator(), TEST_CHAIN_ID);
+    forged.sign_with(&coordinator(), test_network());
     assert_eq!(
         post(&app, "/v1/transactions", &forged).await,
         StatusCode::BAD_REQUEST
@@ -421,7 +452,7 @@ async fn test_rpc_rejects_replayed_nonce_and_settled_task() {
         StatusCode::CONFLICT
     );
     // A new receipt for a settled task (different worker reward) is a replay.
-    let replay = Pocc::default().receipt("task-replay", &client_address(), 60);
+    let replay = pocc().receipt("task-replay", &client_address(), 60);
     assert_eq!(
         post(&app, "/v1/receipts", &replay).await,
         StatusCode::CONFLICT

@@ -38,9 +38,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The chain transactions are signed for: `NodeConfig`'s default chain id.
-const TEST_CHAIN_ID: u64 = 1337;
-
 const VALIDATORS: usize = 5;
 const VIEW_TIME: Duration = Duration::from_millis(200);
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(90);
@@ -300,7 +297,7 @@ fn test_cloned_validator_key_equivocates_without_breaking_safety() {
     let (proposal_views, vote_views, split_views) = loop {
         while cluster.nodes[CLONE].mempool().tx_count() < CLONE_ONLY_PENDING {
             let mut tx = Transaction::new(&alice_addr, next_nonce, "bob", 1, 1);
-            tx.sign_with(&cluster.alice, TEST_CHAIN_ID);
+            tx.sign_with(&cluster.alice, cluster.nodes[CLONE].network_id());
             assert!(cluster.nodes[CLONE].submit_transaction(tx).is_ok());
             next_nonce += 1;
         }

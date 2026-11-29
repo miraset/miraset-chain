@@ -1,5 +1,6 @@
 use crate::core::types::{
-    AccountState, BlockPayload, ComputeReceipt, EpochInfo, ProtocolParams, Transaction, WorkerInfo,
+    AccountState, BlockPayload, ComputeReceipt, EpochInfo, NetworkId, ProtocolParams, Transaction,
+    WorkerInfo,
 };
 use crate::mempool::{Mempool, ReceiptVerdict, TxVerdict};
 use hotstuff_rs::app::{
@@ -68,8 +69,8 @@ const MAX_FAILED_CANDIDATES: usize = 256;
 /// Application state machine implementing `hotstuff_rs::app::App`.
 pub struct MirasetApp {
     mempool: Mempool,
-    /// The chain receipts are signed for (TODO 8.5.1: receipt signing bytes carry it).
-    chain_id: u64,
+    /// The network transactions and receipts are signed for (their signing bytes carry it).
+    network: NetworkId,
     /// Block production and validation timings, when the node exports metrics.
     metrics: Option<std::sync::Arc<crate::observability::NodeMetrics>>,
     empty_block_interval: std::time::Duration,
@@ -79,10 +80,10 @@ pub struct MirasetApp {
 }
 
 impl MirasetApp {
-    pub fn new(mempool: Mempool, chain_id: u64) -> Self {
+    pub fn new(mempool: Mempool, network: NetworkId) -> Self {
         Self {
             mempool,
-            chain_id,
+            network,
             metrics: None,
             empty_block_interval: std::time::Duration::ZERO,
             min_block_interval: std::time::Duration::ZERO,
@@ -284,7 +285,7 @@ impl MirasetApp {
         tx: &Transaction,
         sender_acc: &AccountState,
     ) -> Result<AccountState, &'static str> {
-        tx.verify_signature(TEST_CHAIN_ID)?;
+        tx.verify_signature(TEST_NETWORK)?;
         Self::apply_signed_transaction_to_sender(tx, sender_acc)
     }
 
@@ -333,7 +334,7 @@ impl MirasetApp {
     fn compute_state_updates_with_commitment<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
         payload: &BlockPayload,
-        chain_id: u64,
+        network: NetworkId,
     ) -> Option<(AppStateUpdates, [u8; 32])> {
         // Only used where no cache is at hand (empty blocks, tests): nothing to skip.
         let no_cache = crate::mempool::SignatureCache::with_capacity(1);
@@ -342,7 +343,7 @@ impl MirasetApp {
             payload,
             &mut ValidationPhases::default(),
             &no_cache,
-            chain_id,
+            network,
         )
     }
 
@@ -352,18 +353,18 @@ impl MirasetApp {
         payload: &BlockPayload,
         phases: &mut ValidationPhases,
         cache: &crate::mempool::SignatureCache,
-        chain_id: u64,
+        network: NetworkId,
     ) -> Option<(AppStateUpdates, [u8; 32])> {
         // Signatures first, across threads; execution then skips them (see signatures.rs).
         let start = std::time::Instant::now();
-        let signatures_ok = signatures::all_valid(cache, &payload.transactions, chain_id);
+        let signatures_ok = signatures::all_valid(cache, &payload.transactions, network);
         phases.signatures = start.elapsed();
         if !signatures_ok {
             return None;
         }
         let start = std::time::Instant::now();
         let mut execution =
-            BlockExecution::new(tree, chain_id).with_signatures(SignatureCheck::AllVerified);
+            BlockExecution::new(tree, network).with_signatures(SignatureCheck::AllVerified);
         execution.set_block_time(tree, payload.timestamp_ms)?;
         for tx in &payload.transactions {
             execution.apply_transaction(tree, tx)?;
@@ -403,11 +404,11 @@ impl<K: KVStore> App<K> for MirasetApp {
         let verified = signatures::verified_pending(
             self.mempool.signature_cache(),
             &self.mempool.pending_txs(),
-            self.chain_id,
+            self.network,
         );
         // Block time: the local clock, but always after the parent block's (TODO 8.5.1).
         let timestamp_ms = now_ms().max(Self::read_chain_time_ms(tree).saturating_add(1));
-        let mut execution = BlockExecution::new(tree, self.chain_id)
+        let mut execution = BlockExecution::new(tree, self.network)
             .with_signatures(SignatureCheck::Verified(verified));
         execution
             .set_block_time(tree, timestamp_ms)
@@ -493,7 +494,7 @@ impl<K: KVStore> App<K> for MirasetApp {
                     .with_state_root(state_root),
                 updates,
             ),
-            None => Self::empty_block(tree, timestamp_ms, self.chain_id),
+            None => Self::empty_block(tree, timestamp_ms, self.network),
         };
         // Validators refuse anything over the limit; the byte accounting above keeps blocks
         // within it, and this check keeps an accounting error from stalling the chain.
@@ -503,7 +504,7 @@ impl<K: KVStore> App<K> for MirasetApp {
                 receipts = payload.compute_receipts.len(),
                 "produced block exceeds MAX_BLOCK_BYTES; proposing an empty block instead"
             );
-            Self::empty_block(tree, timestamp_ms, self.chain_id)
+            Self::empty_block(tree, timestamp_ms, self.network)
         } else {
             (payload, app_state_updates)
         };
@@ -535,7 +536,7 @@ impl<K: KVStore> App<K> for MirasetApp {
             Some(now_ms()),
             &mut phases,
             self.mempool.signature_cache(),
-            self.chain_id,
+            self.network,
         );
         if let Some(metrics) = &self.metrics {
             // Phases only for blocks that ran every phase: an invalid block stops early and
@@ -559,7 +560,7 @@ impl<K: KVStore> App<K> for MirasetApp {
             None,
             &mut ValidationPhases::default(),
             self.mempool.signature_cache(),
-            self.chain_id,
+            self.network,
         )
     }
 }
@@ -569,11 +570,11 @@ impl MirasetApp {
     fn empty_block<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
         timestamp_ms: u64,
-        chain_id: u64,
+        network: NetworkId,
     ) -> (BlockPayload, AppStateUpdates) {
         let payload = BlockPayload::default().with_timestamp_ms(timestamp_ms);
         let (updates, state_root) =
-            Self::compute_state_updates_with_commitment(tree, &payload, chain_id)
+            Self::compute_state_updates_with_commitment(tree, &payload, network)
                 .expect("empty block state commitment must succeed");
         (payload.with_state_root(state_root), updates)
     }
@@ -605,7 +606,7 @@ impl MirasetApp {
         clock_ms: Option<u64>,
         phases: &mut ValidationPhases,
         cache: &crate::mempool::SignatureCache,
-        chain_id: u64,
+        network: NetworkId,
     ) -> ValidateBlockResponse {
         let block = request.proposed_block();
         let start = std::time::Instant::now();
@@ -628,7 +629,7 @@ impl MirasetApp {
             return ValidateBlockResponse::Invalid;
         }
 
-        match Self::execute_payload(request.block_tree(), &payload, phases, cache, chain_id) {
+        match Self::execute_payload(request.block_tree(), &payload, phases, cache, network) {
             Some((updates, computed_state_root)) if computed_state_root == payload.state_root => {
                 ValidateBlockResponse::Valid {
                     app_state_updates: Some(updates),
@@ -641,7 +642,7 @@ impl MirasetApp {
 }
 
 #[cfg(test)]
-const TEST_CHAIN_ID: u64 = 1337;
+const TEST_NETWORK: NetworkId = NetworkId::from_bytes([0x13; 32]);
 
 #[cfg(test)]
 mod tests {
@@ -691,7 +692,7 @@ mod tests {
         );
         mempool.insert_receipt(receipt).unwrap();
 
-        let app = MirasetApp::new(mempool, 1337);
+        let app = MirasetApp::new(mempool, TEST_NETWORK);
         assert_eq!(app.mempool().tx_count(), 1);
         assert_eq!(app.mempool().receipt_count(), 1);
     }
@@ -714,20 +715,24 @@ mod tests {
         );
 
         // Before signing, signature is empty and must be rejected.
-        assert!(receipt.verify_signature(1337).is_err());
+        assert!(receipt.verify_signature(TEST_NETWORK).is_err());
 
         // Sign with key
-        receipt.sign_with(&signing_key, 1337);
+        receipt.sign_with(&signing_key, TEST_NETWORK);
         assert!(!receipt.signature.is_empty());
         assert!(!receipt.coordinator_pubkey.is_empty());
 
-        // Valid signature verifies ok, on its own chain only
-        assert!(receipt.verify_signature(1337).is_ok());
-        assert!(receipt.verify_signature(1338).is_err());
+        // Valid signature verifies ok, on its own network only
+        assert!(receipt.verify_signature(TEST_NETWORK).is_ok());
+        assert!(
+            receipt
+                .verify_signature(NetworkId::from_bytes([0x14; 32]))
+                .is_err()
+        );
 
         // Tampering with payload fails verification
         receipt.tokens_computed = 9999;
-        assert!(receipt.verify_signature(1337).is_err());
+        assert!(receipt.verify_signature(TEST_NETWORK).is_err());
     }
 
     #[test]
@@ -747,7 +752,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[21u8; 32]);
         let addr = hex::encode(key.verifying_key().to_bytes());
         let mut tx = Transaction::new(&addr, 5, "bob", 100, 5); // account is at nonce 0
-        tx.sign_with(&key, TEST_CHAIN_ID);
+        tx.sign_with(&key, TEST_NETWORK);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -763,7 +768,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[23u8; 32]);
         let addr = hex::encode(key.verifying_key().to_bytes());
         let mut tx = Transaction::new(&addr, 0, "bob", 100, 5);
-        tx.sign_with(&key, TEST_CHAIN_ID);
+        tx.sign_with(&key, TEST_NETWORK);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -785,7 +790,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[22u8; 32]);
         let addr = hex::encode(key.verifying_key().to_bytes());
         let mut tx = Transaction::new(&addr, 0, "bob", 100, 5);
-        tx.sign_with(&key, TEST_CHAIN_ID);
+        tx.sign_with(&key, TEST_NETWORK);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -805,7 +810,7 @@ mod tests {
         let addr = hex::encode(key.verifying_key().to_bytes());
         // amount + fee overflows u64::MAX
         let mut tx = Transaction::new(&addr, 0, "bob", u64::MAX, 10);
-        tx.sign_with(&key, TEST_CHAIN_ID);
+        tx.sign_with(&key, TEST_NETWORK);
 
         let sender_acc = AccountState {
             balance: u64::MAX,

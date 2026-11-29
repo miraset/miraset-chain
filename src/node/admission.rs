@@ -8,8 +8,8 @@
 //! block production re-checks everything on top of its parent and evicts what fails.
 
 use crate::core::types::{
-    AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, ProtocolParams, Transaction,
-    WorkerBondAction, WorkerInfo,
+    AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams,
+    Transaction, WorkerBondAction, WorkerInfo,
 };
 use crate::mempool::InsertError;
 
@@ -61,7 +61,7 @@ pub fn check_transaction(
     committed: &AccountState,
     next_nonce: u64,
     min_fee: u64,
-    chain_id: u64,
+    network: NetworkId,
 ) -> Result<(), AdmissionError> {
     if tx.sender.is_empty() || tx.recipient.is_empty() {
         return Err(AdmissionError::Invalid("missing sender or recipient"));
@@ -85,7 +85,7 @@ pub fn check_transaction(
     if required > committed.balance {
         return Err(AdmissionError::Invalid("insufficient committed balance"));
     }
-    tx.verify_signature(chain_id)
+    tx.verify_signature(network)
         .map_err(AdmissionError::Invalid)
 }
 
@@ -164,8 +164,8 @@ pub fn check_system_transaction(
 
 /// Committed state a receipt is judged against.
 pub struct ReceiptContext<'a> {
-    /// The chain the node runs: receipts must be signed for it.
-    pub chain_id: u64,
+    /// The network the node runs: receipts must be signed for it.
+    pub network: NetworkId,
     pub params: &'a ProtocolParams,
     pub task_settled: bool,
     /// The committed worker the receipt names, if registered.
@@ -241,10 +241,10 @@ pub fn check_receipt(
         ));
     }
     receipt
-        .verify_signature(ctx.chain_id)
+        .verify_signature(ctx.network)
         .map_err(AdmissionError::Invalid)?;
     receipt
-        .verify_worker_signature(&worker.owner_address, ctx.chain_id)
+        .verify_worker_signature(&worker.owner_address, ctx.network)
         .map_err(AdmissionError::Invalid)
 }
 
@@ -274,7 +274,8 @@ mod tests {
         AccountState { balance, nonce }
     }
 
-    const CHAIN: u64 = 1337;
+    const CHAIN: NetworkId = NetworkId::from_bytes([0x13; 32]);
+    const OTHER_NETWORK: NetworkId = NetworkId::from_bytes([0x14; 32]);
     const COORDINATOR: u8 = 9;
     const WORKER_OWNER: u8 = 8;
     const PRICE: u64 = 2;
@@ -328,7 +329,7 @@ mod tests {
         check_receipt(
             receipt,
             &ReceiptContext {
-                chain_id: CHAIN,
+                network: CHAIN,
                 params: &params,
                 task_settled: settled,
                 worker,
@@ -364,9 +365,15 @@ mod tests {
             check_transaction(&unsigned, &account(100, 0), 0, MIN_FEE, CHAIN),
             Err(AdmissionError::Invalid(_))
         ));
-        // Signed for another chain that shares the key, balance and nonce (TX:SIGN:v2).
+        // Signed for another network that shares the key, balance and nonce (TX:SIGN:v3).
         assert!(matches!(
-            check_transaction(&signed_tx(0, 1, 1), &account(100, 0), 0, MIN_FEE, CHAIN + 1),
+            check_transaction(
+                &signed_tx(0, 1, 1),
+                &account(100, 0),
+                0,
+                MIN_FEE,
+                OTHER_NETWORK
+            ),
             Err(AdmissionError::Invalid(_))
         ));
     }
@@ -442,10 +449,10 @@ mod tests {
                 Err(AdmissionError::Invalid(_))
             )
         };
-        // Signed correctly, but for another chain that shares the keys (TODO 8.5.1).
+        // Signed correctly, but for another network that shares the keys.
         let mut other_chain = signed_receipt();
-        other_chain.sign_with(&key(COORDINATOR), CHAIN + 1);
-        other_chain.sign_as_worker(&key(WORKER_OWNER), CHAIN + 1);
+        other_chain.sign_with(&key(COORDINATOR), OTHER_NETWORK);
+        other_chain.sign_as_worker(&key(WORKER_OWNER), OTHER_NETWORK);
         assert!(invalid(&other_chain));
         // Self-signed by a key that is not a genesis coordinator.
         let mut forged = signed_receipt();
@@ -637,7 +644,7 @@ mod tests {
         let (w, funded) = (worker(), account(100, 0));
         let params = params();
         let ctx = |allowance| ReceiptContext {
-            chain_id: CHAIN,
+            network: CHAIN,
             params: &params,
             task_settled: false,
             worker: Some(&w),

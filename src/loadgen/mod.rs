@@ -14,7 +14,7 @@ pub mod stats;
 pub mod tracker;
 pub mod workload;
 
-use crate::core::types::MIN_WORKER_BOND;
+use crate::core::types::{MIN_WORKER_BOND, NetworkId};
 use driver::{Generator, Lag, ReceiptStream, TransferStream};
 use ed25519_dalek::SigningKey;
 use http::RpcClient;
@@ -220,13 +220,13 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
         .map(|i| workload::derive_key(config.run_id, "sender", i))
         .collect();
     let senders: Vec<String> = sender_keys.iter().map(workload::address).collect();
-    // Every transaction and receipt is signed for the observer node's chain (TX:SIGN:v2).
-    let chain_id = driver::chain_id(&client, &observer_url).await?;
+    // Every transaction and receipt is signed for the observer node's network (TX:SIGN:v3).
+    let network = driver::network_id(&client, &observer_url).await?;
     tracing::info!(run_id = %format!("{:016x}", config.run_id), senders = senders.len(), "funding senders");
     driver::fund(
         &client,
         &observer_url,
-        chain_id,
+        network,
         &config.faucet,
         &senders,
         config.fund_amount,
@@ -234,7 +234,7 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
     )
     .await?;
     tracing::info!(senders = senders.len(), "senders funded");
-    let workers = prepare_receipt_workers(config, &client, &observer_url, chain_id).await?;
+    let workers = prepare_receipt_workers(config, &client, &observer_url, network).await?;
     let scheduled = launched + config.start_delay;
     if Instant::now() < scheduled {
         tokio::time::sleep_until(scheduled).await;
@@ -293,7 +293,7 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
         &client,
         sender_keys,
         &senders,
-        chain_id,
+        network,
         workers,
         end,
         &tracker,
@@ -396,7 +396,7 @@ const RECEIPTS_PER_CLIENT_PER_SEC: f64 = 32.0;
 /// bond and registered before load starts (TODO 8.5.1).
 struct ReceiptWorkers {
     /// The observer node's chain id: receipts are signed for it.
-    chain_id: u64,
+    network: NetworkId,
     owners: Vec<SigningKey>,
     /// `clients_per_stream` client accounts per stream, stream after stream (receipts are paid
     /// by them, out of their allowances).
@@ -408,7 +408,7 @@ async fn prepare_receipt_workers(
     config: &LoadConfig,
     client: &RpcClient,
     observer_url: &str,
-    chain_id: u64,
+    network: NetworkId,
 ) -> Result<Option<ReceiptWorkers>, LoadError> {
     if config.receipt_interval().is_none() {
         return Ok(None);
@@ -425,7 +425,7 @@ async fn prepare_receipt_workers(
     driver::fund(
         client,
         observer_url,
-        chain_id,
+        network,
         &config.faucet,
         &addresses,
         MIN_WORKER_BOND + workload::TRANSFER_FEE,
@@ -440,7 +440,7 @@ async fn prepare_receipt_workers(
     driver::register_workers(
         client,
         observer_url,
-        chain_id,
+        network,
         &registrations,
         FUNDING_TIMEOUT,
     )
@@ -458,7 +458,7 @@ async fn prepare_receipt_workers(
     driver::fund(
         client,
         observer_url,
-        chain_id,
+        network,
         &config.faucet,
         &clients,
         client_fund,
@@ -468,7 +468,7 @@ async fn prepare_receipt_workers(
     driver::set_allowances(
         client,
         observer_url,
-        chain_id,
+        network,
         &client_keys,
         &workload::address(coordinator),
         client_fund,
@@ -476,7 +476,7 @@ async fn prepare_receipt_workers(
     )
     .await?;
     Ok(Some(ReceiptWorkers {
-        chain_id,
+        network,
         owners,
         clients,
         price_per_token: params.price_per_token,
@@ -489,7 +489,7 @@ fn spawn_generators(
     client: &RpcClient,
     sender_keys: Vec<SigningKey>,
     senders: &[String],
-    chain_id: u64,
+    network: NetworkId,
     workers: Option<ReceiptWorkers>,
     end: Instant,
     tracker: &Arc<Mutex<Tracker>>,
@@ -507,7 +507,7 @@ fn spawn_generators(
             };
             let stream = TransferStream {
                 index,
-                chain_id,
+                network,
                 key,
                 recipient: senders[(index + 1) % senders.len()].clone(),
             };
@@ -534,7 +534,7 @@ fn spawn_generators(
             };
             let stream = ReceiptStream {
                 index,
-                chain_id: workers.chain_id,
+                network: workers.network,
                 run_id: config.run_id,
                 coordinator: coordinator.clone(),
                 worker_owner: workers.owners[index].clone(),

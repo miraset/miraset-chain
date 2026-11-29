@@ -23,9 +23,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The chain transactions are signed for: `NodeConfig`'s default chain id.
-const TEST_CHAIN_ID: u64 = 1337;
-
 const CONSENSUS_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const INITIAL_BALANCE: u64 = 100_000;
@@ -143,7 +140,7 @@ impl Cluster {
 
     fn transfer(&self, via: usize, nonce: u64, signer: &SigningKey) {
         let mut tx = Transaction::new(&self.alice_addr, nonce, "bob", TRANSFER, FEE);
-        tx.sign_with(signer, TEST_CHAIN_ID);
+        tx.sign_with(signer, self.node(via).network_id());
         assert!(self.node(via).submit_transaction(tx).is_ok());
     }
 

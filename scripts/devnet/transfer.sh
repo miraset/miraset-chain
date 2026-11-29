@@ -15,9 +15,8 @@ faucet_tool() { $COMPOSE run --rm -T faucet "$@"; }
 faucet=$(faucet_tool pubkey --key-file "$FAUCET_KEY")
 account=$(curl -fsS "$RPC/v1/accounts/$faucet")
 nonce=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["nonce"])' <<<"$account")
-# Transfers are signed for one chain (TX:SIGN:v2): take its id from the node.
-chain_id=$(curl -fsS "$RPC/v1/health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["chain_id"])')
-
-tx=$(faucet_tool sign-transfer --key-file "$FAUCET_KEY" --to "$TO" --amount "$AMOUNT" --nonce "$nonce" --chain-id "$chain_id")
+# Transfers are signed for one network (TX:SIGN:v3). The faucet tool computes its id from the
+# genesis file, not from what the RPC node reports.
+tx=$(faucet_tool sign-transfer --key-file "$FAUCET_KEY" --to "$TO" --amount "$AMOUNT" --nonce "$nonce" --genesis /devnet/genesis.json)
 curl -fsS -X POST -H 'content-type: application/json' --data "$tx" "$RPC/v1/transactions"
 echo

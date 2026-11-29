@@ -9,6 +9,7 @@ pub use block_contents::BlockContents;
 pub use config::{DEFAULT_EPOCH_LENGTH, NodeConfig};
 pub use genesis::{GenesisAccount, GenesisConfig, GenesisValidator};
 pub use runner::{
-    MirasetNode, genesis_state_commitment, genesis_state_commitment_with_params, init_genesis,
-    init_genesis_with_chain_id, init_genesis_with_params,
+    MirasetNode, UNSALTED_GENESIS, genesis_state_commitment, genesis_state_commitment_with_params,
+    init_genesis, init_genesis_salted, init_genesis_with_chain_id, init_genesis_with_params,
+    network_id_for,
 };

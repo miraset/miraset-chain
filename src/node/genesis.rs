@@ -1,7 +1,8 @@
 //! Devnet genesis file: chain identity, static validator set with peer addresses, and funded
 //! accounts. Every validator must start from a byte-identical genesis file.
 
-use crate::core::types::ProtocolParams;
+use crate::core::network::parse_hex32;
+use crate::core::types::{NetworkId, ProtocolParams};
 use ed25519_dalek::VerifyingKey;
 use hotstuff_rs::block_tree::pluggables::KVGet;
 use hotstuff_rs::types::data_types::Power;
@@ -36,6 +37,10 @@ pub struct GenesisAccount {
 #[serde(deny_unknown_fields)]
 pub struct GenesisConfig {
     pub chain_id: u64,
+    /// 32 random bytes as hex, distinct per launch (`devnet-init` draws them from a CSPRNG).
+    /// Required: two genesis files identical in every other field still name two networks.
+    /// Not a secret; it is an input of the network id.
+    pub genesis_salt: String,
     pub validators: Vec<GenesisValidator>,
     pub accounts: Vec<GenesisAccount>,
     /// Receipt coordinators, governance keys, price and reward budget (TODO 8.5.1). Absent:
@@ -59,6 +64,9 @@ impl GenesisConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.chain_id == 0 {
             return Err("genesis chain_id must be non-zero".into());
+        }
+        if self.salt()? == [0u8; 32] {
+            return Err("genesis_salt must not be all zeros".into());
         }
         if self.validators.is_empty() || self.validators.len() > MAX_VALIDATORS {
             return Err(format!("genesis must list 1..={MAX_VALIDATORS} validators"));
@@ -123,9 +131,25 @@ impl GenesisConfig {
             .collect()
     }
 
-    /// Genesis state commitment (accounts, protocol parameters, epoch 0).
+    /// Genesis state commitment (accounts, protocol parameters, epoch 0). It does not cover
+    /// the chain id, the validators or the salt; the network id does.
     pub fn state_commitment(&self) -> [u8; 32] {
         crate::node::genesis_state_commitment_with_params(&self.initial_accounts(), &self.protocol)
+    }
+
+    /// The parsed `genesis_salt`.
+    pub fn salt(&self) -> Result<[u8; 32], String> {
+        parse_hex32(&self.genesis_salt).map_err(|e| format!("invalid genesis_salt: {e}"))
+    }
+
+    /// The network id every signature on this network binds (network-binding proposal).
+    pub fn network_id(&self) -> Result<NetworkId, String> {
+        Ok(NetworkId::derive(
+            self.chain_id,
+            &self.salt()?,
+            &self.validator_powers()?,
+            &self.state_commitment(),
+        ))
     }
 
     /// P2P address table for every validator other than `local`.
@@ -204,6 +228,7 @@ mod tests {
     fn sample() -> GenesisConfig {
         GenesisConfig {
             chain_id: 1337,
+            genesis_salt: "5a".repeat(32),
             validators: (1..=3)
                 .map(|i| GenesisValidator {
                     pubkey: pubkey(i),
@@ -251,6 +276,9 @@ mod tests {
             |g| g.validators[0].p2p_addr = "node1:0".into(),
             |g| g.accounts.push(g.accounts[0].clone()),
             |g| g.accounts[0].address = " padded".into(),
+            |g| g.genesis_salt = "00".repeat(32),
+            |g| g.genesis_salt = "5a".repeat(31),
+            |g| g.genesis_salt = "zz".repeat(32),
         ];
         for (index, mutate) in mutations.into_iter().enumerate() {
             let mut genesis = sample();
@@ -265,6 +293,43 @@ mod tests {
                 r#"{"chain_id":1,"validators":[],"accounts":[],"extra":1}"#
             )
             .is_err()
+        );
+    }
+
+    /// Approved decision D2: the salt is required; a genesis file without one is refused.
+    #[test]
+    fn test_a_genesis_file_without_a_salt_is_refused() {
+        let mut json = serde_json::to_value(sample()).unwrap();
+        json.as_object_mut().unwrap().remove("genesis_salt");
+        let err = serde_json::from_value::<GenesisConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("genesis_salt"), "{err}");
+    }
+
+    /// Two networks from one template (same chain id, keys, accounts and parameters) differ
+    /// only by salt, and so have different network ids; validators and chain id count too.
+    #[test]
+    fn test_network_id_separates_networks_that_share_a_template() {
+        let genesis = sample();
+        let id = genesis.network_id().unwrap();
+        let mut relaunch = sample();
+        relaunch.genesis_salt = "a5".repeat(32);
+        assert_eq!(relaunch.state_commitment(), genesis.state_commitment());
+        assert_ne!(relaunch.network_id().unwrap(), id);
+        let mut validators = sample();
+        validators.validators[2].power = 50;
+        assert_eq!(validators.state_commitment(), genesis.state_commitment());
+        assert_ne!(validators.network_id().unwrap(), id);
+        let mut chain = sample();
+        chain.chain_id = 1338;
+        assert_ne!(chain.network_id().unwrap(), id);
+        let mut reordered = sample();
+        reordered.validators.reverse();
+        assert_eq!(
+            reordered.network_id().unwrap(),
+            id,
+            "file order is irrelevant"
         );
     }
 

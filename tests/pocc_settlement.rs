@@ -27,20 +27,22 @@ fn wait(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn start(pocc: &Pocc, client: &str) -> MirasetNode<MemKVStore, ChannelNetwork> {
+fn start(pocc: &mut Pocc, client: &str) -> MirasetNode<MemKVStore, ChannelNetwork> {
     start_with(pocc, client, &[])
 }
 
 fn start_with(
-    pocc: &Pocc,
+    pocc: &mut Pocc,
     client: &str,
     extra: &[(&str, u64)],
 ) -> MirasetNode<MemKVStore, ChannelNetwork> {
-    start_params(pocc, client, extra, &pocc.params())
+    let params = pocc.params();
+    start_params(pocc, client, extra, &params)
 }
 
+/// Start the node and point `pocc` at its network.
 fn start_params(
-    pocc: &Pocc,
+    pocc: &mut Pocc,
     client: &str,
     extra: &[(&str, u64)],
     params: &miraset_chain::core::types::ProtocolParams,
@@ -52,9 +54,11 @@ fn start_params(
     let mut accounts: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     accounts.push((client, CLIENT_BALANCE));
     accounts.extend_from_slice(extra);
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &accounts, params);
+    init_genesis_with_params(kv.clone(), CHAIN_ID, &[(vk, 1)], &accounts, params);
     let network = ChannelNetwork::new(vk, ChannelNetworkHub::new());
-    MirasetNode::start(NodeConfig::devnet(validator), kv, network, Mempool::new())
+    let node = MirasetNode::start(NodeConfig::devnet(validator), kv, network, Mempool::new());
+    pocc.network = node.network_id();
+    node
 }
 
 /// The client allows the fixture coordinator to charge it `amount` (its nonce 0).
@@ -76,9 +80,9 @@ fn allow(
 
 #[test]
 fn test_only_authorized_paid_worker_signed_receipts_settle() {
-    let pocc = Pocc::default();
+    let mut pocc = Pocc::default();
     let client = address(&key(151));
-    let node = start(&pocc, &client);
+    let node = start(&mut pocc, &client);
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     wait("worker registered", || {
         node.get_worker(&pocc.worker_id).is_some()
@@ -91,18 +95,21 @@ fn test_only_authorized_paid_worker_signed_receipts_settle() {
 
     // Co-signed by a key that is not a genesis coordinator.
     let mut forged = pocc.receipt("forged-coordinator", &client, TOKENS);
-    forged.sign_with(&key(160), CHAIN_ID);
+    forged.sign_with(&key(160), pocc.network);
     insert(forged);
     // Not signed by the worker, or signed by someone else's key.
     let mut unsigned = pocc.receipt("no-worker-signature", &client, TOKENS);
     unsigned.worker_signature.clear();
     insert(unsigned);
     let mut impostor = pocc.receipt("impostor-worker", &client, TOKENS);
-    impostor.sign_as_worker(&key(161), CHAIN_ID);
+    impostor.sign_as_worker(&key(161), pocc.network);
     insert(impostor);
     // A worker that never registered (before this, settlement created it with a default
     // record and counted its tokens).
-    let ghost = Pocc::new("ghost-worker", 162);
+    let ghost = Pocc {
+        network: pocc.network,
+        ..Pocc::new("ghost-worker", 162)
+    };
     insert(ghost.receipt("unregistered-worker", &client, TOKENS));
     // Cost that does not match tokens × price (overpaying the worker, underpaying).
     let mut inflated = pocc.receipt("inflated-reward", &client, TOKENS);
@@ -174,9 +181,9 @@ fn test_only_authorized_paid_worker_signed_receipts_settle() {
 
 #[test]
 fn test_a_settled_task_is_never_paid_twice() {
-    let pocc = Pocc::new("worker-replay", 163);
+    let mut pocc = Pocc::new("worker-replay", 163);
     let client = address(&key(152));
-    let node = start(&pocc, &client);
+    let node = start(&mut pocc, &client);
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     wait("worker registered", || {
         node.get_worker(&pocc.worker_id).is_some()
@@ -212,12 +219,12 @@ fn test_a_settled_task_is_never_paid_twice() {
 
 #[test]
 fn test_rewards_are_minted_only_by_governance_once_per_epoch() {
-    let pocc = Pocc::new("worker-epoch", 164);
+    let mut pocc = Pocc::new("worker-epoch", 164);
     let client = address(&key(153));
     let stranger: SigningKey = key(154);
     // Funded, so its rollover can only fail for lack of authority.
     let stranger_address = address(&stranger);
-    let node = start_with(&pocc, &client, &[(stranger_address.as_str(), 1_000)]);
+    let node = start_with(&mut pocc, &client, &[(stranger_address.as_str(), 1_000)]);
 
     // A stranger's and a worker owner's rollover never apply; neither does governance closing
     // an epoch that is not the current one.
@@ -229,7 +236,7 @@ fn test_rewards_are_minted_only_by_governance_once_per_epoch() {
         1,
     );
     rogue.payload = 0u64.to_be_bytes().to_vec();
-    rogue.sign_with(&stranger, CHAIN_ID);
+    rogue.sign_with(&stranger, pocc.network);
     assert!(node.mempool().insert_tx(rogue).is_ok());
     assert!(node.mempool().insert_tx(pocc.close_epoch(0, 5)).is_ok());
     let height = node.highest_committed_height().unwrap_or(0);
@@ -259,13 +266,13 @@ fn test_rewards_are_minted_only_by_governance_once_per_epoch() {
 /// execution for a close inserted straight into the mempool.
 #[test]
 fn test_an_epoch_cannot_close_early() {
-    let pocc = Pocc::new("worker-early", 166);
+    let mut pocc = Pocc::new("worker-early", 166);
     let client = address(&key(156));
     let params = miraset_chain::core::types::ProtocolParams {
         epoch_seconds: 3_600,
         ..pocc.params()
     };
-    let node = start_params(&pocc, &client, &[], &params);
+    let node = start_params(&mut pocc, &client, &[], &params);
     let early = pocc.close_epoch(0, 0);
     assert!(node.submit_transaction(early.clone()).is_err());
     assert!(node.mempool().insert_tx(early).is_ok());
@@ -283,10 +290,10 @@ fn test_an_epoch_cannot_close_early() {
 /// Review H2 (TODO 8.5.1): a coordinator can charge a client only what the client allowed.
 #[test]
 fn test_receipts_need_the_clients_allowance() {
-    let pocc = Pocc::new("worker-allowance", 167);
+    let mut pocc = Pocc::new("worker-allowance", 167);
     let client_key = key(157);
     let client = address(&client_key);
-    let node = start(&pocc, &client);
+    let node = start(&mut pocc, &client);
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     wait("worker registered", || {
         node.get_worker(&pocc.worker_id).is_some()
@@ -302,7 +309,7 @@ fn test_receipts_need_the_clients_allowance() {
         serde_json::from_slice(&stray.payload).unwrap();
     action.coordinator = address(&key(168));
     stray.payload = action.to_bytes().unwrap();
-    stray.sign_with(&client_key, CHAIN_ID);
+    stray.sign_with(&client_key, pocc.network);
     assert!(node.submit_transaction(stray).is_err());
 
     let height = node.highest_committed_height().unwrap();
@@ -350,9 +357,9 @@ fn test_receipts_need_the_clients_allowance() {
 /// takes no compute reward for its earlier tokens; that share rolls over.
 #[test]
 fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
-    let pocc = Pocc::new("worker-leaving", 165);
+    let mut pocc = Pocc::new("worker-leaving", 165);
     let client = address(&key(155));
-    let node = start(&pocc, &client);
+    let node = start(&mut pocc, &client);
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     wait("worker registered", || {
         node.get_worker(&pocc.worker_id).is_some()
@@ -375,7 +382,7 @@ fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
         unbond,
     )
     .unwrap();
-    tx.sign_with(&pocc.worker_owner, CHAIN_ID);
+    tx.sign_with(&pocc.worker_owner, pocc.network);
     assert!(node.submit_transaction(tx).is_ok());
     wait("unbonded", || {
         node.get_worker(&pocc.worker_id).is_some_and(|w| !w.active)

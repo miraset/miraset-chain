@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 mod common;
 use common::pocc::Pocc;
 
-/// The chain transactions are signed for: `NodeConfig`'s default chain id.
+/// `NodeConfig`'s default chain id.
 const TEST_CHAIN_ID: u64 = 1337;
 
 const VIEW_TIME: Duration = Duration::from_millis(4_000);
@@ -46,7 +46,13 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
     let parties = pocc.genesis_accounts();
     let mut accounts: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     accounts.extend(addrs.iter().map(|a| (a.as_str(), 1_000_000)));
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &accounts, &pocc.params());
+    init_genesis_with_params(
+        kv.clone(),
+        TEST_CHAIN_ID,
+        &[(vk, 1)],
+        &accounts,
+        &pocc.params(),
+    );
     // One block per 2 s, so the whole backlog is pooled before the next block is cut.
     let config = NodeConfig {
         max_view_time: VIEW_TIME,
@@ -75,7 +81,7 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender, TEST_CHAIN_ID);
+            tx.sign_with(sender, node.network_id());
             node.submit_transaction(tx).expect("admitted");
         }
     }
@@ -127,7 +133,13 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
     let parties = pocc.genesis_accounts();
     let mut accounts: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     accounts.extend(addrs.iter().map(|a| (a.as_str(), 1_000_000)));
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &accounts, &pocc.params());
+    init_genesis_with_params(
+        kv.clone(),
+        TEST_CHAIN_ID,
+        &[(vk, 1)],
+        &accounts,
+        &pocc.params(),
+    );
     let config = NodeConfig {
         max_view_time: VIEW_TIME,
         min_block_interval: VIEW_TIME / 4,
@@ -168,7 +180,7 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender, TEST_CHAIN_ID);
+            tx.sign_with(sender, node.network_id());
             node.submit_transaction(tx).expect("admitted");
         }
     }
@@ -223,7 +235,13 @@ fn test_an_item_larger_than_the_shrunk_budget_still_commits() {
     let parties = pocc.genesis_accounts();
     let mut accounts: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     accounts.push((addr.as_str(), 1_000_000));
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &accounts, &pocc.params());
+    init_genesis_with_params(
+        kv.clone(),
+        TEST_CHAIN_ID,
+        &[(vk, 1)],
+        &accounts,
+        &pocc.params(),
+    );
     let node = std::sync::Arc::new(MirasetNode::start(
         NodeConfig {
             max_view_time: VIEW_TIME,
@@ -252,7 +270,7 @@ fn test_an_item_larger_than_the_shrunk_budget_still_commits() {
     };
     let mut tx = Transaction::new(&addr, 0, "bob", 1, 1);
     tx.payload = vec![7; 300 * 1024];
-    tx.sign_with(&sender, TEST_CHAIN_ID);
+    tx.sign_with(&sender, node.network_id());
     let tx_bytes = tx.to_canonical_bytes().expect("canonical").len();
     assert!(tx_bytes > MIN_BLOCK_BUDGET_BYTES);
     node.submit_transaction(tx).expect("admitted");

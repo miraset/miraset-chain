@@ -4,7 +4,7 @@
 //! Every derived key here comes from a random run ID and is used only for one load run on a
 //! devnet; none of them is a validator, faucet or coordinator key.
 
-use crate::core::types::{ComputeReceipt, Transaction};
+use crate::core::types::{ComputeReceipt, NetworkId, Transaction};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
@@ -34,14 +34,14 @@ pub fn address(key: &SigningKey) -> String {
 
 pub fn signed_transfer(
     key: &SigningKey,
-    chain_id: u64,
+    network: NetworkId,
     nonce: u64,
     recipient: &str,
     amount: u64,
     fee: u64,
 ) -> Transaction {
     let mut tx = Transaction::new(address(key), nonce, recipient, amount, fee);
-    tx.sign_with(key, chain_id);
+    tx.sign_with(key, network);
     tx
 }
 
@@ -59,7 +59,7 @@ pub fn worker_id(run_id: u64, stream: usize) -> String {
 /// A receipt for `RECEIPT_TOKENS` paid by `client_address`, priced at `price_per_token`, signed
 /// by the coordinator and by the worker's owner key.
 pub fn signed_receipt(
-    chain_id: u64,
+    network: NetworkId,
     coordinator: &SigningKey,
     worker_owner: &SigningKey,
     task_id: String,
@@ -79,8 +79,8 @@ pub fn signed_receipt(
         cost,
         cost,
     );
-    receipt.sign_with(coordinator, chain_id);
-    receipt.sign_as_worker(worker_owner, chain_id);
+    receipt.sign_with(coordinator, network);
+    receipt.sign_as_worker(worker_owner, network);
     receipt
 }
 
@@ -109,18 +109,28 @@ mod tests {
         assert_ne!(task_id(7, 1, 5), task_id(7, 2, 5));
     }
 
+    const NET_A: NetworkId = NetworkId::from_bytes([0xa; 32]);
+    const NET_B: NetworkId = NetworkId::from_bytes([0xb; 32]);
+
     #[test]
     fn test_generated_items_carry_valid_signatures() {
         let sender = derive_key(3, "sender", 0);
-        let tx = signed_transfer(&sender, 9, 4, "recipient", TRANSFER_AMOUNT, TRANSFER_FEE);
-        assert!(tx.verify_signature(9).is_ok());
-        assert!(tx.verify_signature(10).is_err(), "signed for chain 9 only");
+        let tx = signed_transfer(
+            &sender,
+            NET_A,
+            4,
+            "recipient",
+            TRANSFER_AMOUNT,
+            TRANSFER_FEE,
+        );
+        assert!(tx.verify_signature(NET_A).is_ok());
+        assert!(tx.verify_signature(NET_B).is_err(), "signed for NET_A only");
         assert_eq!(tx.nonce, 4);
 
         let coordinator = derive_key(3, "coordinator", 0);
         let owner = derive_key(3, "worker", 0);
         let receipt = signed_receipt(
-            7,
+            NET_A,
             &coordinator,
             &owner,
             task_id(3, 0, 1),
@@ -128,13 +138,17 @@ mod tests {
             "w",
             2,
         );
-        assert!(receipt.verify_signature(7).is_ok());
-        assert!(receipt.verify_worker_signature(&address(&owner), 7).is_ok());
-        // Signed for chain 7: neither signature holds on another chain.
-        assert!(receipt.verify_signature(8).is_err());
+        assert!(receipt.verify_signature(NET_A).is_ok());
         assert!(
             receipt
-                .verify_worker_signature(&address(&owner), 8)
+                .verify_worker_signature(&address(&owner), NET_A)
+                .is_ok()
+        );
+        // Signed for NET_A: neither signature holds on another network.
+        assert!(receipt.verify_signature(NET_B).is_err());
+        assert!(
+            receipt
+                .verify_worker_signature(&address(&owner), NET_B)
                 .is_err()
         );
         assert_eq!(receipt.client_cost, RECEIPT_TOKENS * 2);

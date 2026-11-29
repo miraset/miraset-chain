@@ -10,7 +10,7 @@
 //! check reads, so a cache hit can only skip a check that would pass: block validity does not
 //! change. The cache is bounded; the oldest entries leave first, which only costs a re-check.
 
-use crate::core::types::Transaction;
+use crate::core::types::{NetworkId, Transaction};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -30,8 +30,8 @@ struct Entries {
 
 /// Shared, bounded set of verified transaction digests. Cloning shares the same cache.
 ///
-/// Digests include the chain id the signature was checked for (TX:SIGN:v2), so an entry
-/// recorded on one chain is never a hit on another, even if a cache were shared.
+/// Digests include the network id the signature was checked for (TX:SIGN:v3), so an entry
+/// recorded on one network is never a hit on another, even if a cache were shared.
 #[derive(Clone, Debug)]
 pub struct SignatureCache {
     entries: Arc<Mutex<Entries>>,
@@ -52,9 +52,9 @@ impl SignatureCache {
         }
     }
 
-    /// Record `tx`, whose signature the caller has just verified for `chain_id`.
-    pub fn record_verified(&self, tx: &Transaction, chain_id: u64) {
-        if let Some(digest) = tx.canonical_digest(chain_id) {
+    /// Record `tx`, whose signature the caller has just verified for `network`.
+    pub fn record_verified(&self, tx: &Transaction, network: NetworkId) {
+        if let Some(digest) = tx.canonical_digest(network) {
             self.insert_verified([digest]);
         }
     }
@@ -102,6 +102,8 @@ impl SignatureCache {
 mod tests {
     use super::*;
 
+    const NET: NetworkId = NetworkId::from_bytes([1; 32]);
+
     fn tx(nonce: u64) -> Transaction {
         Transaction::new("alice", nonce, "bob", 1, 1)
     }
@@ -109,26 +111,33 @@ mod tests {
     #[test]
     fn test_recorded_transactions_hit_and_others_miss() {
         let cache = SignatureCache::default();
-        cache.record_verified(&tx(0), 1);
-        let digests = [tx(0).canonical_digest(1), tx(1).canonical_digest(1), None];
+        cache.record_verified(&tx(0), NET);
+        let digests = [
+            tx(0).canonical_digest(NET),
+            tx(1).canonical_digest(NET),
+            None,
+        ];
         assert_eq!(cache.contains_each(&digests), [true, false, false]);
         // A changed copy of a recorded transaction is another digest.
         let mut changed = tx(0);
         changed.amount += 1;
-        assert_eq!(cache.contains_each(&[changed.canonical_digest(1)]), [false]);
+        assert_eq!(
+            cache.contains_each(&[changed.canonical_digest(NET)]),
+            [false]
+        );
     }
 
     #[test]
     fn test_oldest_entries_leave_first_at_capacity() {
         let cache = SignatureCache::with_capacity(2);
         for nonce in 0..3 {
-            cache.record_verified(&tx(nonce), 1);
+            cache.record_verified(&tx(nonce), NET);
         }
         assert_eq!(cache.len(), 2);
-        let digests: Vec<_> = (0..3).map(|n| tx(n).canonical_digest(1)).collect();
+        let digests: Vec<_> = (0..3).map(|n| tx(n).canonical_digest(NET)).collect();
         assert_eq!(cache.contains_each(&digests), [false, true, true]);
         // Re-recording an entry does not duplicate it in the eviction order.
-        cache.record_verified(&tx(2), 1);
+        cache.record_verified(&tx(2), NET);
         assert_eq!(cache.len(), 2);
     }
 }
