@@ -1,6 +1,7 @@
 //! Inbound transport tests with real authenticated sessions (TODO 8.4.1; memory bounds 8.5.2 F6).
 
 use super::*;
+use crate::core::NetworkId;
 use crate::network::TcpNetwork;
 use borsh::BorshSerialize;
 use ed25519_dalek::SigningKey;
@@ -13,7 +14,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 
 const CHAIN: u64 = 42;
-const GENESIS: [u8; 32] = [0u8; 32];
+const NETWORK: NetworkId = NetworkId::from_bytes([0u8; 32]);
 const RECEIVER: u8 = 30;
 const PEER: u8 = 31;
 const OUTSIDER: u8 = 39;
@@ -30,7 +31,7 @@ fn key(seed: u8) -> SigningKey {
 }
 
 fn identity(seed: u8) -> Arc<TransportIdentity> {
-    TransportIdentity::for_key(key(seed), CHAIN, GENESIS).unwrap()
+    TransportIdentity::for_key(key(seed), CHAIN, NETWORK).unwrap()
 }
 
 fn free_addr() -> SocketAddr {

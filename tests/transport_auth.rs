@@ -12,6 +12,7 @@ use hotstuff_rs::networking::messages::Message;
 use hotstuff_rs::networking::network::Network;
 use hotstuff_rs::types::block::Block;
 use hotstuff_rs::types::data_types::{BlockHeight, ChainID, CryptoHash, Data, ViewNumber};
+use miraset_chain::core::NetworkId;
 use miraset_chain::network::{Rejection, TcpNetwork, TransportIdentity};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -20,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CHAIN: u64 = 77;
-const GENESIS: [u8; 32] = [3u8; 32];
+const NETWORK: NetworkId = NetworkId::from_bytes([3u8; 32]);
 const WAIT: Duration = Duration::from_secs(10);
 
 fn key(seed: u8) -> SigningKey {
@@ -41,7 +42,7 @@ fn victim() -> (TcpNetwork, impl Drop, SocketAddr) {
         (key(1).verifying_key(), addr),
         (key(2).verifying_key(), free_addr()),
     ]);
-    let identity = TransportIdentity::for_key(key(1), CHAIN, GENESIS).unwrap();
+    let identity = TransportIdentity::for_key(key(1), CHAIN, NETWORK).unwrap();
     let (net, runtime) = TcpNetwork::bind(identity, addr, peers).unwrap();
     thread::sleep(Duration::from_millis(100));
     (net, runtime, addr)
@@ -122,7 +123,7 @@ fn test_noise_capable_outsider_is_refused() {
         (key(9).verifying_key(), outsider_addr),
         (key(1).verifying_key(), victim_addr),
     ]);
-    let identity = TransportIdentity::for_key(key(9), CHAIN, GENESIS).unwrap();
+    let identity = TransportIdentity::for_key(key(9), CHAIN, NETWORK).unwrap();
     let (mut outsider, _outsider_runtime) =
         TcpNetwork::bind(identity, outsider_addr, outsider_peers).unwrap();
     let deadline = Instant::now() + WAIT;

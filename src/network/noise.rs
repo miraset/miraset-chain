@@ -1,8 +1,9 @@
 //! Authenticated validator sessions: Noise `XX` plus a validator-key attestation (TODO 8.4.1,
 //! `docs/adr/proposal-transport-identity.md` T1–T5, approved 2026-11-12).
 //!
-//! - **T1.** `Noise_XX_25519_ChaChaPoly_SHA256`; the prologue binds chain ID and genesis hash, so
-//!   a peer of another network fails the handshake before any consensus message is read.
+//! - **T1.** `Noise_XX_25519_ChaChaPoly_SHA256`; the prologue binds the network id
+//!   (`docs/adr/proposal-network-binding.md` D4), so a peer of another network fails the
+//!   handshake before any consensus message is read.
 //! - **T2.** Each side's handshake payload is `validator key ‖ not_after ‖ signature`, the
 //!   signature being the validator key's `TransportIdentity` attestation of the Noise static key
 //!   Noise authenticated. The receiver accepts only a configured validator, a valid signature
@@ -12,6 +13,7 @@
 //!   most 65 535 bytes). The length is checked before anything is allocated; a tampered, replayed
 //!   or reordered chunk fails decryption and closes the connection.
 
+use crate::core::NetworkId;
 use ed25519_dalek::{Signature, Verifier};
 use hotstuff_rs::types::crypto_primitives::VerifyingKey;
 use hotstuff_rs::types::data_types::ChainID;
@@ -26,9 +28,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
-/// v2 (2026-11-28): lanes and fragments (`docs/adr/proposal-transport-striping.md`); a v1
-/// peer fails the handshake instead of misreading frames.
-const PROLOGUE_DOMAIN: &[u8] = b"MIRASET:P2P:v2";
+/// v3 (2026-11-30): prologue is `network_id` (`docs/adr/proposal-network-binding.md` D4).
+/// v2 kept lanes and fragments but still bound `chain_id ‖ genesis_hash`; a v2 peer fails the
+/// handshake cleanly instead of misreading frames.
+const PROLOGUE_DOMAIN: &[u8] = b"MIRASET:P2P:v3";
 /// Noise's maximum message size and AEAD tag.
 const NOISE_MAX_MESSAGE: usize = 65_535;
 const NOISE_TAG: usize = 16;
@@ -52,7 +55,7 @@ const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
 pub enum Rejection {
     /// The handshake did not finish within the deadline (or the peer went away).
     HandshakeTimeout,
-    /// Noise failed: wrong chain/genesis prologue, malformed or oversized handshake message.
+    /// Noise failed: wrong network prologue, malformed or oversized handshake message.
     HandshakeFailed,
     /// The attestation is malformed, expired, too long-lived, or its signature does not cover
     /// the Noise static key that was authenticated.
@@ -174,11 +177,12 @@ pub struct TransportIdentity {
 
 impl TransportIdentity {
     /// Generate the per-start Noise key and obtain the first attestation (fails fast if the
-    /// signer refuses or is unreachable).
+    /// signer refuses or is unreachable). The prologue is `MIRASET:P2P:v3 ‖ network_id`; the
+    /// attestation still names the HotStuff `chain_id` (votes stay out of the network-id change).
     pub fn new(
         signer: Arc<dyn ValidatorSigner>,
         chain_id: u64,
-        genesis_hash: [u8; 32],
+        network_id: NetworkId,
     ) -> Result<Arc<Self>, String> {
         let builder = snow::Builder::new(noise_params());
         let keypair = builder
@@ -190,8 +194,7 @@ impl TransportIdentity {
             .try_into()
             .map_err(|_| "noise static key is not 32 bytes".to_string())?;
         let mut prologue = PROLOGUE_DOMAIN.to_vec();
-        prologue.extend_from_slice(&chain_id.to_be_bytes());
-        prologue.extend_from_slice(&genesis_hash);
+        prologue.extend_from_slice(network_id.as_bytes());
         let validator = signer.public_key();
         let attestation = attest(signer.as_ref(), chain_id, &static_public, unix_now())?;
         Ok(Arc::new(Self {
@@ -210,9 +213,9 @@ impl TransportIdentity {
     pub fn for_key(
         key: ed25519_dalek::SigningKey,
         chain_id: u64,
-        genesis_hash: [u8; 32],
+        network_id: NetworkId,
     ) -> Result<Arc<Self>, String> {
-        Self::new(Arc::new(LocalKeySigner::new(key)), chain_id, genesis_hash)
+        Self::new(Arc::new(LocalKeySigner::new(key)), chain_id, network_id)
     }
 
     pub fn validator(&self) -> VerifyingKey {

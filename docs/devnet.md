@@ -185,7 +185,7 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
 - P2P connections are authenticated (TODO 8.4.1, `docs/adr/proposal-transport-identity.md`):
   each one starts with a Noise `XX` handshake in which both sides prove their genesis validator
   key with a short-lived attestation (10 min, renewed automatically) of a per-start Noise key;
-  the chain ID and genesis hash are bound into the handshake. A host that is not a genesis
+  the network id is bound into the handshake (`MIRASET:P2P:v3`). A host that is not a genesis
   validator cannot send consensus messages, and a message's origin is the proven key. Validator
   clocks must stay within about a minute of each other for attestations (NTP, as for block
   timestamps). Refusals are counted by reason (`TcpNetwork::rejections`). Proposals are still

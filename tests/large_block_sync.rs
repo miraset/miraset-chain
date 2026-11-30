@@ -7,6 +7,7 @@
 //! the others committed more than a frame of block data, and must catch up.
 
 use ed25519_dalek::SigningKey;
+use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
@@ -24,7 +25,7 @@ const PER_SENDER: u64 = 200;
 /// 5 000 transfers × ≈ 4.3 KB ≈ 21 MB of blocks: three blocks, more than one frame.
 const TX_PAYLOAD: usize = 4 * 1024;
 const BALANCE: u64 = 1_000_000;
-const TRANSPORT_GENESIS: [u8; 32] = [0u8; 32];
+const TRANSPORT_NETWORK: NetworkId = NetworkId::from_bytes([0u8; 32]);
 
 type TcpNode = MirasetNode<RedbKVStore, TcpNetwork>;
 
@@ -50,7 +51,7 @@ fn start(
     lanes: u8,
 ) -> (TcpNode, NetworkRuntime) {
     let config = NodeConfig::devnet(key.clone());
-    let identity = TransportIdentity::for_key(key.clone(), config.chain_id, TRANSPORT_GENESIS)
+    let identity = TransportIdentity::for_key(key.clone(), config.chain_id, TRANSPORT_NETWORK)
         .expect("transport identity");
     let (network, runtime) =
         TcpNetwork::bind_with_lanes(identity, addr, peers.clone(), lanes).expect("bind transport");

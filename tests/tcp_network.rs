@@ -3,6 +3,7 @@ use hotstuff_rs::block_sync::messages::{BlockSyncMessage, BlockSyncRequest};
 use hotstuff_rs::networking::messages::Message;
 use hotstuff_rs::networking::network::Network;
 use hotstuff_rs::types::data_types::{BlockHeight, ChainID};
+use miraset_chain::core::NetworkId;
 use miraset_chain::network::{TcpNetwork, TransportIdentity};
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -30,8 +31,9 @@ fn test_tcp_network_direct_send_and_broadcast() {
     peer_map.insert(vk1, addr1);
     peer_map.insert(vk2, addr2);
 
-    let identity =
-        |key: &SigningKey| TransportIdentity::for_key(key.clone(), 42, [0u8; 32]).unwrap();
+    let identity = |key: &SigningKey| {
+        TransportIdentity::for_key(key.clone(), 42, NetworkId::from_bytes([0u8; 32])).unwrap()
+    };
     let (mut net1, runtime1) = TcpNetwork::bind(identity(&sk1), addr1, peer_map.clone()).unwrap();
     let (mut net2, runtime2) = TcpNetwork::bind(identity(&sk2), addr2, peer_map).unwrap();
 

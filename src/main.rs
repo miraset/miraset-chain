@@ -640,10 +640,11 @@ async fn run_validator(cli: &StartArgs) -> CliResult {
 
     // Authenticated transport (TODO 8.4.1): a per-start Noise key attested by the validator key.
     // The signer may be remote (a blocking gRPC client), so attest off the async runtime.
+    // Prologue binds the network id (MIRASET:P2P:v3; proposal-network-binding D4).
     let identity = {
         let signer = Arc::clone(&signer);
         let chain_id = genesis.chain_id;
-        tokio::task::spawn_blocking(move || TransportIdentity::new(signer, chain_id, genesis_hash))
+        tokio::task::spawn_blocking(move || TransportIdentity::new(signer, chain_id, network_id))
             .await
             .map_err(|e| format!("transport identity task failed: {e}"))??
     };

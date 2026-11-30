@@ -12,6 +12,7 @@
 
 use ed25519_dalek::SigningKey;
 use hotstuff_rs::types::data_types::{BlockHeight, CryptoHash};
+use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
@@ -29,7 +30,7 @@ const INITIAL_BALANCE: u64 = 100_000;
 const TRANSFER: u64 = 1_000;
 const FEE: u64 = 10;
 /// Shared by every node of the test network (the transport prologue binds it).
-const TRANSPORT_GENESIS: [u8; 32] = [0u8; 32];
+const TRANSPORT_NETWORK: NetworkId = NetworkId::from_bytes([0u8; 32]);
 
 type TcpNode = MirasetNode<RedbKVStore, TcpNetwork>;
 
@@ -112,7 +113,7 @@ impl Cluster {
         let identity = TransportIdentity::for_key(
             key.clone(),
             NodeConfig::devnet(key.clone()).chain_id,
-            TRANSPORT_GENESIS,
+            TRANSPORT_NETWORK,
         )
         .expect("transport identity");
         let (network, runtime) = TcpNetwork::bind_with_hosts(identity, self.addrs[i], peers)

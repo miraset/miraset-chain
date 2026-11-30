@@ -1,19 +1,20 @@
 //! Unit tests for the Noise session layer (TODO 8.4.1, proposal §6).
 
 use super::*;
+use crate::core::NetworkId;
 use ed25519_dalek::SigningKey;
 use std::net::TcpListener;
 use std::thread;
 
 const CHAIN: u64 = 1337;
-const GENESIS: [u8; 32] = [4u8; 32];
+const NETWORK: NetworkId = NetworkId::from_bytes([4u8; 32]);
 
 fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn identity(seed: u8, genesis: [u8; 32]) -> Arc<TransportIdentity> {
-    TransportIdentity::for_key(key(seed), CHAIN, genesis).unwrap()
+fn identity(seed: u8, network: NetworkId) -> Arc<TransportIdentity> {
+    TransportIdentity::for_key(key(seed), CHAIN, network).unwrap()
 }
 
 fn peers(seeds: &[u8]) -> HashMap<VerifyingKey, String> {
@@ -65,7 +66,7 @@ fn reason(result: &io::Result<Session>) -> Option<Rejection> {
 
 #[test]
 fn test_handshake_authenticates_both_validators_and_frames_round_trip() {
-    let (a, b) = (identity(1, GENESIS), identity(2, GENESIS));
+    let (a, b) = (identity(1, NETWORK), identity(2, NETWORK));
     let (initiated, responded, _s1, _s2) = handshake(
         a.clone(),
         peers(&[1, 2]),
@@ -97,7 +98,7 @@ fn test_handshake_authenticates_both_validators_and_frames_round_trip() {
 
 #[test]
 fn test_tampered_or_replayed_chunk_fails_decryption() {
-    let (a, b) = (identity(1, GENESIS), identity(2, GENESIS));
+    let (a, b) = (identity(1, NETWORK), identity(2, NETWORK));
     let (initiated, responded, _s1, _s2) =
         handshake(a, peers(&[1, 2]), b.validator(), b, peers(&[1, 2]));
     let (mut sender, mut receiver) = (initiated.unwrap(), responded.unwrap());
@@ -109,7 +110,7 @@ fn test_tampered_or_replayed_chunk_fails_decryption() {
     assert_eq!(rejection_of(&error), Some(Rejection::DecryptFailed));
 
     // A fresh receiver state cannot accept the same chunk twice either.
-    let (a, b) = (identity(1, GENESIS), identity(2, GENESIS));
+    let (a, b) = (identity(1, NETWORK), identity(2, NETWORK));
     let (initiated, responded, _s1, _s2) =
         handshake(a, peers(&[1, 2]), b.validator(), b, peers(&[1, 2]));
     let (mut sender, mut receiver) = (initiated.unwrap(), responded.unwrap());
@@ -120,8 +121,9 @@ fn test_tampered_or_replayed_chunk_fails_decryption() {
 }
 
 #[test]
-fn test_other_genesis_fails_the_handshake() {
-    let (a, b) = (identity(1, GENESIS), identity(2, [5u8; 32]));
+fn test_other_network_fails_the_handshake() {
+    let other = NetworkId::from_bytes([5u8; 32]);
+    let (a, b) = (identity(1, NETWORK), identity(2, other));
     let (initiated, responded, _s1, _s2) =
         handshake(a, peers(&[1, 2]), b.validator(), b, peers(&[1, 2]));
     assert!(initiated.is_err());
@@ -132,7 +134,7 @@ fn test_other_genesis_fails_the_handshake() {
 #[test]
 fn test_unknown_or_unexpected_validator_is_refused() {
     // The responder is a valid Noise peer but not in the dialer's validator set.
-    let (a, outsider) = (identity(1, GENESIS), identity(9, GENESIS));
+    let (a, outsider) = (identity(1, NETWORK), identity(9, NETWORK));
     let (initiated, _, _s1, _s2) = handshake(
         a,
         peers(&[1, 2]),
@@ -143,7 +145,7 @@ fn test_unknown_or_unexpected_validator_is_refused() {
     assert_eq!(reason(&initiated), Some(Rejection::UnknownValidator));
 
     // The responder is a validator, but not the one we dialled (DNS/IP redirect).
-    let (a, c) = (identity(1, GENESIS), identity(3, GENESIS));
+    let (a, c) = (identity(1, NETWORK), identity(3, NETWORK));
     let (initiated, _, _s1, _s2) = handshake(
         a,
         peers(&[1, 2, 3]),
@@ -154,7 +156,7 @@ fn test_unknown_or_unexpected_validator_is_refused() {
     assert_eq!(reason(&initiated), Some(Rejection::UnknownValidator));
 
     // The dialer is not a validator for the responder.
-    let (outsider, b) = (identity(9, GENESIS), identity(2, GENESIS));
+    let (outsider, b) = (identity(9, NETWORK), identity(2, NETWORK));
     let (_, responded, _s1, _s2) = handshake(
         outsider,
         peers(&[1, 2, 9]),
@@ -286,7 +288,7 @@ fn test_reattestation_runs_in_the_background_with_backoff() {
         delay: Duration::from_millis(500),
         fail: AtomicBool::new(false),
     });
-    let identity = TransportIdentity::new(signer.clone(), CHAIN, GENESIS).unwrap();
+    let identity = TransportIdentity::new(signer.clone(), CHAIN, NETWORK).unwrap();
     let soon = unix_now() + 10;
     identity.expire_soon(soon);
 

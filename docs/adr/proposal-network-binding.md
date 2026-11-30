@@ -1,7 +1,7 @@
 # Proposal: Bind signatures to the network, not only the chain id
 
-**Status**: Approved by the project owner 2026-11-29 (§10); signing, genesis, storage and RPC
-implemented (§11); the transport prologue (D4) is next. It is not a
+**Status**: Approved by the project owner 2026-11-29 (§10); signing, genesis, storage, RPC and
+the transport prologue (D4) implemented (§11). It is not a
 numbered ADR.
 **Requirement**: TODO 8.5.1 (receipt authorization), the follow-up from TX:SIGN:v2
 (2026-11-28), and ADR-0016 (Proposed), which lists the chain ID as an open decision.
@@ -100,10 +100,10 @@ same template. So:
    set that differs from the file (`src/node/genesis.rs`).
 3. **RPC.** `GET /v1/health` and `GET /v1/params` return `network_id` as hex, next to
    `chain_id`.
-4. **Transport (optional, D4).** The Noise prologue binds `chain_id ‖ genesis_hash` today. If
-   it bound `network_id`, validators of networks that share accounts and parameters could not
-   even complete a handshake. Attestation and the validator set already reject such peers, so
-   this is defence in depth, and it costs a P2P version bump (`MIRASET:P2P:v3`).
+4. **Transport (D4, approved).** The Noise prologue binds `network_id`
+   (`MIRASET:P2P:v3 ‖ network_id`). Validators of networks that share accounts and parameters
+   cannot complete a handshake. Attestation and the validator set already reject such peers;
+   this is defence in depth.
 
 Validator votes are out of scope. HotStuff signs them with the chain id, and each vote names a
 block hash that descends from that network's own blocks. The signing guard is already bound to
@@ -205,6 +205,9 @@ Breaking, like v2:
 - Tooling: `sign-transfer --genesis <file> | --network-id <hex>`; `scripts/devnet/transfer.sh`
   passes the genesis file (the `faucet` tool mounts `devnet-config` read-only); the load
   generator reads the id from `/v1/health`.
-- Not yet: the transport prologue (D4, `MIRASET:P2P:v3`), the next slice.
+- Transport (D4, 2026-11-30): Noise prologue `MIRASET:P2P:v3 ‖ network_id (32)`;
+  `TransportIdentity::new` takes the network id; a peer with another id fails the handshake
+  (`test_other_network_fails_the_handshake`). The attestation still names the HotStuff
+  `chain_id` (votes remain out of scope, §4). A v2 peer fails closed on the domain bump.
 - Unchanged: the signing guard identity (chain id, validator key, genesis state commitment),
   since votes are out of scope (§4).
