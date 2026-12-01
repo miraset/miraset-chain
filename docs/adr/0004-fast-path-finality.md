@@ -1,16 +1,17 @@
 # ADR-0004: Fast-path finality in HotStuff-rs (2-chain commit at supermajority)
 
-**Status**: Proposed (not yet Accepted). Numbered ADR-0004 by owner decision
-2026-12-02, overriding `docs/adr/README.md:40-42` pending register recovery.
-Becomes Accepted only through the required approval gate; until then ADR-0003
-(3-chain chained HotStuff) remains the authoritative consensus decision and
-`lib/hotstuff_rs` must not be modified under this ADR.
-**Date**: 2026-12-02
+**Status**: Proposed. Owner decisions on the open questions recorded 2026-12-02
+(§9); the record becomes Accepted when the owner signs off this revision. Until
+then ADR-0003 (3-chain chained HotStuff) remains the authoritative consensus
+decision and `lib/hotstuff_rs` must not be modified under this ADR. Numbered
+ADR-0004 by owner decision 2026-12-02, overriding `docs/adr/README.md` pending
+register recovery.
+**Date**: 2026-12-02 (revision 2: corrections and owner decisions, same day)
 **Author**: @daochild (researched with Copilot)
 **Scope**: experimental devnet consensus (ADR-0003 Accepted; ADR-0016 Proposed).
 **Requirement target**: PRD finality/latency targets to be approved under TODO 8.5.3;
 this proposal does not assert a target, it offers a mechanism.
-**Depends on**: `lib/hotstuff_rs` vendored patches (#1–#17, see
+**Depends on**: `lib/hotstuff_rs` vendored patches (#1–#22, see
 `lib/hotstuff_rs/MIRASET_PATCHES.md`); independent review gate TODO 8.5.2;
 release gate TODO 8.5.4. Any change to the vendored library's `[lints]` needs the
 owner's approval (MIRASET_PATCHES.md #6).
@@ -18,8 +19,8 @@ owner's approval (MIRASET_PATCHES.md #6).
 ## 1. Question
 
 Can miraset-chain reduce block-finality latency from the current 3-chain commit
-(chained HotStuff) to a 2-chain fast path at a supermajority threshold, without
-abandoning `hotstuff_rs` or breaking the safety state work in 8.3.2/8.5.2?
+(chained HotStuff) to a 2-chain fast path, without abandoning `hotstuff_rs` or
+breaking the safety state work in 8.3.2/8.5.2?
 
 This proposal records the design space, the chosen direction, and the tradeoffs.
 It is not a port of Solana Alpenglow (see §2.1) and does not change ADR-0003's
@@ -34,17 +35,18 @@ Alpenglow (Anza, 2025–2026) replaces Solana's TowerBFT + PoH with **Votor**
 erasure-coded dissemination replacing Turbine). It targets ~150 ms finality on a
 global ~1500-node permissionless network.
 
-Votor is tightly coupled to Solana's slot/Turbine/PoH substrate. Porting it into
-`hotstuff_rs` would amount to writing a new consensus, contradicting ADR-0003's
-rationale ("pre-existing verified implementations provide formal safety
-guarantees"). The relevant idea — commit in fewer rounds under a higher quorum —
-is already present in the HotStuff literature as **Fast-HotStuff**, which is the
-correct source for this stack.
+Votor is tightly coupled to Solana's slot/Turbine/PoH substrate, and its
+1-round 80% path rests on a different fault model (20% Byzantine plus 20%
+crashed), not on n = 3f + 1. Porting it into `hotstuff_rs` would amount to
+writing a new consensus, contradicting ADR-0003's rationale ("pre-existing
+verified implementations provide formal safety guarantees"). The relevant idea
+for this stack — commit in two rounds instead of three — is present in the
+HotStuff literature as **Fast-HotStuff**, which is the source this ADR follows.
 
 Other Alpenglow features are not applicable to miraset-chain's current scope:
 - Off-chain vote certificates / compact certificates: `hotstuff_rs` already
-  aggregates votes into quorum certificates; votes are not on-chain transactions
-  in our ledger. No "free blockspace" gain.
+  aggregates votes into phase certificates (PCs, i.e. QCs); votes are not
+  on-chain transactions in our ledger. No "free blockspace" gain.
 - Rotor single-layer dissemination: targets hundreds–thousands of geographically
   spread validators. ADR-0016's permissioned committee is small; direct
   point-to-point delivery (already implemented with the Noise transport,
@@ -57,22 +59,27 @@ Jalalzai, Niu, Feng, Gai. **"Fast-HotStuff: A Fast and Robust BFT Protocol for
 Blockchains."** arXiv:2010.11454 (v1 Oct 2020, v4 Oct 2023); published IEEE TDSC
 2023 (DOI 10.1109/TDSC.2023.3308848). UBC / Blockchain@UBC.
 
-Verified claims used in this proposal (from arXiv:2010.11454v4):
+Claims used in this proposal (from arXiv:2010.11454v4):
 
 - Two-chain commit with responsiveness (vs HotStuff's three-chain). A replica
   commits a block at the end of the second round in the absence of failure,
-  **provided** the primary proves its proposal extends the latest QC held by the
-  majority of replicas (the "proof of highQC"). §I, §V.
+  **provided** the primary proves its proposal extends the latest QC held by
+  n − f replicas (the "proof of highQC", carried as an AggQC after a view
+  change). §I, §V.
 - Forking attack resistance: the proof-of-highQC requirement prevents a
   Byzantine primary from proposing a block that points to an older ancestor,
-  which in chained HotStuff can override honest blocks and break the
-  two-direct-chain commit rule. §IV-B, Fig. 4.
+  which in chained HotStuff can override (orphan) honest blocks that were
+  certified but not yet committed. §IV-B, Fig. 4. This is a **liveness and
+  chain-quality** property; chained HotStuff is already safe without it.
 - View change:
   - **Happy path** (no primary failure): linear — one authenticator sent and
     verified per rotation. §I, §V.
   - **Unhappy path** (primary failure): O(n²) authenticators transmitted, but
     **only two** authenticators verified per replica (vs O(n) verified in other
-    two-chain responsive BFT protocols). §I, §V.
+    two-chain responsive BFT protocols). §I, §V. This relies on BLS-style
+    multi-message signature aggregation. With this stack's Ed25519 certificates
+    (individual signatures, §2.3) an AggQC costs about 2q signature checks per
+    replica (the q NewView signatures plus the highest PC).
 - Block overhead from carrying the AggQC on view change: ~1.4% of a 1 MB block at
   n = 100, ~0.7% of a 2 MB block. §I, §VII.
 - Resilience model unchanged from HotStuff: n = 3f + 1, at most f Byzantine,
@@ -81,240 +88,359 @@ Verified claims used in this proposal (from arXiv:2010.11454v4):
   reports comparable practical performance. §II-B, §VII.
 - Safety and liveness proofs for basic and pipelined variants. §VI.
 
+Related two-chain protocols considered as alternatives (§7): HotStuff-2
+(Malkhi, Nayak 2023: two-chain, linear, leader waits Δ after a failed view)
+and Jolteon / DiemBFT-v4 (Gelashvili et al. 2021: two-chain with timeout
+certificates carrying the highest QC views).
+
 ### 2.3 Current state of `hotstuff_rs` in this repo
 
-Evidence from the vendored `lib/hotstuff_rs` (0.4.0 + MIRASET patches) and
-existing ADRs:
+Evidence from the vendored `lib/hotstuff_rs` (0.4.0 + MIRASET patches #1–#22)
+and existing ADRs:
 
 - ADR-0003 (Accepted, 2026-11-07): chained HotStuff, 3-chain commit, O(n)
-  messages, Ed25519 threshold/aggregate signatures, rotating primary per view.
+  messages, Ed25519 aggregate signatures, rotating primary per view.
   ADR-0003 §Consequences records the 3-chain commit latency as a known negative.
+- The library has two operating modes (`src/hotstuff/types.rs` `Phase`):
+  - **Pipelined mode** (`Phase::Generic`) for ordinary blocks. Commit rule
+    (`src/block_tree/invariants.rs` `block_to_commit`): on seeing a Generic PC
+    `justify` for block B₃, with B₃.justify certifying B₂ and B₂.justify
+    certifying B₁, commit B₁ if `justify.view = B₃.justify.view + 1` and
+    `B₃.justify.view = B₂.justify.view + 1` (three certified blocks in
+    consecutive views). Lock rule (`pc_to_lock`): lock on `justify.block.justify`
+    (the PC for B₂, a 2-chain lock). `extends_locked_pc_block` checks the lock
+    within three ancestors, relying on that lock depth.
+  - **Phased mode** (`Prepare`/`Precommit`/`Commit`/`Decide`) for
+    validator-set-updating blocks only (`safe_pc` predicate 4).
+- The quorum used by phase certificates and pacemaker timeout certificates
+  alike is `ValidatorSet::quorum` (`src/types/validator_set.rs:157-170`):
+  ⌊2·total_power / 3⌋ + 1. A second, unused `Certificate::quorum`
+  (`src/types/signed_messages.rs:142-153`) computes the same but its doc says
+  "ceil(2/3)"; it is removed or changed in step with D4.
+- Certificates are a `SignatureSet` of individual Ed25519 signatures, each
+  verified separately (`src/hotstuff/types.rs:160-186`,
+  `src/pacemaker/types.rs:71-95`); there is no signature aggregation.
+- `NewView` (`src/hotstuff/messages.rs:276-285`) is sent on **every** view
+  entry (`src/hotstuff/implementation.rs:169-186`) to the next leader(s) and
+  carries the sender's `highest_pc`; the receiver applies it with
+  `block_tree.update` whenever it arrives (`:666-702`). The leader does not wait
+  for NewViews: it proposes on its own `highest_pc` as soon as it enters the
+  view (`:213-305`; upstream documents this at `messages.rs:264-274`).
+  `NewView` is **not signed**; there is no signer purpose for it (patch #9
+  `SignRequest`).
+- Every validator broadcasts `AdvanceView` with its highest PC in every view
+  (`src/pacemaker/implementation.rs:161-183`), and timeout votes are broadcast
+  (`:112-131`). Message complexity per view is therefore already O(n²) in the
+  vendored code, not the O(n) recorded in ADR-0003.
 - TODO 8.3.1 (closed): the exact HotStuff variant and its safety/liveness
   contract are verified; vendored patches #1–#2 fix library defects (consumed
   `block_data` iterator, pacemaker `max_view_time` truncation). Fault-simulation
   evidence only; independent safety review is 8.5.2.
 - TODO 8.3.2 / proposal-vote-safety-state.md: vote and lock safety state is
-  persisted before signatures leave the node; the signing guard keeps a durable
-  **lock floor** (vendored patch #11, §11). Any fast-path change must preserve
-  this invariant: a replica must not be able to vote below its persisted lock.
+  persisted before signatures leave the node (patch #7); the signing guard keeps
+  a durable **lock floor** (patch #11, §11) and refuses a phase vote whose
+  `justify_view` is below it (`src/consensus/signing_guard.rs`
+  `Authorization::BelowLock`). The lock floor is fed from `locked_pc.view`, so a
+  change of the lock rule changes what the floor records.
 - TODO 8.5.2 F2 (2026-11-12): `protocol.consensus_epoch_length` is a genesis
-  parameter (default 1). `MirasetNode::try_start` refuses a config that differs
-  from the stored genesis. Any new consensus parameter introduced by this
-  proposal must be bound to the genesis commitment the same way.
+  parameter (default 1, `src/core/types.rs`). `MirasetNode::try_start` refuses a
+  config that differs from the stored genesis (`src/node/runner.rs`). Any new
+  consensus parameter introduced by this proposal is bound the same way.
 - `tests/tcp_cluster.rs:7-11`: with n = 4 and one validator down, four
   consecutive live leaders never occur, so liveness tests run with n = 5. A
-  fast-path threshold change interacts with this test shape (see §6).
+  2-chain rule needs three consecutive live leaders instead (see §6).
 - `tests/e2e_validator.rs`, `tests/vote_safety_cluster.rs`: the existing safety
   suites assert `assert_no_conflicting_finality` across honest replicas after
   crashes, partitions, snapshot restores, and key isolation. These are the
   regression target; a fast-path implementation must keep them passing and add
   equivalent coverage for the new commit rule.
 
-## 3. Decision (proposed)
+## 3. Decision
 
-Adopt a **two-chain fast path with proof-of-highQC**, modelled on Fast-HotStuff,
-as a vendored extension of `lib/hotstuff_rs`, gated by a genesis-bound consensus
-parameter. Concretely:
+Adopt a **two-chain fast path with proof-of-highQC**, following Fast-HotStuff,
+as a vendored extension of `lib/hotstuff_rs`, selected by genesis-bound
+consensus parameters. Concretely:
 
-**D1. Two-chain commit rule.** A block B_v is committed when a replica sees a
-one-direct chain B_{v+1} built on B_v, followed by a QC for a block B_{v+2} that
-extends B_{v+1} (the second "chain" may be the QC, not necessarily a direct
-parent link — matching Fast-HotStuff §V). This replaces the current rule
-("three blocks in consecutive views extended by a fourth", per ADR-0003 and
-`tests/e2e_validator.rs` heartbeat commit-walk).
+**D1. Two-chain commit rule (pipelined mode).** On seeing a Generic PC
+`justify` for block B₂ whose own justify certifies B₁, commit B₁ (and its
+uncommitted ancestors) if `justify.view = B₂.justify.view + 1` — two certified
+blocks in consecutive views. This replaces the three-block rule of
+`block_to_commit` (§2.3) when the genesis selects the 2-chain rule (D4).
+The rule relies on at most one certified block per view per validator set,
+including views with two leaders during validator-set speculation
+(`src/hotstuff/roles.rs:188-206`); the implementation slice tests that case.
+Commits reached through a received NewView or a block-sync `highest_pc`
+(`src/block_sync/client.rs:325-333`) remain safe, since the commit condition
+is a fact about certificates.
 
-**D2. Proof-of-highQC in every proposal.** The primary must include, in each
-proposal, proof that the QC it extends is the highest QC held by a majority of
-replicas, or higher. A replica rejects (and does not vote for) any proposal
-whose proof is missing or stale. This is the mechanism that makes two-chain
-commit responsive and forking-resistant (Fast-HotStuff §V).
+**D2. Lock on the 1-chain.** Under the 2-chain rule a replica locks on the
+highest PC it has seen (`pc_to_lock` returns `justify` itself for a Generic
+PC, instead of `justify.block.justify`), and the voting rule of `safe_pc`
+predicate 3 is checked against that lock. The lock is taken before the vote is
+signed (`block_tree.update` runs first, `src/hotstuff/implementation.rs:430-466`).
+The second clause of predicate 3 (`extends_locked_pc_block`) then matters only
+when `pc.view ≤ locked_pc.view`, which in practice means the locked block
+itself; its three-ancestor depth is no longer load-bearing.
 
-**D3. AggQC on view change only.** On the happy path the proposal carries a
-single QC (as today). On view change (unhappy path), the new primary aggregates
-n − f NEWVIEW messages into an **AggQC** and includes it in the first proposal;
-verification per replica is reduced to two authenticators
-(Fast-HotStuff §V-A). For miraset-chain's small committee (ADR-0016) the
-transmitted O(n²) authenticators are bounded and acceptable; the block overhead
-figure (~1.4% at n = 100) is an upper bound we will not approach.
+**Safety rests on D1 + D2** (with `safe_pc` predicate 3 and the D5 lock floor
+kept): every replica that voted for B₂ had locked the PC of B₁, so by
+induction on views every later certified block extends B₁. D3 is a
+**liveness** mechanism. Fast-HotStuff's vote rule relies on the AggQC instead
+of a lock check; this ADR keeps both, so a defect in AggQC verification can
+cost liveness, not safety.
 
-**D4. Supermajority threshold as a genesis parameter.** Introduce
-`protocol.fast_path_quorum` (working name), bound to the genesis commitment
-exactly like `consensus_epoch_length` (8.5.2 F2). Two modes:
+**D3. Proof-of-highQC after a view change (AggQC).** Applies to proposals of
+**new** blocks only; re-proposals of a validator-set-updating block
+(`repropose_block`, whose justify is the parent's PC by construction) and
+Nudges are exempt (D6). On the happy path (the leader's `highest_pc` is from
+view − 1) the proposal carries a single PC, as today. Otherwise:
+- **Leader wait.** A new leader state: instead of proposing on entering the
+  view (§2.3), the leader collects signed NewViews until it holds a quorum,
+  then proposes on the highest PC among them (after applying it). If the view
+  deadline passes first, the view times out as today and no proposal is made;
+  epoch-change views follow the same rule. Exact interaction with the
+  pacemaker deadline is specified and tested in the implementation slice.
+- **AggQC.** The proposal includes the quorum of signed NewViews, each binding
+  `(network id, view, highest_pc.view, highest_pc.block)`, plus the highest PC.
+  The quorum is counted in the validator set the proposal's justify is verified
+  against (the committed set, or the previous set during speculation, as for
+  PCs, `src/pacemaker/types.rs:50-58`). A replica verifies it and refuses to
+  vote for a proposal whose justify is not the highest PC in it. With Ed25519
+  this costs about 2q signature checks per replica (§2.2), bounded for the
+  small ADR-0016 committee.
+- `NewView` becomes signed through a new `SignRequest` purpose (extends patch
+  #9), domain-separated from phase and timeout votes and the transport
+  attestation; the miraset signing guard authorizes it like a timeout vote (no
+  lock check, it signs no block). NewView is sent every view, so this is one
+  extra signature per replica per view, unless the implementation signs only
+  NewViews for views exited without a PC (decided in the slice, reviewed).
+- `Proposal` (and therefore the wire format) gains an optional AggQC field.
+  This is a breaking network change, like the `MIRASET:P2P:v3` change.
+  The ~1.4% block overhead at n = 100 (paper) is an upper bound we will not
+  approach.
 
-- **Mode A — standard fast path (Fast-HotStuff parity):** quorum n − f = 2f + 1
-  (the usual 2/3 supermajority). Commit in 2 rounds. Same resilience as today
-  (f < n/3 Byzantine). This is the default and the safest option; it is a pure
-  latency win with no resilience loss.
-- **Mode B — optimistic fast path (higher threshold):** quorum n − f' with
-  f' < f (e.g., 80% or 90% of stake). Commit in 2 rounds (or, with a Zyzzyva-
-  style optimistic path, 1 round when all n respond). Trades availability for
-  latency: liveness requires more than n − (n − f') = f' responsive stake, i.e.
-  a stricter availability assumption than the standard f bound. Mode B is
-  **not** the default and is documented as an optimistic mode that loses
-  liveness under heavier unavailability.
+**D4. Genesis parameters.** Two protocol parameters, part of the genesis hash
+and checked by `MirasetNode::try_start` exactly like `consensus_epoch_length`
+(8.5.2 F2):
+
+- `consensus_commit_rule`: `three_chain` | `two_chain`. Absent means
+  `three_chain`, so existing genesis files keep their hash and ADR-0003
+  behaviour. New genesis files written by the node's tooling use `two_chain`.
+- `fast_path_quorum` (working name): absent or `standard` means the current
+  `ValidatorSet::quorum` formula (Mode A). An explicit value in basis points
+  (Mode B) sets quorum = ⌊total_power · bps / 10 000⌋ + 1, capped at
+  total_power; genesis validation requires 6667 ≤ bps ≤ 10 000 (validator sets
+  change later, so the check is on the share, not on the genesis set). At
+  10 000 the quorum is all power: one unresponsive validator halts the chain.
+  For safety, phase certificates and AggQCs must use the same quorum (their
+  intersection is the §5 argument). Timeout certificates sign only
+  `(chain_id, view)` and carry no PC, so they play no part in safety; they use
+  the same quorum for simplicity and view synchronization (one `quorum`
+  function).
 
 **D5. Preserve the 8.3.2 lock floor.** The signing guard's persisted lock floor
-(vendored patch #11) must be checked in the fast-path vote path exactly as in
-the 3-chain path: a vote whose justify view is below the persisted lock is
-refused (`BelowLock`, metric `reason="below_lock"`). The fast path changes
-*when* a block commits, not *what* a replica may sign.
+(patch #11) is checked in the 2-chain vote path exactly as in the 3-chain path:
+a vote whose justify view is below the persisted lock is refused (`BelowLock`,
+metric `reason="below_lock"`). Because D2 locks one block higher, the floor
+advances earlier; that is the intended, stricter behaviour. The fast path
+changes *when* a block commits and *which* PC is locked, not the rule that a
+replica never signs below its lock.
 
-**D6. No change to the external contract.** Transaction formats, fees, the
+**D6. Phased mode unchanged.** Validator-set-updating blocks keep the four-phase
+path (`Prepare`/`Precommit`/`Commit`/`Decide`). They are rare, and shortening
+that path needs its own proof argument. The 2-chain rule applies to `Generic`
+PCs only; the interaction at the boundary (a Generic block extending a Decide
+PC and vice versa) is covered by tests in the implementation slice. Nudges and
+re-proposals of a validator-set-updating block (`repropose_block`) are exempt
+from the D3 AggQC requirement, since their justify is not the highest PC by
+construction; requiring it would stall validator-set updates.
+
+**D7. No change to the external contract.** Transaction formats, fees, the
 account model, the `/v1` API contract (8.4.3), admission semantics
-("admission is not finality"), and the Noise transport are unchanged. Only the
-internal commit rule and the proposal payload (the proof-of-highQC / AggQC
-field) change.
+("admission is not finality"), and the Noise transport handshake are
+unchanged. The internal commit and lock rules, the signed NewView, the
+proposal's AggQC field, and the two genesis parameters change.
 
 ## 4. 2-chain vs 3-chain comparison
 
-| Dimension | 3-chain (current, chained HotStuff) | 2-chain fast path (proposed, Fast-HotStuff-style) |
+| Dimension | 3-chain (current, chained HotStuff) | 2-chain fast path (Fast-HotStuff-style) |
 |---|---|---|
-| Rounds to commit (happy path, no failure) | 3 consecutive views + 1 extending block (ADR-0003) | 2 rounds (Fast-HotStuff §V) |
-| Responsiveness | Yes (commits at wire speed δ after GST) | Yes — *only because* the proof-of-highQC removes the need to wait on Δ (Fast-HotStuff §V) |
-| Forking resistance | Vulnerable to forking attack: a Byzantine primary can extend an older ancestor and override honest blocks, breaking the two-direct-chain (Fast-HotStuff §IV-B, Fig. 4) | Resistant: proof-of-highQC forces the primary to extend the majority's latest QC (Fast-HotStuff §V) |
-| View-change cost (happy path) | Linear (1 authenticator) | Linear (1 authenticator) — same |
-| View-change cost (unhappy path) | Linear (threshold sig; HotStuff's design goal) | O(n²) transmitted, 2 authenticators verified per replica (Fast-HotStuff §I, §V) |
-| Block overhead | None beyond the QC | AggQC on view change only: ~1.4% of 1 MB at n = 100 (Fast-HotStuff §I); lower for small n |
-| Safety invariant in this repo | Lock floor (patch #11), vote-before-send (patch #7) | Same invariants preserved (D5) |
-| Resilience (standard mode A) | f < n/3 Byzantine | f < n/3 Byzantine — unchanged |
-| Resilience (optimistic mode B) | n/a | f < n/3 Byzantine for safety; liveness requires > f' responsive (stricter) |
-| Implementation surface | Current `hotstuff_rs` | Vendored extension + proposal payload field + genesis parameter |
+| Certified blocks in consecutive views to commit | 3 (`block_to_commit`, §2.3) | 2 (D1) |
+| Lock | PC of the parent of the newest certified block | Highest PC (D2) |
+| Responsiveness | Yes | Yes — *only because* of the proof-of-highQC (D3) |
+| Forking (orphaning) resistance | No: a Byzantine primary can extend an older ancestor and orphan certified honest blocks (Fast-HotStuff §IV-B, Fig. 4) | Yes: proof-of-highQC forces the primary to extend the highest PC of a quorum |
+| Messages per view (vendored code) | O(n²): `AdvanceView` and timeout votes are broadcast (§2.3) | Same |
+| View change after a failed view | Leader proposes at once on its own highest PC | Leader waits for a quorum of signed NewViews; ≈ 2q Ed25519 checks per replica (D3) |
+| Block / proposal overhead | None beyond the PC | AggQC after a failed view only |
+| Wire format | Current | Signed NewView; optional AggQC in Proposal (breaking) |
+| Safety invariants in this repo | Lock floor (patch #11), vote-before-send (patch #7) | Same invariants (D5) |
+| Resilience (Mode A) | f < n/3 Byzantine, up to f unresponsive | Same |
+| Resilience (Mode B, quorum q) | n/a | Byzantine < 2q − n (larger); unresponsive ≤ n − q (smaller), see §5 |
+| Implementation surface | Current `hotstuff_rs` | Vendored patch: commit, lock, NewView signing, AggQC, quorum parameter |
 
-The latency win in Mode A is one round (one propose-vote cycle). With the
+The latency win is one round (one propose-vote cycle) per commit. With the
 devnet's sub-second views (e.g. 350 ms in `test_four_validator_fault_bound...`,
-1 s default in WAN runs), one round is the difference between a ~3-view commit
-and a ~2-view commit. The exact finality target is gated by 8.5.3; this proposal
-provides the mechanism, not the number.
+1 s default in WAN runs), a block commits one view earlier. The exact finality
+target is gated by 8.5.3; this proposal provides the mechanism, not the number.
 
 ## 5. Threshold tradeoffs
 
-Let n = 3f + 1 total stake, f the Byzantine bound, q the commit quorum.
+Let total power be n, the certificate quorum q, b the Byzantine power and u the
+power of replicas that do not respond (crashed, partitioned, or Byzantine and
+silent).
 
-**Safety floor.** Two conflicting QCs for the same view require at least
-n − q + 1 stake to overlap both quorums; for no honest replica to have
-double-voted, the quorums must be disjoint, so safety requires
-2(n − q) < n − f, i.e. q > (n + f) / 2. With f < n/3 this gives q > 2n/3. Both
-modes above satisfy this.
+**Safety.** Two certificates for conflicting blocks at the same height/view
+overlap in at least 2q − n power; safety holds while every overlap contains an
+honest replica: **b < 2q − n**.
 
-**Liveness floor (standard).** To form a QC under partial synchrony, at least
-q responsive stake is needed after GST. Standard BFT sets q = n − f = 2f + 1 so
-that up to f offline (on top of f Byzantine) still permits progress. This is
-Mode A.
+**Liveness.** After GST a certificate forms only if the responsive honest power
+reaches q: **u ≤ n − q**.
 
-**Liveness cost of a higher quorum (Mode B).** If q = n − f' with f' < f, then
-liveness requires more than f' stake offline-and-Byzantine combined to fail.
-Equivalently, the protocol stops making progress earlier as unavailability
-grows. The benefit is that a single round can certify under optimistic
-conditions (à la Zyzzyva/SBFT), shaving another round when the network is
-healthy and participation is very high.
+With n = 3f + 1 and the standard quorum q = 2f + 1: b < f + 1 and u ≤ f, the
+usual BFT bounds (Mode A).
 
-| Quorum q | Byzantine tolerance (safety) | Offline tolerance (liveness) | Fast-path rounds | Mode |
+| Quorum q (share of n) | Safety: Byzantine power below | Liveness: unresponsive power at most | Commit rounds | Mode |
 |---|---|---|---|---|
-| 2f + 1 (≈67%) | f < n/3 | up to f | 2 | A (default) |
-| 4f + 1 (≈80%, Alpenglow's Votor single-round threshold scaled to n=3f+1) | f < n/3 | up to f − (f'−f) — stricter | 2 (or 1 optimistic) | B |
-| 5f + 1 (≈90%) | f < n/3 | stricter still | 2 (or 1 optimistic) | B |
+| ⌊2n/3⌋ + 1 (≈67%) | ≈ n/3 | ≈ n/3 | 2 | A (default) |
+| 0.80 n | 0.60 n | 0.20 n | 2 | B |
+| 0.90 n | 0.80 n | 0.10 n | 2 | B |
 
-**Recommendation.** Ship Mode A as the default. Do not enable Mode B until
-8.5.3 has measured that the standard fast path's 2-round latency is still
-insufficient for the approved target, and only then with an explicit owner
-decision recorded here. Mode B's availability assumption is incompatible with
-the "fail closed under > f restored validators" decision in 8.5.2 F1 and should
-not be enabled in the same deployment.
+Under Fast-HotStuff a higher quorum **does not reduce the number of rounds**;
+it trades liveness for a larger safety margin. A 1-round optimistic commit
+(Zyzzyva/SBFT, Votor's 80% path) is a different protocol with a different
+fault model and is out of scope of this ADR (§7 Alt 4).
+
+**Recommendation.** Mode A is the default. Mode B is a genesis choice for a
+committee that prefers halting to the risk of more than n/3 Byzantine power;
+it must not be chosen without an owner decision recorded here. Mode B halts
+when more than n − q power is unavailable, which makes the 8.5.2 F1 restore
+policy ("fail closed under > f restored validators") stall earlier;
+`docs/devnet.md` documents that combination.
 
 ## 6. Consequences
 
 ### Positive
 - One fewer round to finality on the happy path with no resilience loss (Mode A).
-- Forking-attack resistance that chained HotStuff currently lacks
-  (Fast-HotStuff §IV-B) — relevant once rewards are tied to block proposal
-  (ADR-0016 / PoCC reward split, vault ADR-0004).
-- A genesis-bound knob to choose an optimistic threshold later without another
-  consensus rewrite.
+- Resistance to the forking (orphaning) attack that chained HotStuff currently
+  lacks — relevant once rewards are tied to block proposal (ADR-0016 / PoCC
+  reward split, vault ADR-0004). This is a liveness/chain-quality gain, not a
+  safety fix.
+- A genesis-bound quorum for committees that want a larger safety margin,
+  without another consensus rewrite.
 
 ### Negative
 - New code in the vendored `lib/hotstuff_rs`. The library is already patched
-  (#1–#17); this adds a non-trivial commit-rule change with its own correctness
-  proofs to maintain on every upstream re-vendor. MIRASET_PATCHES.md grows.
-- View-change verification changes shape (AggQC, 2 authenticators). Existing
-  tests that assert the 3-chain commit rule (`tests/e2e_validator.rs` heartbeat
-  walk, `tests/tcp_cluster.rs` liveness shape) must be rewritten against the
-  new rule.
-- The `tests/tcp_cluster.rs:7-11` liveness note (n = 5 to get four consecutive
-  live leaders) changes meaning: under a 2-chain rule the required run of live
-  leaders is shorter, which may allow n = 4 tests to exercise progress — but
-  also changes what "degraded" scenarios look like. Re-derive the test matrix.
+  (#1–#22); this adds a non-trivial commit/lock-rule change, a new signed
+  message and a proposal field, with correctness arguments to maintain on every
+  upstream re-vendor. MIRASET_PATCHES.md grows.
+- Breaking wire change (signed NewView, AggQC field): all validators of a
+  network must run the same version; existing devnets are re-genesised, as with
+  the network-id change.
+- Existing tests that assert the 3-chain commit rule (`tests/e2e_validator.rs`
+  heartbeat walk, `tests/tcp_cluster.rs` liveness shape) must run under both
+  rules or be rewritten against the selected one.
+- `tests/tcp_cluster.rs:7-11`: under a 2-chain rule three consecutive live
+  leaders suffice, so n = 4 with one validator down can make progress. That
+  changes what "degraded" scenarios look like; re-derive the test matrix.
 
 ### Risks and mitigations
 - **Risk**: A two-chain responsive protocol is correctness-sensitive; the
-  proof-of-highQC is the load-bearing mechanism. A buggy implementation can
-  lose safety (commit conflicting blocks) or liveness (stall on a missing
+  proof-of-highQC and the 1-chain lock are load-bearing. A buggy implementation
+  can lose safety (commit conflicting blocks) or liveness (stall on a missing
   proof).
-  **Mitigation**: implement behind the Fast-HotStuff §VI proofs, not from
-  scratch; add a differential/fault test that runs the 2-chain rule against the
-  3-chain rule on the same delivery schedules and asserts identical
-  `assert_no_conflicting_finality`; require independent review (8.5.2) before
-  any non-devnet activation; keep Mode A default.
+  **Mitigation**: implement from the Fast-HotStuff §V/§VI rules, not from
+  scratch; run the existing fault/partition suites under both commit rules on
+  the same delivery schedules and assert `assert_no_conflicting_finality`; add
+  unit tests for `block_to_commit`/`pc_to_lock`/AggQC verification against the
+  paper's cases, including the forking attack of Fig. 4; require independent
+  review (8.5.2 pattern) before any non-devnet activation; keep Mode A default.
 - **Risk**: The signing guard lock floor (8.3.2 §11) interacts with the new
-  commit rule in ways the existing tests do not cover.
+  lock rule in ways the existing tests do not cover.
   **Mitigation**: D5 makes the invariant explicit; add a test that restores a
   validator below its lock under the 2-chain rule and asserts refusal
   (`BelowLock`) and eventual agreement, mirroring `tests/vote_safety_cluster.rs`
   T3/T4.
-- **Risk**: Mode B enabled by accident in a deployment that also has the 8.5.2
-  F1 "fail closed" restore policy.
-  **Mitigation**: genesis-bound parameter with a `MirasetNode::try_start`
-  refusal on mismatch (same pattern as `consensus_epoch_length`); default is
-  Mode A; document the incompatibility in `docs/devnet.md`.
+- **Risk**: Signing NewView creates a new signature purpose that must not be
+  confusable with phase/timeout votes or the transport attestation.
+  **Mitigation**: dedicated `SignRequest` variant with its own domain/length,
+  golden-bytes test as for patch #14.
+- **Risk**: Mode B chosen by accident, or validators disagree on the rule.
+  **Mitigation**: genesis-bound parameters with `MirasetNode::try_start`
+  refusal on mismatch; validation rejects a quorum below standard; default is
+  Mode A; `docs/devnet.md` documents the F1 interaction.
 - **Risk**: Public/private boundary and PoCC scope (vault
   `product/development/decisions/0001-...`). This is a chain-engineering
   change, not a protocol/economics change; it must not be presented as a PoCC
   or reward change.
   **Mitigation**: scope explicitly limited to the consensus commit rule;
-  reward/accounting sources (`protocol/REWARDS.md`, ADR-0004) are not touched.
+  reward/accounting sources (`protocol/REWARDS.md`, vault ADR-0004) are not
+  touched.
 
 ## 7. Alternatives considered
 
 **Alt 1: Do nothing; keep 3-chain.** Safe, no new code, no new proofs to
-maintain. Cost: the known latency negative in ADR-0003 remains; forking-attack
-exposure remains. Rejected as the proposal's purpose is to close exactly that
-gap, but this remains the fallback if 8.5.2 review or 8.5.3 measurement says the
-gain is not worth the surface.
+maintain. Cost: the known latency negative in ADR-0003 remains; orphaning
+exposure remains. Remains available per network: `consensus_commit_rule =
+three_chain`.
 
-**Alt 2: Port Alpenglow's Votor.** Rejected (§2.1): it is a different consensus
-family, coupled to Solana's substrate, and would void ADR-0003's "verified
-implementation" rationale. Votor's 1-round/2-round idea is captured in spirit by
-Mode B without porting Votor.
+**Alt 2: Port Alpenglow's Votor.** Rejected (§2.1): a different consensus
+family and fault model, coupled to Solana's substrate, and would void
+ADR-0003's "verified implementation" rationale.
 
-**Alt 3: Switch to a two-chain BFT with threshold signatures (e.g., Tendermint
-2/3, DiemBFT variant).** Rejected: another engine swap, same ADR-0003 problem,
-and no better latency than Fast-HotStuff Mode A.
+**Alt 3: Switch engines (Tendermint, a DiemBFT implementation).** Rejected:
+another engine swap, same ADR-0003 problem, and no better latency than the
+2-chain rule inside `hotstuff_rs`.
 
-**Alt 4: Optimistic 1-round commit only (Zyzzyva/SBFT) without a 2-round
-fallback.** Rejected as the sole mechanism: it loses liveness under any
-non-response, which is incompatible with the partial-synchrony / fail-closed
-posture in 8.3.2/8.5.2. Kept as an option under Mode B with the 2-round
-fallback.
+**Alt 4: Optimistic 1-round commit (Zyzzyva/SBFT/Votor-style).** Rejected for
+this ADR: a different protocol and fault model; it loses liveness under any
+non-response without a fallback path. Not provided by Mode B.
 
-## 8. Open questions for the owner
+**Alt 5: HotStuff-2 rule inside `hotstuff_rs`.** Two-chain, linear, no AggQC
+and no wire-format change; after a failed view the leader waits Δ for NewViews
+before proposing. Smaller patch, but not responsive after a leader failure and
+no orphaning resistance. Considered and not chosen (owner decision 2026-12-02).
 
-1. Approve Mode A as the default commit rule, or require 8.5.3 to first
-   establish that the 3-chain latency is actually a problem on the target
-   workload?
-2. Approve the genesis parameter `protocol.fast_path_quorum` (and its
-   binding to the genesis hash, 8.5.2 F2 pattern), or keep the quorum
-   hard-coded to 2f + 1 for now and defer Mode B entirely?
-3. Approve extending the vendored `lib/hotstuff_rs` with this commit rule
-   (expanding MIRASET_PATCHES.md), or require it to live in a wrapper/adapter
-   outside the library? (A wrapper cannot change the commit rule, so this is
-   really "approve the library change vs. do not do the proposal".)
-4. Accept the forking-attack-resistance framing as a safety improvement worth
-   its own justification, or treat it as out of scope and keep the proposal
-   purely about latency?
+**Alt 6: Jolteon / DiemBFT-v4 rule inside `hotstuff_rs`.** Two-chain with
+timeout certificates carrying the highest QC views; production-proven.
+Similar size and wire impact to D3; not chosen in favour of the source this
+ADR already follows.
+
+## 8. Open questions (answered 2026-12-02, see §9)
+
+1. Mode A as default, or 8.5.3 first? — Correct the ADR, then accept; Mode A
+   default.
+2. Genesis parameter for the quorum? — Add `fast_path_quorum` now (D4), Mode B
+   off by default.
+3. Library change vs. wrapper? — Library change (a wrapper cannot change the
+   commit rule); recorded in MIRASET_PATCHES.md.
+4. Forking-attack framing? — Liveness/chain-quality gain, not a safety fix
+   (§2.2, §6).
 
 ## 9. Approval record
 
-Numbered ADR-0004 by owner decision 2026-12-02 (overriding the
-`docs/adr/README.md:40-42` hold on numbering until register recovery). Proposed
-status retained. Becomes Accepted only through the required approval gate; until
-then ADR-0003 (3-chain chained HotStuff) remains authoritative and
-`lib/hotstuff_rs` must not be modified under this ADR.
+- 2026-12-02: numbered ADR-0004 by owner decision (overriding the
+  `docs/adr/README.md` hold on numbering until register recovery).
+- 2026-12-02, owner decisions:
+  1. Correct the ADR, then accept it (status stays Proposed until sign-off of
+     this revision).
+  2. Mechanism: Fast-HotStuff as written (proof-of-highQC / AggQC), not
+     HotStuff-2 or Jolteon (§7 Alt 5, Alt 6).
+  3. Add the genesis-bound `fast_path_quorum` now; Mode A default (D4).
+  4. Phased mode (validator-set updates) unchanged (D6).
+- 2026-12-02, revision 2 corrections: §5 threshold table (a 4f + 1 quorum
+  exceeds n = 3f + 1) and Mode B bounds; D1 commit rule (a QC for B_{v+1}, not
+  B_{v+2}, commits B_v); added the lock-rule change (D2), the signed NewView and
+  wire change (D3), phased-mode scope (D6); forking resistance reframed as
+  liveness; patch range updated to #1–#22.
+- 2026-12-02, independent review of revision 2 (architect agent, read-only):
+  D1 + D2 confirmed safe and §5 bounds confirmed. Findings applied:
+  HIGH — D3 exempts re-proposals and Nudges (would stall validator-set
+  updates); leader wait for NewViews specified (none exists today); "two
+  authenticators" corrected for Ed25519 (≈ 2q checks). MEDIUM — NewView timing
+  and per-view signing cost; O(n²) messages already today (ADR-0003's O(n)
+  does not match the code); AggQC validator set and two-leader views; bps
+  validation independent of the genesis set; safety rests on D1 + D2, D3 is
+  liveness. LOW — second `Certificate::quorum`; TC quorum rationale;
+  `extends_locked_pc_block` depth wording.
+- Pending: owner sign-off of revision 2 → status Accepted; then implementation
+  under a TODO item with independent review before activation.
