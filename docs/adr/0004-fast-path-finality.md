@@ -1,7 +1,10 @@
-# Proposal: Fast-path finality in HotStuff-rs (2-chain commit at supermajority)
+# ADR-0004: Fast-path finality in HotStuff-rs (2-chain commit at supermajority)
 
-**Status**: Proposed. Not a numbered ADR — the engineering register has not been
-recovered (see `docs/adr/README.md:40-42`); no engineering number is assigned.
+**Status**: Proposed (not yet Accepted). Numbered ADR-0004 by owner decision
+2026-12-02, overriding `docs/adr/README.md:40-42` pending register recovery.
+Becomes Accepted only through the required approval gate; until then ADR-0003
+(3-chain chained HotStuff) remains the authoritative consensus decision and
+`lib/hotstuff_rs` must not be modified under this ADR.
 **Date**: 2026-12-02
 **Author**: @daochild (researched with Copilot)
 **Scope**: experimental devnet consensus (ADR-0003 Accepted; ADR-0016 Proposed).
@@ -310,7 +313,8 @@ fallback.
 
 ## 9. Approval record
 
-Empty. Proposed 2026-12-02. Becomes an Accepted engineering decision only
-through the required approval gate; until then ADR-0003 (3-chain chained
-HotStuff) remains the authoritative consensus decision and `hotstuff_rs` must
-not be modified under this proposal.
+Numbered ADR-0004 by owner decision 2026-12-02 (overriding the
+`docs/adr/README.md:40-42` hold on numbering until register recovery). Proposed
+status retained. Becomes Accepted only through the required approval gate; until
+then ADR-0003 (3-chain chained HotStuff) remains authoritative and
+`lib/hotstuff_rs` must not be modified under this ADR.
