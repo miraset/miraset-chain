@@ -36,6 +36,11 @@ Design proposals:
   including the `MIRASET:P2P:v3` prologue.
   Signatures and the Noise handshake bind a network id (chain id, salt, validators, genesis
   state) instead of the numeric chain id.
+- [Fast-path finality in HotStuff-rs](proposal-fast-path-finality.md) (no TODO assigned;
+  relates to 8.5.3 finality targets and 8.5.2 review gate): proposed 2026-12-02. 2-chain
+  commit with proof-of-highQC (Fast-HotStuff, arXiv:2010.11454) at a genesis-bound
+  supermajority; 2-chain vs 3-chain comparison and threshold tradeoffs inside. Not
+  implemented; ADR-0003 (3-chain) remains authoritative until the approval gate.
 
 Do not assign an engineering number until the original register is recovered
 and the next unused number is verified. Do not write synthetic Accepted records
