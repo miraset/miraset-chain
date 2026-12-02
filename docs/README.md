@@ -30,6 +30,8 @@ docs/
 | [Test strategy](stories/miraset-chain-tests.md) | Required fault evidence, not test results |
 | [Contributing](../CONTRIBUTING.md) | Workflow and validation commands |
 | [Security](../SECURITY.md) | Trust boundaries, reporting and controls |
+| [Local devnet](devnet.md) | Experimental 5-validator Docker devnet |
+| [Testnet deployment](testnet-deployment.md) | Draft runbook for 5 real hosts (experimental) |
 
 ## Ownership and maintenance
 

@@ -1,0 +1,44 @@
+# systemd unit for a single MIRASET testnet validator.
+# Place at /etc/systemd/system/miraset-chain.service, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now miraset-chain
+
+[Unit]
+Description=MIRASET Chain validator (testnet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=miraset
+Group=miraset
+WorkingDirectory=/var/lib/miraset
+
+# Disable core dumps and make memory non-dumpable (node also does this itself).
+LimitCORE=0
+
+# Raised socket limit; the node also raises its soft limit at startup.
+LimitNOFILE=65536
+
+# Key and data paths. Adjust node index per host.
+Environment="GENESIS=/etc/miraset/genesis.json"
+Environment="KEY_FILE=/var/lib/miraset-key/node0.key"
+Environment="DATA_DIR=/var/lib/miraset"
+Environment="GUARD=/var/lib/miraset-guard/signing-guard.redb"
+Environment="P2P_ADDR=0.0.0.0:9948"
+Environment="RPC_ADDR=127.0.0.1:8545"
+
+ExecStart=/usr/local/bin/miraset-chain start \
+    --genesis ${GENESIS} \
+    --key-file ${KEY_FILE} \
+    --data-dir ${DATA_DIR} \
+    --signing-guard ${GUARD} \
+    --p2p-addr ${P2P_ADDR} \
+    --rpc-addr ${RPC_ADDR}
+
+Restart=on-failure
+# Do NOT auto-restart after a consensus safety halt, which exits with code 3.
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=multi-user.target

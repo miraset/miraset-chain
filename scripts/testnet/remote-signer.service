@@ -1,0 +1,43 @@
+# systemd unit for a MIRASET validator remote signer process.
+# Run this on a dedicated host that holds the validator key. The validator host
+# then connects with --remote-signer unix:/run/miraset/signer.sock and has no
+# --key-file.
+#
+# Place at /etc/systemd/system/miraset-signer.service, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now miraset-signer
+# The validator host must mount /run/miraset via SSHFS/NFS or a shared volume so
+# both units see the same socket path.
+
+[Unit]
+Description=MIRASET Chain remote signer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=miraset
+Group=miraset
+WorkingDirectory=/var/lib/miraset-signer
+
+LimitCORE=0
+LimitNOFILE=65536
+
+Environment="GENESIS=/etc/miraset/genesis.json"
+Environment="KEY_FILE=/var/lib/miraset-signer/node0.key"
+Environment="GUARD=/var/lib/miraset-signer/signing-guard.redb"
+Environment="SOCKET=/run/miraset/signer.sock"
+
+ExecStartPre=/bin/mkdir -p /run/miraset
+ExecStartPre=/bin/chown miraset:miraset /run/miraset
+ExecStart=/usr/local/bin/miraset-chain signer \
+    --genesis ${GENESIS} \
+    --key-file ${KEY_FILE} \
+    --signing-guard ${GUARD} \
+    --socket ${SOCKET}
+
+Restart=on-failure
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=multi-user.target
