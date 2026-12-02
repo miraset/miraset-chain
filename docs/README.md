@@ -16,6 +16,9 @@ docs/
   business/                 source matrix and PRD
   adr/                      engineering decision register and lifecycle
   stories/                  acceptance/fault-test strategy
+  architecture-research/    proposed HotStuff/PoCC target model, risk
+                            register, flows, open decisions (research
+                            artifact, not a protocol decision)
 ```
 
 | Document | Purpose |
@@ -32,6 +35,7 @@ docs/
 | [Security](../SECURITY.md) | Trust boundaries, reporting and controls |
 | [Local devnet](devnet.md) | Experimental 5-validator Docker devnet |
 | [Testnet deployment](testnet-deployment.md) | Draft runbook for 5 real hosts (experimental) |
+| [Architecture & risk research](architecture-research/README.md) | Proposed HotStuff/PoCC target model, risk register, end-to-end flows, open decisions. Research artifact, not a protocol decision. |
 
 ## Ownership and maintenance
 
