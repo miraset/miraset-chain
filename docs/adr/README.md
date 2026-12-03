@@ -37,6 +37,10 @@ Design proposals:
   including the `MIRASET:P2P:v3` prologue.
   Signatures and the Noise handshake bind a network id (chain id, salt, validators, genesis
   state) instead of the numeric chain id.
+- [Post-quantum signatures](proposal-post-quantum-signatures.md): proposed 2026-12-03.
+  Phase 1 (crypto-agile tagged keys and signatures, hash addresses, `hotstuff_rs` identity)
+  is engineering-only. Phase 2 (hybrid Ed25519 + ML-DSA-65) needs a vault protocol ADR
+  amending 0008. Research: `docs/architecture-research/post-quantum-migration.md`.
 - ADR-0004 ([fast-path finality](0004-fast-path-finality.md)) was numbered by owner
   decision 2026-12-02, overriding the hold above pending register recovery; it
   remains **proposed** (not Accepted) and ADR-0003 stays authoritative.

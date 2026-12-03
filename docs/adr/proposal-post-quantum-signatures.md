@@ -1,0 +1,255 @@
+# Proposal: Crypto-agile signatures and a hybrid post-quantum scheme (Ed25519 + ML-DSA-65)
+
+**Status**: Proposed 2026-12-03. Nothing is approved yet. The decisions for the owner are in §8.
+Not a numbered ADR; see `docs/adr/README.md`. If the owner numbers it, the next free number is
+ADR-0005.
+**Date**: 2026-12-03
+**Author**: @daochild (researched with Claude)
+**Scope**: the signature and key formats of miraset-chain (transactions, receipts, protocol
+keys, HotStuff votes and QCs, transport attestation, key files, remote signer). Transport key
+exchange is treated separately in P7.
+**Relation to protocol ADRs**: vault `protocol/decisions/0008-crypto-suite.md` (Accepted
+2026-06-20) fixes the suite as Ed25519 + BLS12-381 + Blake3. Phase 2 of this proposal (P4–P6)
+**changes that suite** and needs a protocol ADR in the vault that amends 0008. Phase 1 (P1–P3)
+keeps Ed25519 as the only algorithm and changes only engineering formats, so this proposal can
+approve it on its own.
+**Research**: `docs/architecture-research/post-quantum-migration.md` (library survey,
+measurements, sizes, sources). This record does not repeat those figures; it cites them as §R.n.
+**Depends on**: `lib/hotstuff_rs` vendored patches (a new `MIRASET_PATCHES.md` entry for P3);
+the key custody proposal (D1 `SignRequest`, D4 key files); the network binding proposal
+(signatures bind the network id); the 8.5.3 measurement campaign (P6 re-measures).
+
+## 1. Problem
+
+1. **Every signature in the chain can be forged with a quantum computer.** Ed25519 signs
+   transactions, compute receipts, governance and coordinator keys, HotStuff votes, QCs and
+   timeout votes, and the transport attestation (§R.2). A forged QC breaks safety. A forged
+   governance signature takes over the protocol.
+2. **Every account's key is public from day one.** An account *is* its Ed25519 public key
+   (`src/core/types.rs:33-55`, `sender` = `pubkey`). Chains that use a hash of the key as the
+   address hide the key until it is first used; this chain does not. If a cryptographically
+   relevant quantum computer (CRQC) appears, every account is exposed at the same time.
+3. **The formats fix the algorithm in place.** `SignatureBytes([u8; 64])`
+   (`lib/hotstuff_rs/src/types/data_types.rs:167`), `ed25519_dalek::VerifyingKey` as validator
+   identity (261 references in 40 files), 32-byte hex checks in `ProtocolParams`
+   (`src/core/types.rs:843-847`), a 104-byte attestation under a 1 024-byte handshake limit
+   (`src/network/noise.rs:41-44`), and 32-byte key files (`src/keys.rs`). Any algorithm change
+   today means changing every one of these at once and running a hard fork.
+4. **Timing.** NIST's draft IR 8547 proposes deprecating quantum-vulnerable signatures after
+   2030 and disallowing them after 2035. Formats are cheap to change before genesis and
+   expensive after (a hard fork plus migrating every account, §R.6.3).
+
+## 2. Verified facts this proposal relies on
+
+| Fact | Evidence |
+|---|---|
+| ML-DSA (FIPS 204) is final. FN-DSA (FIPS 206) is still a draft. SLH-DSA (FIPS 205) is final but its signatures are 8–17 KB. | §R.3.1 |
+| ML-DSA-65 sizes: public key 1 952 B, signature 3 309 B. The 32-byte seed (FIPS 204 ξ) is enough to rebuild the key pair. | §R.3.1; scratch benchmark §R.4 |
+| On a laptop i7-10870H, verifying an ML-DSA-65 signature takes 65 µs with `libcrux-ml-dsa` 0.0.12 and 104 µs with `ml-dsa` 0.1.2, against 29 µs for Ed25519. Signing takes 220 µs and 797 µs, against 18 µs. | §R.4 |
+| `ml-dsa` (RustCrypto) 0.1.2 has never been independently audited. `libcrux-ml-dsa` is formally verified (hax/F*) but is still at 0.0.x. | §R.3.2 |
+| Both crates had 2026 advisories where verification disagreed with FIPS 204. One (RUSTSEC-2026-0125) affected only the AVX2 code path. | §R.3.2–3.3 |
+| There is no post-quantum aggregate signature that is ready for production. QC size grows linearly with the quorum. | §R.5 (F) |
+| The mempool verifies each item once (`src/mempool/signature_cache.rs`). | code |
+
+## 3. Decision (proposed)
+
+### Phase 1 — crypto-agility, Ed25519 only (pre-genesis requirement)
+
+**P1. Tagged keys and signatures.** Every public key and signature on the wire, in blocks and
+in storage carries an algorithm tag:
+
+```rust
+#[repr(u8)]
+pub enum SigAlg { Ed25519 = 1, Ed25519MlDsa65 = 2 /* reserved: MlDsa65 = 3, MlDsa44 = 4 */ }
+pub struct PublicKey { alg: SigAlg, bytes: Vec<u8> }   // length fixed per alg, checked on decode
+pub struct Signature { alg: SigAlg, bytes: Vec<u8> }   // before any allocation beyond the bound
+```
+
+- Unknown tags are rejected. A wrong length for a tag is rejected before the buffer is
+  allocated (as in `noise.rs` today).
+- Signing bytes bind the algorithm: the domain becomes `domain ‖ network_id ‖ alg ‖ payload`.
+  This prevents an attacker from presenting a signature made under one scheme as a signature
+  under another (no cross-scheme reuse).
+- A `SignatureScheme` trait in `src/crypto/` (and a mirror of it in `hotstuff_rs`) is the only
+  code that calls a cryptography crate. `ed25519_dalek` imports outside it are removed.
+- Canonical encoding in blocks and state is binary. Hex is allowed at the RPC and JSON edge
+  only.
+
+**P2. The address is a hash of the key, not the key.**
+
+- `address = SHA-256("MIRASET:ADDR:v1" ‖ alg ‖ pubkey)`, 32 bytes. `sender` and `recipient`
+  become addresses.
+- The state stores `address → (alg, pubkey)`. The first transaction from an address carries
+  the full public key. Later transactions carry only the signature. Verification looks the key
+  up in state.
+- `RotateKey { new_alg, new_pubkey }` changes the key bound to an address. It must be signed by
+  the current key, and by the new key as proof of possession.
+- The MSR-C `msrc1…` Bech32m encoding (ADR-0008 consequences) wraps the 32-byte address, so it
+  survives key rotation and algorithm changes.
+
+**P3. HotStuff identity and signatures in `hotstuff_rs`** (new vendored patch).
+
+- `ValidatorSet` is keyed by `ValidatorId = H(PublicKey)`. The full `PublicKey` is stored once
+  per validator-set version.
+- `SignatureSet` holds tagged signatures and replaces `Vec<Option<[u8; 64]>>`.
+- `SignRequest` and the `ValidatorSigner` trait (custody D1) carry `SigAlg`. A signer refuses
+  any algorithm it was not configured for.
+- Message-size bounds become constants derived from the largest enabled tag. Affected: votes,
+  QCs, block-sync responses, `PROGRESS_MSG_BUFFER_BYTES`, and `MAX_HANDSHAKE_MESSAGE` (P5).
+
+After Phase 1 the chain still uses only Ed25519. It produces the same signatures as before; only
+their framing changes. Phase 1 is the part that has to land before genesis.
+
+### Phase 2 — hybrid post-quantum signatures (needs a protocol ADR amending 0008)
+
+**P4. The scheme is `Ed25519MlDsa65`, a hybrid.**
+
+- A signature is `ed25519_sig (64) ‖ mldsa65_sig (3 309)`. A public key is
+  `ed25519_pk (32) ‖ mldsa65_pk (1 952)`.
+- Verification accepts only if **both** components verify over the same tagged signing bytes. A
+  bug in the young ML-DSA code then cannot forge on its own, and a quantum attacker who breaks
+  Ed25519 cannot forge on their own either.
+- Both secrets are derived from one 32-byte master seed with HKDF-SHA-256, using the labels
+  `"MIRASET:KEY:ed25519:v1"` and `"MIRASET:KEY:mldsa65:v1"`. The custody rules stay the same: a
+  key file is still a 32-byte secret, mode 0600, `create_new`, and zeroized after use. Only an
+  algorithm tag is added to the file.
+- ML-DSA signs in hedged (randomized) mode. The signing context string is the domain from P1.
+
+**P5. Where Phase 2 applies, in order.**
+
+1. Validator keys: votes, timeout votes, block advertisement, QC.
+2. Transport attestation: `MAX_HANDSHAKE_MESSAGE` goes to 8 KiB. That is still a small bound
+   before authentication.
+3. Governance and coordinator keys in `ProtocolParams`.
+4. Compute receipts: coordinator and worker.
+5. Accounts: new accounts may use `Ed25519MlDsa65`. Existing Ed25519 accounts move with
+   `RotateKey`. The cutoff after which Ed25519-only authorization is refused is an owner decision
+   (§8 Q6).
+
+**P6. Library and verification discipline.**
+
+- Primary implementation: `libcrux-ml-dsa` (formally verified, fastest), with its version pinned
+  exactly.
+- CI differential oracle: RustCrypto `ml-dsa`. Every NIST ACVP vector, every Wycheproof vector
+  and a fuzzing corpus must give the same accept/reject result in both crates. The build fails
+  if they differ.
+- Every validator uses the same backend for verification in consensus. If the primary crate
+  dispatches on CPU features (AVX2 or NEON), consensus verification uses the portable path, or
+  CI proves that the portable and SIMD paths agree on the vectors above (to be checked against
+  the crate's features before implementation).
+- `cargo audit` gates CI. A RustSec advisory against either ML-DSA crate blocks releases until
+  it has been triaged.
+- Fees are charged per byte of signature, so larger post-quantum transactions pay for the
+  storage they use.
+
+**P7. Transport key exchange: deferred, low priority.** Consensus traffic becomes public in
+blocks, so recording it now to decrypt later gains an attacker little. Authentication (P5.2) is
+what matters. When it is needed, the options are a PQNoise hybrid XX (`clatter`) or a
+`libcrux-psq` pre-shared key mixed into the existing `snow` handshake. For RPC behind TLS,
+rustls's hybrid `X25519MLKEM768` group is the option. A separate proposal decides this.
+
+## 4. Consequences
+
+### Positive
+
+- An algorithm change becomes a configuration and protocol-version change, not a format
+  rewrite.
+- A future quantum computer cannot forge QCs, governance actions, or the transactions of
+  accounts that have migrated.
+- Addresses are a fixed 32 bytes whatever the algorithm, and stay stable across key rotation.
+- Key rotation exists, which also closes custody threat K5 for accounts.
+
+### Negative
+
+- Size. Each stored item grows from about 750 B to about 4.45 KB with the hybrid scheme and
+  key registration (about 6×; a receipt carries two signatures). At the measured capacity,
+  disk use goes from 145 GB/day to about 850 GB/day per validator. An idle chain (1 block/s,
+  n = 5) goes from 130 MB/day to about 1.3 GB/day, because every block stores its QC.
+  Committed blocks are never deleted today, so this is permanent growth until a pruning
+  decision is made. A QC grows from 256 B to 13.2 KB at n = 5, and to about 222 KB at
+  n = 100 (§R.4). This makes the pruning and retention decision (performance finding 16) more
+  urgent.
+- CPU. Verification costs about 0.14–0.23 core at 2 200 items/s, and signing a vote takes
+  0.2–0.8 ms. Both are acceptable (§R.4).
+- Two signature stacks to maintain, plus a differential oracle crate in CI.
+- The BLS12-381 aggregation path in ADR-0008 (OD-21, R-A20) has no post-quantum successor. If it
+  is built, it will have to be replaced.
+- Wallets, workers, the coordinator and RPC clients must handle tagged formats and addresses.
+
+### Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| A verification bug in an ML-DSA crate makes validators disagree (fork or halt) | Hybrid AND-verification (P4); differential CI and one uniform backend (P6); pinned versions |
+| Too few vectors for the hybrid construction itself | Its own test vectors are generated from both component vector sets and kept in the repo |
+| The format change slips past genesis | P1–P3 are a release gate before genesis (§8 Q2) |
+| HSM and KMS support for ML-DSA is narrow | The signer abstraction (custody D1) isolates it. AWS KMS has supported ML-DSA since 2025-06. A local-file signer remains the default. |
+| Changing `hotstuff_rs` types widely | One patch, recorded in `MIRASET_PATCHES.md`, with the upstream test suite kept green |
+
+## 5. Alternatives considered
+
+| Alternative | Why not (now) |
+|---|---|
+| Do nothing until a CRQC is imminent | The formats would freeze at genesis. Migrating after launch means a hard fork plus moving every account, and the account keys are already public. |
+| Pure ML-DSA-65, no hybrid | Puts all safety on ML-DSA crates at 0.0.x/0.1.x with recent verification advisories. Can follow later as tag 3 once the libraries mature. |
+| ML-DSA-44 everywhere | NIST category 2. 27 % smaller signatures and faster signing. Suitable for validator vote keys that rotate often, but weaker for long-lived accounts (§8 Q3). |
+| FN-DSA (Falcon) | Signatures about 5× smaller than ML-DSA-65, but FIPS 206 is not final and constant-time signing is hard. Revisit once it is final, as a new tag. |
+| SLH-DSA | 8–17 KB signatures and slow signing. Possible later for a genesis or governance root key only. |
+| BLS12-381 aggregation (ADR-0008) | Not post-quantum. |
+| RustCrypto `ml-dsa` 0.1.2 as the primary implementation | No `unsafe`, no CPU-specific code paths, standard `signature` 3 traits, Wycheproof in its own tests. But it has never been independently audited, and signing averages about 1 ms against about 155 µs for libcrux (§R.4). Owner kept `libcrux-ml-dsa` as primary on 2026-12-03 (§9); `ml-dsa` stays the CI oracle. |
+| `aws-lc-rs` as the primary implementation | Strongest FIPS story, but it is a C toolchain dependency, and ML-DSA stability in 1.19 is unconfirmed. Choose it if FIPS 140-3 becomes a requirement (§8 Q5). |
+
+## 6. Rollout slices (each with a review agent before commit and `scripts/lint.sh` green)
+
+| Slice | Content | Phase | Estimate |
+|---|---|---|---|
+| S1 | `SigAlg`, `PublicKey`, `Signature`, `SignatureScheme`; tagged binary encoding in `src/core`, RPC edge, genesis, `ProtocolParams` | 1 | 2–3 wk |
+| S2 | `hotstuff_rs` patch: `ValidatorId`, tagged `SignatureSet`, `SignRequest` with alg, derived size bounds | 1 | 2–3 wk |
+| S3 | Hash addresses, key registration in state, `RotateKey`, per-byte signature fees | 1 | 1.5–2 wk |
+| S4 | `Ed25519MlDsa65` scheme, HKDF seed split, ACVP, Wycheproof and differential CI | 2 | 1–1.5 wk |
+| S5 | Validators, transport attestation, `ProtocolParams` keys and receipts on the hybrid scheme; key files and remote signer with alg tag | 2 | 1 wk |
+| S6 | Re-run 8.5.3 measurements (throughput, disk, bandwidth at n = 5 and a simulated larger n) | 2 | 1 wk |
+
+Total ≈ 8.5–11.5 engineer-weeks (§R.7). Phase 1 alone ≈ 5.5–8 weeks.
+
+## 7. Tests (when approved)
+
+- Decoding: unknown tag, wrong length per tag, truncated data and oversized data are all
+  rejected before allocation. Round-trip property tests for every tag.
+- Cross-scheme: an Ed25519 signature presented under the hybrid tag fails, and the reverse
+  fails. Changing the alg byte in the signing bytes fails.
+- Hybrid: a valid Ed25519 part with a corrupted ML-DSA part fails, and the reverse fails.
+- Differential: ACVP, Wycheproof and fuzzed inputs give identical results in `libcrux-ml-dsa`
+  and `ml-dsa`.
+- Addresses: the first transaction must carry the key, and later ones must not. `RotateKey`
+  requires both signatures. After rotation, a replay with the old key is refused.
+- Consensus: a 5-validator devnet with hybrid keys commits, and a QC with one corrupted ML-DSA
+  component is rejected by every replica. Restart and recovery work with tagged
+  `SignatureSet`s in storage.
+- Transport: a hybrid attestation passes under the new `MAX_HANDSHAKE_MESSAGE`, and an
+  oversized one is refused unread.
+
+## 8. Decisions for the owner
+
+1. **Q1.** Accept Phase 1 (P1–P3) as an engineering decision now, independent of the vault?
+   *Recommended: yes.*
+2. **Q2.** Make Phase 1 a release gate before genesis? *Recommended: yes.*
+3. **Q3.** Hybrid parameter set: ML-DSA-65 everywhere (recommended), or ML-DSA-44 for validator
+   vote keys?
+4. **Q4.** Raise a vault protocol ADR amending 0008 for Phase 2, and pause the BLS12-381
+   aggregation work (OD-21 / R-A20) until it is decided?
+5. **Q5.** Is FIPS 140-3 validation a requirement? (If so, `aws-lc-rs` replaces `libcrux-ml-dsa`
+   in P6.)
+6. **Q6.** The account cutoff: a height or date after which Ed25519-only authorization is
+   refused, and what happens to accounts that have not migrated (frozen, or a recovery path).
+7. **Q7.** Number this record (ADR-0005) or keep it as a proposal until the register is
+   recovered.
+8. **Q8.** Retention: should validators prune transaction and receipt signatures, and
+   intermediate QCs, from blocks older than a finalized checkpoint (new nodes sync from a
+   snapshot), leaving full history to archive nodes? Today committed blocks are kept forever.
+
+## 9. Approval record
+
+| Date | Decision | By |
+|---|---|---|
+| 2026-12-03 | P6 library: `libcrux-ml-dsa` stays the primary implementation; RustCrypto `ml-dsa` 0.1.2 was considered as primary and declined, and remains the CI differential oracle. The rest of the proposal is still Proposed. | owner (@daochild) |

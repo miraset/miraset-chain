@@ -24,6 +24,7 @@ authoritative vault and repository ADRs at the cited revisions.
 | 02 | [risks.md](risks.md) | Risk register with severity, evidence, mitigations, owners |
 | 03 | [flows.md](flows.md) | End-to-end request / payment / settlement / reward flows |
 | 04 | [open-decisions.md](open-decisions.md) | Unresolved gates that block acceptance or production |
+| 05 | [post-quantum-migration.md](post-quantum-migration.md) | PQ signature libraries in Rust, measurements, migration cost |
 
 ## Source map (consulted for this pack)
 
