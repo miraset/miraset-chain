@@ -138,6 +138,7 @@ from the same file. All hex is lowercase.
 | `validators[].pubkey` | validator Ed25519 public key, 64 hex characters (`miraset-chain pubkey --key-file`) |
 | `accounts[].address` | account address, 64 hex characters: the SHA-256 hash of the account's hybrid public key (`address` field of `miraset-chain address --key-file`), not the key |
 | `protocol.coordinators`, `protocol.governance` | hybrid public keys, 3 970 hex characters each (`pubkey` field of `miraset-chain address --key-file`); never a validator key, nor one whose Ed25519 half is a validator key |
+| `protocol.fee_base`, `protocol.fee_per_byte` | protocol minimum fee: a transaction pays at least `fee_base + fee_per_byte × its encoded size`; validators enforce it. Values come from economics; 0 leaves fees unpriced |
 
 Since 2026-12-05 accounts and authorities use hybrid Ed25519 + ML-DSA-65 keys; see
 [`rpc-v1.md`](rpc-v1.md#accounts-and-signatures). The node checks the file when it starts and

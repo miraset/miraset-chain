@@ -93,8 +93,8 @@ impl BlockExecution {
             .or_else(|| MirasetApp::read_public_key(tree, address))
     }
 
-    /// `tx`'s sender after paying for it: signature (unless already verified), nonce, funds. A
-    /// transaction without a key needs its sender's key registered by now, whatever the
+    /// `tx`'s sender after paying for it: protocol minimum fee, signature (unless already
+    /// verified), nonce, funds. A transaction without a key needs its sender's key registered by now, whatever the
     /// pre-pass found, so validators and the leader apply one rule.
     fn charged_sender<K: KVStore>(
         &self,
@@ -104,6 +104,9 @@ impl BlockExecution {
     ) -> Option<AccountState> {
         let registered = self.registered_key(tree, &tx.sender);
         if tx.pubkey.is_empty() && registered.is_none() {
+            return None;
+        }
+        if !tx.pays_protocol_fee(&self.params) {
             return None;
         }
         if self.signatures.needs_check(tx, self.network) {

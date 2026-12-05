@@ -93,6 +93,18 @@ pub fn check_transaction(
         .map_err(AdmissionError::Invalid)
 }
 
+/// Refuse a transaction that pays less than the protocol minimum fee for its size; every
+/// validator refuses it too (`ProtocolParams::min_fee`).
+pub fn check_protocol_fee(tx: &Transaction, params: &ProtocolParams) -> Result<(), AdmissionError> {
+    if tx.pays_protocol_fee(params) {
+        Ok(())
+    } else {
+        Err(AdmissionError::Invalid(
+            "fee below the protocol minimum for its size",
+        ))
+    }
+}
+
 /// Check a transaction to a system recipient against who may send it (TODO 8.5.1), so a
 /// stranger's slash or epoch close is refused here instead of failing in every block until it
 /// is evicted. Mirrors the execution rules; ordinary transfers pass unchanged.

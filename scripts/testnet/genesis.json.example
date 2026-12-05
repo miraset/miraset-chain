@@ -44,6 +44,8 @@
     "price_per_token": 1,
     "epoch_reward_budget": 1000000000,
     "epoch_seconds": 3600,
-    "consensus_epoch_length": 1
+    "consensus_epoch_length": 1,
+    "fee_base": 0,
+    "fee_per_byte": 0
   }
 }

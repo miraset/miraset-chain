@@ -220,8 +220,18 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
         .map(|i| workload::derive_key(config.run_id, "sender", i))
         .collect();
     let senders: Vec<String> = sender_keys.iter().map(workload::address).collect();
-    // Every transaction and receipt is signed for the observer node's network (TX:SIGN:v3).
+    // Every transaction and receipt is signed for the observer node's network (TX:SIGN:v4).
     let network = driver::network_id(&client, &observer_url).await?;
+    let params = driver::protocol_params(&client, &observer_url).await?;
+    if !workload::fee_covers(&params) {
+        return Err(LoadError::Funding(driver::FundingError::Setup(format!(
+            "the chain's protocol minimum fee (fee_base {}, fee_per_byte {}) exceeds the \
+             loadgen's fixed fee {}; loadgen supports unpriced devnets only",
+            params.fee_base,
+            params.fee_per_byte,
+            workload::TRANSFER_FEE
+        ))));
+    }
     tracing::info!(run_id = %format!("{:016x}", config.run_id), senders = senders.len(), "funding senders");
     driver::fund(
         &client,

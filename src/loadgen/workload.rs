@@ -4,13 +4,24 @@
 //! Every derived key here comes from a random run ID and is used only for one load run on a
 //! devnet; none of them is a validator, faucet or coordinator key.
 
-use crate::core::types::{ComputeReceipt, NetworkId, Transaction};
+use crate::core::types::{ComputeReceipt, NetworkId, ProtocolParams, Transaction};
 use crate::crypto::PqSigningKey;
 use sha2::{Digest, Sha256};
 
-/// Fee on every generated transfer (the devnet has no minimum fee; a constant keeps ordering
-/// by sender and nonce, as in `Mempool::insert_tx`).
+/// Fee on every generated transfer and system call (a constant keeps ordering by sender and
+/// nonce, as in `Mempool::insert_tx`). Devnets leave the protocol minimum fee at zero; a chain
+/// that prices bytes above this is refused at start (`fee_covers`).
 pub const TRANSFER_FEE: u64 = 10;
+/// Upper bound on the encoded size of any transaction the loadgen signs (a key-carrying
+/// worker registration is the largest, about 5.5 KB).
+const MAX_GENERATED_TX_BYTES: usize = 8 * 1024;
+
+/// Whether `TRANSFER_FEE` pays the protocol minimum fee of every transaction the loadgen signs.
+pub fn fee_covers(params: &ProtocolParams) -> bool {
+    params
+        .min_fee(MAX_GENERATED_TX_BYTES)
+        .is_some_and(|min| min <= TRANSFER_FEE)
+}
 pub const TRANSFER_AMOUNT: u64 = 1;
 /// Output tokens per receipt; the client pays `RECEIPT_TOKENS × price_per_token` (TODO 8.5.1).
 pub const RECEIPT_TOKENS: u64 = 5;
@@ -89,6 +100,27 @@ pub fn signed_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fixed_fee_covers_only_chains_that_price_below_it() {
+        assert!(fee_covers(&ProtocolParams::default()));
+        let cheap = ProtocolParams {
+            fee_base: TRANSFER_FEE,
+            ..ProtocolParams::default()
+        };
+        assert!(fee_covers(&cheap));
+        let priced = ProtocolParams {
+            fee_per_byte: 1,
+            ..ProtocolParams::default()
+        };
+        assert!(!fee_covers(&priced));
+        // A real transfer and a key-carrying registration fit the size bound.
+        let key = derive_key(1, "sender", 0);
+        let mut tx = Transaction::new(address(&key), 0, "bob", 1, TRANSFER_FEE);
+        tx.payload = vec![0; 512];
+        tx.sign_with(&key, NetworkId::from_bytes([1; 32]), true);
+        assert!(tx.encoded_len().unwrap() < MAX_GENERATED_TX_BYTES);
+    }
 
     #[test]
     fn test_derived_keys_depend_on_run_role_and_index() {

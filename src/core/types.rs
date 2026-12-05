@@ -319,6 +319,27 @@ impl Transaction {
         })
     }
 
+    /// Size of this transaction's canonical encoding, signature and any key included: the
+    /// size the protocol minimum fee is charged for (`ProtocolParams::min_fee`). `None` when it
+    /// has no canonical encoding.
+    #[must_use]
+    pub fn encoded_len(&self) -> Option<usize> {
+        self.to_canonical_bytes().ok().map(|bytes| bytes.len())
+    }
+
+    /// Whether this transaction pays at least the protocol minimum fee for its size.
+    #[must_use]
+    pub fn pays_protocol_fee(&self, params: &ProtocolParams) -> bool {
+        if params.fee_base == 0 && params.fee_per_byte == 0 {
+            // Unpriced: no need to encode (a transaction without a canonical encoding fails
+            // its signature check anyway).
+            return true;
+        }
+        self.encoded_len()
+            .and_then(|len| params.min_fee(len))
+            .is_some_and(|min| self.fee >= min)
+    }
+
     /// Domain-separated cryptographic commitment hash for this transaction.
     pub fn commitment_hash(&self) -> Result<[u8; 32], &'static str> {
         let canonical = self.to_canonical_bytes()?;
@@ -755,6 +776,16 @@ pub struct ProtocolParams {
     /// (TODO 8.5.2 F2). Fixed at genesis so validators of one chain cannot disagree on it.
     #[serde(default = "default_consensus_epoch_length")]
     pub consensus_epoch_length: u32,
+    /// Fixed part of the protocol minimum fee of a transaction (owner decision 2026-12-05,
+    /// option B): a transaction must pay at least `fee_base + fee_per_byte × its encoded size`
+    /// (`Transaction::encoded_len`). Validators enforce it, so it is the same on every node; a
+    /// node may still ask more (`mempool` `min_fee`). Zero unless economics sets it.
+    #[serde(default)]
+    pub fee_base: u64,
+    /// Per-byte part of the protocol minimum fee: a hybrid signature makes a transaction
+    /// several KB, and fees scale with the bytes validators store (vault ADR-0018).
+    #[serde(default)]
+    pub fee_per_byte: u64,
 }
 
 fn default_consensus_epoch_length() -> u32 {
@@ -782,6 +813,8 @@ impl Default for ProtocolParams {
             epoch_reward_budget: default_epoch_reward_budget(),
             epoch_seconds: default_epoch_seconds(),
             consensus_epoch_length: default_consensus_epoch_length(),
+            fee_base: 0,
+            fee_per_byte: 0,
         }
     }
 }
@@ -848,6 +881,16 @@ impl ProtocolParams {
         key_with_address(&self.governance, address).is_some()
     }
 
+    /// The protocol minimum fee of a transaction `encoded_len` bytes long; `None` past `u64`
+    /// (`validate` keeps it within range for any transaction a block can hold).
+    #[must_use]
+    pub fn min_fee(&self, encoded_len: usize) -> Option<u64> {
+        let bytes = u64::try_from(encoded_len).ok()?;
+        self.fee_per_byte
+            .checked_mul(bytes)?
+            .checked_add(self.fee_base)
+    }
+
     /// Keys are hybrid public keys (`crate::crypto`, lowercase hex), unique within and across the
     /// two lists (one key, one role); the price and the epoch budget are positive, and the
     /// budget is small enough that rolled-over budgets cannot overflow for an implausible number
@@ -868,6 +911,12 @@ impl ProtocolParams {
             return Err(format!(
                 "epoch_reward_budget must be in 1..={MAX_EPOCH_REWARD_BUDGET}"
             ));
+        }
+        if self
+            .min_fee(crate::app::chain_app::MAX_BLOCK_BYTES)
+            .is_none()
+        {
+            return Err("fee_base + fee_per_byte × MAX_BLOCK_BYTES must fit in u64".into());
         }
         let mut seen = std::collections::BTreeSet::new();
         for (role, keys) in [
@@ -1376,6 +1425,65 @@ mod tests {
 
     fn key(seed: u8) -> PqSigningKey {
         PqSigningKey::from_seed(&[seed; 32])
+    }
+
+    #[test]
+    fn test_protocol_min_fee_scales_with_the_encoded_size() {
+        let params = ProtocolParams {
+            fee_base: 10,
+            fee_per_byte: 3,
+            ..ProtocolParams::default()
+        };
+        assert_eq!(params.min_fee(0), Some(10));
+        assert_eq!(params.min_fee(100), Some(310));
+        assert_eq!(ProtocolParams::default().min_fee(5_000), Some(0));
+
+        let key = crate::crypto::PqSigningKey::from_seed(&[51u8; 32]);
+        let network = NetworkId::from_bytes([0x51; 32]);
+        let mut with_key = Transaction::new(key.address(), 0, "bob", 1, 0);
+        with_key.sign_with(&key, network, true);
+        let mut keyless = with_key.clone();
+        keyless.sign_with(&key, network, false);
+        let (long, short) = (
+            with_key.encoded_len().unwrap(),
+            keyless.encoded_len().unwrap(),
+        );
+        assert_eq!(long - short, crate::crypto::PUBLIC_KEY_BYTES);
+
+        // Paying exactly the minimum passes, one less does not; the key costs its bytes.
+        with_key.fee = params.min_fee(long).unwrap();
+        assert!(with_key.pays_protocol_fee(&params));
+        with_key.fee -= 1;
+        assert!(!with_key.pays_protocol_fee(&params));
+        keyless.fee = params.min_fee(short).unwrap();
+        assert!(keyless.pays_protocol_fee(&params));
+    }
+
+    #[test]
+    fn test_params_stored_before_fees_existed_load_with_zero_fees() {
+        let mut old = serde_json::to_value(ProtocolParams::default()).unwrap();
+        let map = old.as_object_mut().unwrap();
+        map.remove("fee_base");
+        map.remove("fee_per_byte");
+        let bytes = serde_json::to_vec(&old).unwrap();
+        let params = ProtocolParams::from_stored(Some(&bytes)).unwrap();
+        assert_eq!((params.fee_base, params.fee_per_byte), (0, 0));
+    }
+
+    #[test]
+    fn test_params_refuse_fees_that_overflow_for_a_full_block() {
+        let overflowing = ProtocolParams {
+            fee_per_byte: u64::MAX / 2,
+            ..ProtocolParams::default()
+        };
+        assert!(overflowing.validate().unwrap_err().contains("fit in u64"));
+        let base_overflow = ProtocolParams {
+            fee_base: u64::MAX,
+            fee_per_byte: 1,
+            ..ProtocolParams::default()
+        };
+        assert!(base_overflow.validate().is_err());
+        assert_eq!(ProtocolParams::default().validate(), Ok(()));
     }
 
     #[test]

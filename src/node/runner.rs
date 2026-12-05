@@ -649,6 +649,8 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 .last_pending_nonce(&tx.sender)
                 .and_then(|last| last.checked_add(1))
                 .map_or(committed.nonce, |next| next.max(committed.nonce));
+            let params = self.protocol_params();
+            admission::check_protocol_fee(&tx, &params)?;
             let min_fee = self.mempool.limits().min_fee;
             let registered = self.registered_key(&tx.sender);
             admission::check_transaction(
@@ -659,11 +661,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 self.network_id,
                 registered.as_ref(),
             )?;
-            admission::check_system_transaction(
-                &tx,
-                &self.protocol_params(),
-                self.epoch_may_close(),
-            )?;
+            admission::check_system_transaction(&tx, &params, self.epoch_may_close())?;
             let (sender, nonce) = (tx.sender.clone(), tx.nonce);
             let digest = tx.canonical_digest(self.network_id);
             self.mempool.insert_tx(tx)?;
