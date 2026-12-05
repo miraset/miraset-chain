@@ -3,6 +3,7 @@ pub mod block_contents;
 pub mod config;
 pub mod genesis;
 pub mod runner;
+pub mod witness_pruning;
 
 pub use admission::AdmissionError;
 pub use block_contents::BlockContents;
