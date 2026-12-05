@@ -1,7 +1,8 @@
 # Proposal: Crypto-agile signatures and a hybrid post-quantum scheme (Ed25519 + ML-DSA-65)
 
-**Status**: Proposed 2026-12-03. Partly approved and implemented for the app layer (§9, §10); the
-rest is still Proposed. The decisions for the owner are in §8.
+**Status**: Proposed 2026-12-03. App layer approved and implemented (§9, §10); protocol decision
+Accepted as vault ADR-0018 on 2026-12-05, which also fixes the validator plan (hybrid before
+production, no BLS12-381) and SHA-256. Per-byte fees and pruning (P7, §8) are still open.
 Not a numbered ADR; see `docs/adr/README.md`. If the owner numbers it, the next free number is
 ADR-0005.
 **Date**: 2026-12-03
@@ -256,6 +257,7 @@ Total ≈ 8.5–11.5 engineer-weeks (§R.7). Phase 1 alone ≈ 5.5–8 weeks.
 |---|---|---|
 | 2026-12-03 | P6 library: `libcrux-ml-dsa` stays the primary implementation; RustCrypto `ml-dsa` 0.1.2 was considered as primary and declined, and remains the CI differential oracle. The rest of the proposal is still Proposed. | owner (@daochild) |
 | 2026-12-05 | Implement on branch `feat/pq-app-signatures`, **consensus unchanged** (HotStuff votes, QCs, validator keys and the transport attestation stay Ed25519; P3, P5.1 and P5.2 are out of scope). Scope: the whole app layer, i.e. transactions, compute receipts (coordinator and worker), and governance and coordinator keys in `ProtocolParams` (P5.3–P5.5). Hybrid only: no plain Ed25519 accounts (Q6 is moot before mainnet; devnet and testnet keys are regenerated). Public keys are registered once in state; the address is a hash of the key (P2). `RotateKey` is deferred, because with address = H(key) a rotation needs a mutable binding, which is not needed before mainnet. Parameter set ML-DSA-65 (Q3). The vault ADR amending 0008 (Q4) is still to be written. | owner (@daochild) |
+| 2026-12-05 | Vault ADR-0018 (hybrid post-quantum signatures) **Accepted**, amending ADR-0008. MSR-C payload becomes `class ‖ address (32)`; no production MSR-C was issued, so no conversion table. Hash function and validator plan delegated by the owner ("the better and more quantum-resistant option"): SHA-256 stays (Blake3 gives no extra quantum margin); validators move to the same hybrid scheme **before any production use** (P1, P3, P5.1, P5.2 become a release gate) and BLS12-381 aggregation is dropped in favour of signature-set QCs. Per-byte fees and pruning (P7): deferred to the next step. | owner (@daochild); hash and validator choices delegated |
 
 ## 10. Implementation (2026-12-05, branch `feat/pq-app-signatures`)
 
@@ -311,8 +313,10 @@ Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (sc
 - ACVP and Wycheproof vectors and fuzzing in CI (P6): only the pinned known-answer test and the
   differential tests exist.
 - Re-run of the 8.5.3 measurements (S6).
-- Vault protocol ADR amending 0008 (Q4): drafted as vault ADR-0018 (Proposed). It also has to
-  settle the MSR-C payload, which accepted ADR-0017 defines as `class ‖ Ed25519 key (32)`.
+- Vault protocol ADR amending 0008 (Q4): vault ADR-0018, Accepted 2026-12-05. It settles the
+  MSR-C payload as `class ‖ address (32)` (ADR-0017 had `class ‖ Ed25519 key (32)`).
+- Validator signatures (P1, P3, P5.1, P5.2): release gate before production use (ADR-0018 item 5).
+- Per-byte signature fees and pruning (P7): the next decision.
 - Review findings left at LOW: `ProtocolParams` re-parses its listed keys on every lookup, and
   receipt signatures are verified serially without a cache.
 

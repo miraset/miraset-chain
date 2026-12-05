@@ -16,8 +16,8 @@
 > **Застаріло з 2026-12-05:** прикладний рівень перейшов на гібридні підписи Ed25519 +
 > ML-DSA-65 (`proposal-post-quantum-signatures.md` §10). Ключі issuer у `ProtocolParams` тепер
 > гібридні, підпис — `MIRASET:TX:SIGN:v4`, адреса рахунку = SHA-256 хеш ключа. Формат MSR-C
-> (`class ‖ 32B Ed25519`, ADR-0017) не відповідає новим адресам; vault ADR-0018 (Proposed)
-> пропонує `class ‖ 32B address`. Посилання на Ed25519 і `v3` нижче треба переглянути перед
+> (`class ‖ 32B Ed25519`, ADR-0017) не відповідає новим адресам; vault ADR-0018 (Accepted 2026-12-05)
+> замінює його на `class ‖ 32B address`. Посилання на Ed25519 і `v3` нижче треба переглянути перед
 > реалізацією.
 
 ## 1. Контекст і проблема
@@ -111,7 +111,7 @@ audit/receipt-якорення (аналогічно `ComputeReceipt::commitment
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreditGrantAction {
     /// MSR-C client address, Bech32m HRP `msrc`, class 0x01 + 32B Ed25519 (ADR-0017; vault
-    /// ADR-0018, Proposed, would make it class 0x01 + 32B address hash).
+    /// ADR-0018, Accepted 2026-12-05: class 0x01 + 32B address hash).
     pub client_address: String,
     /// Inference credits (1 credit = 1000 T1-equiv output-token units, ADR-0017).
     pub amount: u64,

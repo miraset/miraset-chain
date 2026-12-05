@@ -48,7 +48,7 @@
 | Тема | Рішення |
 |------|---------|
 | **Де живе код** | Off-chain **Payment Service** (modular monolith ок: модулі Order, Verifier/Webhook, Credits). |
-| **MSR-C** | Bech32m HRP `msrc`, class `0x01` + Ed25519 pubkey 32B (**ADR-0017**). Відхиляти `msrw`/`msrv`/`msrg` для customer grant. |
+| **MSR-C** | Bech32m HRP `msrc`, class `0x01` + 32B адреса = `SHA-256("MIRASET:ADDR:v1" ‖ гібридний pubkey Ed25519 + ML-DSA-65)` (**ADR-0017**, payload змінено **ADR-0018**, 2026-12-05). Відхиляти `msrw`/`msrv`/`msrg` для customer grant. |
 | **Одиниця** | `credit_amount` у ledger; 1 credit = 1000 output units **лише для metering/debit**, не як «видача токена». |
 | **Схема** | `orders`, `payments`, `credit_ledger`, `webhook_events`, `entitlement_grants`, `domain_outbox`, `audit_log` (реф. `PAYMENTS_AIFINPAY.md` §3, §5.1). |
 | **Order kinds** | v1: `credits_topup`; `subscription` — stub hooks, без recurring charge. |
@@ -77,7 +77,7 @@ verify HMAC → insert webhook (received) → 200 → process in worker:
 Control plane **не** читає AiFinPay. Після grant — outbox (HTTP callback / internal bus — узгодити з існуючим стеком). Мінімум: REST `GET /v1/clients/{msrc}/credits` для polling до появи bus.
 
 **5. MSR-C без wallet**  
-Web-only: при реєстрації Payment/Credits модуль створює custodial keypair → `msrc1…` і зберігає прив’язку `user_id ↔ client_address` (key custody — окремий security ticket; тут лише API + DB).
+Web-only: при реєстрації Payment/Credits модуль створює custodial гібридний ключ (32-байтний seed, ADR-0018) → адреса → `msrc1…` і зберігає прив’язку `user_id ↔ client_address` (key custody — окремий security ticket; тут лише API + DB).
 
 **6. Reconciliation**  
 AiFinPay ретраїть доставку лише 5 разів за ~5 хв (1s/4s/16s/64s/256s), потім подію відкидає. Тому job кожні ≤15 хв: `GET /v1/merchants/:id/receipts` без ledger row → перевірити JWT і доначислити; ledger без receipt → alert + DLQ replay runbook.
@@ -129,7 +129,7 @@ AiFinPay ретраїть доставку лише 5 разів за ~5 хв (1
 
 ### Dependencies
 
-* ADR-0017 (MSR-C), ADR-0014 (PSP)
+* ADR-0017 (MSR-C), ADR-0018 (гібридні підписи, payload MSR-C), ADR-0014 (PSP)
 * Схема БД (якщо ще немає — перший під-таск «payment schema migration»)
 * Тестовий мерчант AiFinPay (`POST /v1/merchants`, `network_mode: "test"` — незмінний; для прод окремий live-мерчант) + webhook secret `whsec_…` + capability record (мінімум один verified rail)
 
