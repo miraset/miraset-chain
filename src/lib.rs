@@ -1,6 +1,7 @@
 pub mod app;
 pub mod consensus;
 pub mod core;
+pub mod crypto;
 pub mod devnet;
 pub mod keys;
 pub mod loadgen;
