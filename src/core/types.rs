@@ -52,10 +52,12 @@ pub struct Transaction {
     pub amount: u64,
     pub fee: u64,
     pub payload: Vec<u8>,
-    /// Hex-encoded Ed25519 public key of the sender. Must equal `sender`.
+    /// The sender's hybrid public key (lowercase hex, `crate::crypto`), or empty. When set, its
+    /// address must equal `sender`; the first applied transaction that carries it registers it.
+    /// Empty: the signature is checked against the sender's registered key.
     #[serde(default)]
     pub pubkey: String,
-    /// Hex-encoded Ed25519 signature over `canonical_sign_bytes()`.
+    /// Hybrid Ed25519 + ML-DSA-65 signature (lowercase hex) over `canonical_sign_bytes()`.
     #[serde(default)]
     pub signature: String,
 }
@@ -239,7 +241,7 @@ impl Transaction {
 
     /// Canonical message bytes for cryptographic signature verification: domain, then the
     /// network id, so a transaction signed for one network never verifies on another that
-    /// shares keys, state and nonces (TX:SIGN:v3).
+    /// shares keys, state and nonces (TX:SIGN:v4).
     pub fn canonical_sign_bytes(&self, network: NetworkId) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(DOMAIN_TX_SIGN_V4);

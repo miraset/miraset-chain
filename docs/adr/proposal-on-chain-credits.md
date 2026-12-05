@@ -3,15 +3,22 @@
 **Status:** Proposed (engineering proposal in the repo ADR `proposal-*` series).
 **Date:** 2026-12-02
 **Author:** generated from repo + vault source review
-**Protocol ADR candidate:** vault `protocol/decisions/0018-on-chain-credits.md` (to be created on acceptance)
+**Protocol ADR candidate:** vault `protocol/decisions/NNNN-on-chain-credits.md`, next free number when created (0018 went to the post-quantum signatures ADR on 2026-12-05)
 **Does NOT supersede:** ADR-0014 (AiFinPay PSP), ADR-0017 (inference credits on MSR-C), ADR-0013 (Sui settlement), ADR-0008 (crypto suite).
 **Touches open gates:** OD-03, OD-04, OD-13, OD-15 (`docs/architecture-research/open-decisions.md`); ADR-0017 revisit trigger «on-chain representation of credit balances».
 
 > **Не прийнято.** Цей документ — пропозиція для рев’ю та гейту. Жоден
 > прийнятий ADR не змінюється тут мовчки. Реалізація можлив лише після
-> прийняття протокольного ADR-0018 і гейту ARCHITECTURE (Architecture Gate:
+> прийняття протокольного ADR (on-chain credits) і гейту ARCHITECTURE (Architecture Gate:
 > pending, `ARCHITECTURE.md:248`). Усі числові параметри — proposals, не
 > затверджена економіка (AGENTS.md: заборонено вигадувати економічні параметри).
+>
+> **Застаріло з 2026-12-05:** прикладний рівень перейшов на гібридні підписи Ed25519 +
+> ML-DSA-65 (`proposal-post-quantum-signatures.md` §10). Ключі issuer у `ProtocolParams` тепер
+> гібридні, підпис — `MIRASET:TX:SIGN:v4`, адреса рахунку = SHA-256 хеш ключа. Формат MSR-C
+> (`class ‖ 32B Ed25519`, ADR-0017) не відповідає новим адресам; vault ADR-0018 (Proposed)
+> пропонує `class ‖ 32B address`. Посилання на Ed25519 і `v3` нижче треба переглянути перед
+> реалізацією.
 
 ## 1. Контекст і проблема
 
@@ -72,7 +79,7 @@ MIR-грошовий поток (receipt settlement) залишається не
 
 ```rust
 /// Trusted payment-proxy service keys (hex) allowed to mint inference credits
-/// on verified AiFinPay payments (PROPOSED ADR-0018). Genesis-fixed.
+/// on verified AiFinPay payments (PROPOSED protocol ADR, on-chain credits). Genesis-fixed.
 #[serde(default)]
 pub credit_issuers: Vec<String>,
 ```
@@ -91,19 +98,20 @@ pub const DOMAIN_CREDIT_GRANT_SIGN_V1: &[u8] = b"MIRASET:CREDIT:GRANT:SIGN:v1";
 pub const DOMAIN_CREDIT_GRANT_COMMIT_V1: &[u8] = b"MIRASET:CREDIT:GRANT:COMMIT:v1";
 ```
 
-Issuer підписує tx під стандартним `MIRASET:TX:SIGN:v3` (chain-ідентичність).
+Issuer підписує tx під стандартним `MIRASET:TX:SIGN:v4` (chain-ідентичність).
 `CreditGrantAction` окремо комітиться під `MIRASET:CREDIT:GRANT:COMMIT:v1` для
 audit/receipt-якорення (аналогічно `ComputeReceipt::commitment_hash`).
 
 ### 3.3 Action і tx-конструктор
 
 ```rust
-/// Payload of a `system:credit_mint` tx (PROPOSED ADR-0018): the issuer mints
+/// Payload of a `system:credit_mint` tx (PROPOSED protocol ADR, on-chain credits): the issuer mints
 /// `amount` non-transferable inference credits on `client_address` (MSR-C),
 /// idempotent per AiFinPay `receipt_id`. MIR is NOT moved (tx.amount == 0).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreditGrantAction {
-    /// MSR-C client address, Bech32m HRP `msrc`, class 0x01 + 32B Ed25519.
+    /// MSR-C client address, Bech32m HRP `msrc`, class 0x01 + 32B Ed25519 (ADR-0017; vault
+    /// ADR-0018, Proposed, would make it class 0x01 + 32B address hash).
     pub client_address: String,
     /// Inference credits (1 credit = 1000 T1-equiv output-token units, ADR-0017).
     pub amount: u64,
@@ -146,7 +154,7 @@ checked-арифметика (R04, `ARCHITECTURE.md:26`):
    `is_system_call`, `execution.rs:586-592`);
 2. sender ∈ `ProtocolParams.credit_issuers` (`is_credit_issuer`, новий метод у
    стилі `is_coordinator`, `types.rs:791-796`);
-3. tx-підпис дійсний (network-bound `MIRASET:TX:SIGN:v3`, `verify_signature`);
+3. tx-підпис дійсний (network-bound `MIRASET:TX:SIGN:v4`, `verify_signature`);
 4. `tx.amount == 0` (кредити — не MIR-рух);
 5. `client_address` валідний MSR-C: Bech32m decode, HRP `msrc`, class byte
    `0x01`, 32B Ed25519 pubkey + `VerifyingKey::from_bytes` (ADR-0008); lowercase
@@ -262,7 +270,7 @@ testnet), ціна фіксована в AiFinPay order.
 
 ## 7. Open items / гейти (не припускати розв’язаними)
 
-- **ADR-0018** має пройти Proposed→Accepted у vault `protocol/decisions/`; не
+- **Протокольний ADR on-chain credits** має пройти Proposed→Accepted у vault `protocol/decisions/`; не
   редагувати ADR-0014/0017 (supersede-only, `decisions/README.md:17,50`).
 - **OD-01:** ADR-0016 (HotStuff) ще Proposed; on-chain creditor живе на тій
   chain, що стане канонічною після OD-01. Пропозиція написана проти HotStuff-шляху

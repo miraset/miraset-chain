@@ -92,25 +92,34 @@ environment if possible. The resulting files are distributed to hosts in §4.
 
 ### 3.1 Generate keys
 
-If you use the Docker image for genesis tooling:
+The simplest path is `devnet-init`, which writes every key and a matching `genesis.json` in one
+step (no-op if a genesis file already exists). With `--keys-dir` each key gets its own
+directory, so each host or container mounts only its own:
 
 ```bash
-mkdir -p testnet-keys
-docker run --rm -it \
-  -v "$(pwd)/testnet-keys:/keys" \
+mkdir -p testnet-keys testnet-config
+docker run --rm \
+  -v "$(pwd)/testnet-keys:/keys" -v "$(pwd)/testnet-config:/config" \
   miraset-chain:testnet \
-  keygen --out-dir /keys --validators 5 --faucet --coordinator --governance
+  devnet-init --out /config --keys-dir /keys --validators 5 --chain-id 100001 \
+    --p2p-addr-template 'node{i}.example.com:9948'
 ```
 
 Or use a local build with the same flags. You should now have:
 
 ```text
 testnet-keys/
-  node0.key    node1.key  node2.key  node3.key  node4.key
-  faucet.key
-  coordinator.key
-  governance.key
+  node0/node0.key ... node4/node4.key    validator keys (Ed25519)
+  faucet/faucet.key                      account keys (hybrid Ed25519 + ML-DSA-65 seeds)
+  coordinator/coordinator.key
+  governance/governance.key
+testnet-config/
+  genesis.json
 ```
+
+Keys made one at a time: `miraset-chain keygen --out <file>` for a validator (print its key
+with `pubkey --key-file`), `miraset-chain keygen --account --out <file>` for an account,
+coordinator or governance key (print its address and public key with `address --key-file`).
 
 > **Key custody rule:** each validator host must mount or hold **only its own
 > key**. The faucet, coordinator and governance keys must not land on any
@@ -118,53 +127,21 @@ testnet-keys/
 
 ### 3.2 Create genesis.json
 
-Create a file `genesis.json` with the public keys, host addresses, chain
-parameters and an initial token allocation. Use a strong, unique
-`genesis_salt` (64 hex chars, not all zeros). The `network_id` is derived from
-`chain_id`, `genesis_salt`, validator set and genesis state; every node computes
-the same id from the same file.
+`devnet-init` already wrote one. To write it by hand, use the shape in
+[`scripts/testnet/genesis.json.example`](../scripts/testnet/genesis.json.example) and a strong,
+unique `genesis_salt` (64 hex chars, not all zeros). The `network_id` is derived from
+`chain_id`, `genesis_salt`, validator set and genesis state; every node computes the same id
+from the same file. All hex is lowercase.
 
-A starting template is in [`scripts/testnet/genesis.json.example`](../scripts/testnet/genesis.json.example).
-Replace the placeholder public keys with the real 32-byte Ed25519 public keys in
-lower-case hex. The example schema matches the current `devnet-init` output and
-is the canonical shape accepted by the binary; verify before first use with:
+| Field | Value |
+|---|---|
+| `validators[].pubkey` | validator Ed25519 public key, 64 hex characters (`miraset-chain pubkey --key-file`) |
+| `accounts[].address` | account address, 64 hex characters: the SHA-256 hash of the account's hybrid public key (`address` field of `miraset-chain address --key-file`), not the key |
+| `protocol.coordinators`, `protocol.governance` | hybrid public keys, 3 970 hex characters each (`pubkey` field of `miraset-chain address --key-file`); never a validator key, nor one whose Ed25519 half is a validator key |
 
-```bash
-miraset-chain check-genesis --genesis genesis.json
-```
-
-Example `genesis.json` (values are illustrative — set real keys and
-parameters):
-
-```json
-{
-  "chain_id": 100001,
-  "genesis_salt": "a1b2c3d4e5f6...64-hex-chars",
-  "validator_set": [
-    { "public_key": "node0-pub-hex", "power": 1, "p2p_addr": "node0.example.com:9948" },
-    { "public_key": "node1-pub-hex", "power": 1, "p2p_addr": "node1.example.com:9948" },
-    { "public_key": "node2-pub-hex", "power": 1, "p2p_addr": "node2.example.com:9948" },
-    { "public_key": "node3-pub-hex", "power": 1, "p2p_addr": "node3.example.com:9948" },
-    { "public_key": "node4-pub-hex", "power": 1, "p2p_addr": "node4.example.com:9948" }
-  ],
-  "coordinator_key": "coordinator-pub-hex",
-  "governance_key": "governance-pub-hex",
-  "protocol": {
-    "price_per_token": 1,
-    "epoch_reward_budget": 1000000000,
-    "consensus_epoch_length": 1,
-    "max_view_time_ms": 2000,
-    "empty_block_interval_ms": 1000
-  },
-  "initial_accounts": {
-    "faucet-address-hex": 1000000000000
-  }
-}
-```
-
-To convert an Ed25519 public key to the hex string expected by `genesis.json`,
-use the `miraset-chain` tooling or any tool that outputs the raw 32-byte public
-key in lower-case hex. Do not use base64 or PEM.
+Since 2026-12-05 accounts and authorities use hybrid Ed25519 + ML-DSA-65 keys; see
+[`rpc-v1.md`](rpc-v1.md#accounts-and-signatures). The node checks the file when it starts and
+refuses a malformed one.
 
 > **Important:** changing `genesis.json` after any node has started invalidates
 > every database. For a fresh testnet, generate a new salt and keys; do not
@@ -338,19 +315,20 @@ Use the faucet key on the operator station:
 ```bash
 miraset-chain sign-transfer \
   --genesis genesis.json \
-  --from-key faucet.key \
+  --key-file faucet.key \
   --to <bob-address> \
   --amount 1000 \
-  --nonce 1 \
-  --out signed-tx.json
+  --nonce 0 \
+  > signed-tx.json
 
 curl -X POST http://node0.example.com:8545/v1/transactions \
   -H 'Content-Type: application/json' \
   -d @signed-tx.json
 ```
 
-Wait a few seconds, then check `/v1/blocks/latest` on several nodes to confirm
-the transaction landed.
+The faucet's first transfer (nonce 0) carries its public key and registers it; later ones use
+the next nonce from `GET /v1/accounts/<faucet-address>`. Wait a few seconds, then check
+`/v1/blocks/latest` on several nodes to confirm the transaction landed.
 
 ---
 

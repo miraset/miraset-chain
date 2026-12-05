@@ -1,6 +1,7 @@
 # Proposal: Crypto-agile signatures and a hybrid post-quantum scheme (Ed25519 + ML-DSA-65)
 
-**Status**: Proposed 2026-12-03. Nothing is approved yet. The decisions for the owner are in §8.
+**Status**: Proposed 2026-12-03. Partly approved and implemented for the app layer (§9, §10); the
+rest is still Proposed. The decisions for the owner are in §8.
 Not a numbered ADR; see `docs/adr/README.md`. If the owner numbers it, the next free number is
 ADR-0005.
 **Date**: 2026-12-03
@@ -25,8 +26,8 @@ the key custody proposal (D1 `SignRequest`, D4 key files); the network binding p
    transactions, compute receipts, governance and coordinator keys, HotStuff votes, QCs and
    timeout votes, and the transport attestation (§R.2). A forged QC breaks safety. A forged
    governance signature takes over the protocol.
-2. **Every account's key is public from day one.** An account *is* its Ed25519 public key
-   (`src/core/types.rs:33-55`, `sender` = `pubkey`). Chains that use a hash of the key as the
+2. **Every account's key is public from day one.** Before 2026-12-05 an account *was* its
+   Ed25519 public key (`sender` = `pubkey`; now an address, §10). Chains that use a hash of the key as the
    address hide the key until it is first used; this chain does not. If a cryptographically
    relevant quantum computer (CRQC) appears, every account is exposed at the same time.
 3. **The formats fix the algorithm in place.** `SignatureBytes([u8; 64])`
@@ -124,7 +125,8 @@ their framing changes. Phase 1 is the part that has to land before genesis.
 4. Compute receipts: coordinator and worker.
 5. Accounts: new accounts may use `Ed25519MlDsa65`. Existing Ed25519 accounts move with
    `RotateKey`. The cutoff after which Ed25519-only authorization is refused is an owner decision
-   (§8 Q6).
+   (§8 Q6). *Superseded by §9 (2026-12-05): hybrid only, no plain Ed25519 accounts, `RotateKey`
+   deferred.*
 
 **P6. Library and verification discipline.**
 
@@ -254,3 +256,63 @@ Total ≈ 8.5–11.5 engineer-weeks (§R.7). Phase 1 alone ≈ 5.5–8 weeks.
 |---|---|---|
 | 2026-12-03 | P6 library: `libcrux-ml-dsa` stays the primary implementation; RustCrypto `ml-dsa` 0.1.2 was considered as primary and declined, and remains the CI differential oracle. The rest of the proposal is still Proposed. | owner (@daochild) |
 | 2026-12-05 | Implement on branch `feat/pq-app-signatures`, **consensus unchanged** (HotStuff votes, QCs, validator keys and the transport attestation stay Ed25519; P3, P5.1 and P5.2 are out of scope). Scope: the whole app layer, i.e. transactions, compute receipts (coordinator and worker), and governance and coordinator keys in `ProtocolParams` (P5.3–P5.5). Hybrid only: no plain Ed25519 accounts (Q6 is moot before mainnet; devnet and testnet keys are regenerated). Public keys are registered once in state; the address is a hash of the key (P2). `RotateKey` is deferred, because with address = H(key) a rotation needs a mutable binding, which is not needed before mainnet. Parameter set ML-DSA-65 (Q3). The vault ADR amending 0008 (Q4) is still to be written. | owner (@daochild) |
+
+## 10. Implementation (2026-12-05, branch `feat/pq-app-signatures`)
+
+Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (scheme) and
+`4fff584` (app layer, encoding v2). Consensus code and `lib/hotstuff_rs` are unchanged.
+
+**Done.**
+
+- `src/crypto` (P4, P6): tag `2` = `Ed25519MlDsa65`. A public key is
+  `0x02 ‖ ed25519 (32) ‖ mldsa65 (1 952)` = 1 985 bytes and a signature
+  `0x02 ‖ ed25519 (64) ‖ mldsa65 (3 309)` = 3 374 bytes. Both halves sign `0x02 ‖ message`;
+  ML-DSA context `MIRASET:PQ:v1`, hedged signing. Ed25519 is verified strictly and refuses
+  non-canonical and small-order keys. The HKDF-SHA-256 seed split uses the labels of P4.
+  `libcrux-ml-dsa =0.0.12` is called through its portable instantiation by name, so every
+  validator runs the same code. RustCrypto `ml-dsa =0.1.2` is a dev-dependency oracle: keygen
+  matches, and accept/reject agrees on mutated signatures and keys. A pinned known-answer test
+  fixes the address and key of seed `[1; 32]`.
+- Addresses (P2): lowercase hex of `SHA-256("MIRASET:ADDR:v1" ‖ tagged public key)`. The tag is
+  part of the key, so it is part of the address as P2 intended.
+- Register once (P2): a transaction may carry its public key, which must hash to `sender`. The
+  first applied transaction that carries it writes `pk:<address>` (raw key, write-once,
+  protected from pruning). Later transactions may omit the key. Admission refuses a keyless
+  transaction until the sender's key is committed. Execution requires a registered key, from
+  committed state or from earlier in the block. The signature pre-pass resolves keys from
+  committed state only, and a keyless transaction it cannot resolve is checked inline by
+  execution instead of failing the block, so leader and validators apply one rule. Every
+  account with nonce > 0 therefore has a registered key.
+- Signing bytes (P1, partly): domains `MIRASET:TX:SIGN:v4`, `RECEIPT:SIGN:v4`,
+  `RECEIPT:WORKER:v4`. The algorithm is bound by the tag inside each signed message rather than
+  as a separate byte after the network id. The transaction's signed bytes end with its `pubkey`
+  field, so a relay cannot add or strip the key without a new signature (review finding).
+- Canonical encoding v2 (P1): keys and signatures are raw bytes in blocks and digests, and
+  lowercase hex in JSON. Uppercase hex is refused, so a digest has one spelling.
+- Receipts and `ProtocolParams` (P5.3, P5.4): genesis lists hybrid public keys. Receipts name
+  the coordinator by address (inside the signed bytes), and allowances are keyed by that
+  address. The worker signs with the key registered for its owner address. Genesis refuses an
+  authority key whose Ed25519 half is a validator key (roles stay separate, ADR-0007).
+- Key files and CLI: an account key file holds a 32-byte seed in the existing format, without an
+  algorithm tag. Validator key files are unchanged. New `keygen --account` and `address`
+  commands; `sign-transfer` carries the key at nonce 0 or with `--include-pubkey`. The devnet
+  faucet, coordinator and governance keys are hybrid.
+- Measured, release build, 16 threads: one hybrid verification ≈ 360 µs on one thread
+  (ML-DSA-65 ≈ 250 µs of it); the signature pass over 20 000 transfers ≈ 1.8 s uncached and
+  ≈ 0.37 s cached. A transfer carries 5 359 bytes of key and signature (3 374 without the key),
+  against 96 bytes for Ed25519.
+
+**Not done (open).**
+
+- P1 for consensus, P3, P5.1 and P5.2: out of scope by the owner decision.
+- `RotateKey`: deferred (§9).
+- Per-byte signature fees (P6): fees are unchanged, although every transaction is now several
+  KB larger.
+- ACVP and Wycheproof vectors and fuzzing in CI (P6): only the pinned known-answer test and the
+  differential tests exist.
+- Re-run of the 8.5.3 measurements (S6).
+- Vault protocol ADR amending 0008 (Q4): drafted as vault ADR-0018 (Proposed). It also has to
+  settle the MSR-C payload, which accepted ADR-0017 defines as `class ‖ Ed25519 key (32)`.
+- Review findings left at LOW: `ProtocolParams` re-parses its listed keys on every lookup, and
+  receipt signatures are verified serially without a cache.
+

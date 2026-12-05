@@ -59,27 +59,31 @@ recipient = `system:worker_registry`. Виконання (`execution.rs:268-306`
 - `tx.amount` має дорівнювати `bond_amount`;
 - `worker.stake += bond_amount` (checked);
 - `worker.active = stake >= MIN_WORKER_BOND` (`MIN_WORKER_BOND = 100`, `types.rs:132`);
-- `owner_address = tx.sender`;
+- `owner_address = tx.sender` (адреса = хеш гібридного ключа власника; перша tx власника
+  несе публічний ключ і реєструє його в `pk:<address>`, з 2026-12-05);
 - `vram_gib`/`endpoint` оновлюються; id додається до `workers:all_ids`.
 Сендер платить `bond_amount + fee` (checked_sub, `execution.rs:308-319`).
 
 ### Крок 2. Дозвіл на списання (allowance)
 Клієнт підписує tx → `system:allowance` з payload `AllowanceAction{coordinator, amount}`
 (`types.rs:680-691`). Виконання (`execution.rs:166-179`):
-- `coordinator` має бути у `ProtocolParams.coordinators` (інакше `None`);
+- `coordinator` — адреса координатора, чий гібридний ключ є у `ProtocolParams.coordinators`
+  (інакше `None`);
 - `amount` замінює поточний залишок (0 = revoke → ключ видаляється, `execution.rs:558-566`).
 Сендер платить лише `fee` (`tx.amount == 0`).
 
 ### Крок 3. Settlement receipts (ринковий платіж + облік токенів)
 `ComputeReceipt` містить `task_id, worker_id, client_address, coordinator_id,
-tokens_computed, client_cost, worker_reward, client_confirmed, coordinator-podpis, worker-podpis`.
+coordinator (адреса), tokens_computed, client_cost, worker_reward, client_confirmed,
+coordinator-підпис, worker-підпис`. Підписи гібридні Ed25519 + ML-DSA-65 (з 2026-12-05,
+`docs/rpc-v1.md`, Accounts and signatures).
 Мемплул/виконання перевіряє (`execution.rs:455-536`, умови у `types.rs:388-398`):
-1. `coordinator_pubkey` ∈ genesis coordinators;
-2. coordinator-підпис дійсний (мережа-прив’язаний `MIRASET:RECEIPT:SIGN:v3`);
+1. `coordinator` — адреса ключа з genesis coordinators;
+2. coordinator-підпис дійсний цим ключем (мережа-прив’язаний `MIRASET:RECEIPT:SIGN:v4`);
 3. `task_id` ще не settlements (anti-replay через `task:` + `local_tasks`);
 4. воркер зареєстрований, `active`, `stake >= MIN_WORKER_BOND`, `owner_address` непорожній;
-5. worker-підпис дійсний і зроблений ключем `worker.owner_address` (окремий домен
-   `MIRASET:RECEIPT:WORKER:v3` — coordinator-підпис не може його замінити);
+5. worker-підпис дійсний і зроблений ключем, зареєстрованим для `worker.owner_address`
+   (окремий домен `MIRASET:RECEIPT:WORKER:v4` — coordinator-підпис не може його замінити);
 6. `client_address` непорожній, lowercase, `client_confirmed == true`,
    `client != worker.owner_address` (забороняє wash-trade);
 7. `cost = tokens_computed × price_per_token`; `client_cost == cost && worker_reward == cost`;

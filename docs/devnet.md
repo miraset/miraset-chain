@@ -178,6 +178,14 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   `scripts/devnet/transfer.sh` passes the genesis file (the `faucet` tool mounts
   `devnet-config` read-only). `/v1/health` reports `network_id`; `db inspect` shows it and
   `db verify --genesis` checks it.
+  Since 2026-12-05 accounts, receipts and the genesis coordinator and governance keys use hybrid
+  Ed25519 + ML-DSA-65 keys (`docs/rpc-v1.md`, Accounts and signatures; signing domains
+  `TX:SIGN:v4`, `RECEIPT:SIGN:v4`, `RECEIPT:WORKER:v4`; canonical encoding v2). An account's
+  address is the SHA-256 hash of its public key, not the key. The faucet, coordinator and
+  governance key files hold a 32-byte seed in the same format as before but derive other keys
+  and addresses: recreate devnets made before (`docker compose down -v`). Validator keys are
+  unchanged (Ed25519). Print an account key file's address and public key with
+  `miraset-chain address --key-file <file>`; `pubkey` prints only a validator's Ed25519 key.
 - A consensus safety halt (guard fault, chain write failure, or a panic on any `hs-*` consensus
   thread) makes `/v1/health` return 503
   `{"status":"halted","reason":…}` and the process exit with code 3 after 5s; compose restarts it

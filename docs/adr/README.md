@@ -40,7 +40,9 @@ Design proposals:
 - [Post-quantum signatures](proposal-post-quantum-signatures.md): proposed 2026-12-03.
   Phase 1 (crypto-agile tagged keys and signatures, hash addresses, `hotstuff_rs` identity)
   is engineering-only. Phase 2 (hybrid Ed25519 + ML-DSA-65) needs a vault protocol ADR
-  amending 0008. Research: `docs/architecture-research/post-quantum-migration.md`.
+  amending 0008 (drafted as vault ADR-0018, Proposed). Implemented 2026-12-05 for the app
+  layer only, consensus unchanged (§9, §10). Research:
+  `docs/architecture-research/post-quantum-migration.md`.
 - ADR-0004 ([fast-path finality](0004-fast-path-finality.md)) was numbered by owner
   decision 2026-12-02, overriding the hold above pending register recovery; it
   remains **proposed** (not Accepted) and ADR-0003 stays authoritative.

@@ -388,7 +388,7 @@ mod tests {
             check_transaction(&unsigned, &account(100, 0), 0, MIN_FEE, CHAIN, None),
             Err(AdmissionError::Invalid(_))
         ));
-        // Signed for another network that shares the key, balance and nonce (TX:SIGN:v3).
+        // Signed for another network that shares the key, balance and nonce (TX:SIGN:v4).
         assert!(matches!(
             check_transaction(
                 &signed_tx(0, 1, 1),
