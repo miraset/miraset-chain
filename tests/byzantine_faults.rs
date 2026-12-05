@@ -29,6 +29,7 @@ use hotstuff_rs::types::data_types::{CryptoHash, Power};
 use hotstuff_rs::types::update_sets::ValidatorSetUpdates;
 use hotstuff_rs::types::validator_set::{ValidatorSet, VerifyingKey};
 use miraset_chain::core::types::Transaction;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
@@ -143,7 +144,7 @@ struct Cluster {
     /// Replica `i < VALIDATORS` runs validator `i`; any further replica is a clone.
     nodes: Vec<Node>,
     log: OutboxLog,
-    alice: SigningKey,
+    alice: PqSigningKey,
 }
 
 impl Cluster {
@@ -153,7 +154,7 @@ impl Cluster {
             .map(|i| SigningKey::from_bytes(&[seed + i; 32]))
             .collect();
         let validators: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 1)).collect();
-        let alice = SigningKey::from_bytes(&[seed + VALIDATORS as u8; 32]);
+        let alice = PqSigningKey::from_seed(&[seed + VALIDATORS as u8; 32]);
         let alice_addr = address(&alice);
         let accounts = [(alice_addr.as_str(), INITIAL_BALANCE)];
 
@@ -258,8 +259,8 @@ impl Cluster {
     }
 }
 
-fn address(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+fn address(key: &PqSigningKey) -> String {
+    key.address()
 }
 
 /// Committed block hashes from height 0 to the highest committed height, read in one pass.
@@ -297,7 +298,7 @@ fn test_cloned_validator_key_equivocates_without_breaking_safety() {
     let (proposal_views, vote_views, split_views) = loop {
         while cluster.nodes[CLONE].mempool().tx_count() < CLONE_ONLY_PENDING {
             let mut tx = Transaction::new(&alice_addr, next_nonce, "bob", 1, 1);
-            tx.sign_with(&cluster.alice, cluster.nodes[CLONE].network_id());
+            tx.sign_with(&cluster.alice, cluster.nodes[CLONE].network_id(), true);
             assert!(cluster.nodes[CLONE].submit_transaction(tx).is_ok());
             next_nonce += 1;
         }

@@ -500,6 +500,13 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         AccountState::from_bytes(&raw).ok()
     }
 
+    /// The public key registered for `address` in the committed state.
+    pub fn registered_key(&self, address: &str) -> Option<crate::crypto::PqPublicKey> {
+        let snapshot = self.block_tree_camera().snapshot();
+        let raw = snapshot.committed_app_state(&MirasetApp::public_key_key(address))?;
+        crate::crypto::PqPublicKey::from_bytes(&raw).ok()
+    }
+
     /// Read a registered worker's state from the committed state.
     /// Remaining amount `coordinator` may charge `client` through receipts (committed).
     pub fn allowance(&self, client: &str, coordinator: &str) -> u64 {
@@ -643,7 +650,15 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 .and_then(|last| last.checked_add(1))
                 .map_or(committed.nonce, |next| next.max(committed.nonce));
             let min_fee = self.mempool.limits().min_fee;
-            admission::check_transaction(&tx, &committed, next_nonce, min_fee, self.network_id)?;
+            let registered = self.registered_key(&tx.sender);
+            admission::check_transaction(
+                &tx,
+                &committed,
+                next_nonce,
+                min_fee,
+                self.network_id,
+                registered.as_ref(),
+            )?;
             admission::check_system_transaction(
                 &tx,
                 &self.protocol_params(),
@@ -679,13 +694,17 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             let client = (!receipt.client_address.is_empty())
                 .then(|| self.get_account(&receipt.client_address))
                 .flatten();
+            let worker_key = worker
+                .as_ref()
+                .and_then(|w| self.registered_key(&w.owner_address));
             let ctx = admission::ReceiptContext {
                 network: self.network_id,
                 params: &params,
                 task_settled: self.is_task_settled(&receipt.task_id),
                 worker: worker.as_ref(),
                 client: client.as_ref(),
-                allowance: self.allowance(&receipt.client_address, &receipt.coordinator_pubkey),
+                allowance: self.allowance(&receipt.client_address, &receipt.coordinator),
+                worker_key: worker_key.as_ref(),
             };
             admission::check_receipt(&receipt, &ctx)?;
             let task_id = receipt.task_id.clone();

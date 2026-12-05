@@ -5,7 +5,7 @@
 //! devnet; none of them is a validator, faucet or coordinator key.
 
 use crate::core::types::{ComputeReceipt, NetworkId, Transaction};
-use ed25519_dalek::SigningKey;
+use crate::crypto::PqSigningKey;
 use sha2::{Digest, Sha256};
 
 /// Fee on every generated transfer (the devnet has no minimum fee; a constant keeps ordering
@@ -18,22 +18,22 @@ pub const RECEIPT_TOKENS: u64 = 5;
 const DOMAIN: &[u8] = b"miraset-loadgen-v1";
 
 /// Deterministic throwaway key for `(run_id, role, index)`.
-pub fn derive_key(run_id: u64, role: &str, index: usize) -> SigningKey {
+pub fn derive_key(run_id: u64, role: &str, index: usize) -> PqSigningKey {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN);
     hasher.update(run_id.to_be_bytes());
     hasher.update((role.len() as u32).to_be_bytes());
     hasher.update(role.as_bytes());
     hasher.update((index as u64).to_be_bytes());
-    SigningKey::from_bytes(&hasher.finalize().into())
+    PqSigningKey::from_seed(&hasher.finalize().into())
 }
 
-pub fn address(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+pub fn address(key: &PqSigningKey) -> String {
+    key.address()
 }
 
 pub fn signed_transfer(
-    key: &SigningKey,
+    key: &PqSigningKey,
     network: NetworkId,
     nonce: u64,
     recipient: &str,
@@ -41,7 +41,9 @@ pub fn signed_transfer(
     fee: u64,
 ) -> Transaction {
     let mut tx = Transaction::new(address(key), nonce, recipient, amount, fee);
-    tx.sign_with(key, network);
+    // Load senders submit faster than their first transaction commits, and a transaction
+    // without a key is admitted only once the sender's key is committed: carry it every time.
+    tx.sign_with(key, network, true);
     tx
 }
 
@@ -60,8 +62,8 @@ pub fn worker_id(run_id: u64, stream: usize) -> String {
 /// by the coordinator and by the worker's owner key.
 pub fn signed_receipt(
     network: NetworkId,
-    coordinator: &SigningKey,
-    worker_owner: &SigningKey,
+    coordinator: &PqSigningKey,
+    worker_owner: &PqSigningKey,
     task_id: String,
     client_address: &str,
     worker_id: &str,
@@ -123,8 +125,11 @@ mod tests {
             TRANSFER_AMOUNT,
             TRANSFER_FEE,
         );
-        assert!(tx.verify_signature(NET_A).is_ok());
-        assert!(tx.verify_signature(NET_B).is_err(), "signed for NET_A only");
+        assert!(tx.verify_signature(NET_A, None).is_ok());
+        assert!(
+            tx.verify_signature(NET_B, None).is_err(),
+            "signed for NET_A only"
+        );
         assert_eq!(tx.nonce, 4);
 
         let coordinator = derive_key(3, "coordinator", 0);
@@ -138,17 +143,25 @@ mod tests {
             "w",
             2,
         );
-        assert!(receipt.verify_signature(NET_A).is_ok());
         assert!(
             receipt
-                .verify_worker_signature(&address(&owner), NET_A)
+                .verify_signature(NET_A, coordinator.public_key())
+                .is_ok()
+        );
+        assert!(
+            receipt
+                .verify_worker_signature(owner.public_key(), NET_A)
                 .is_ok()
         );
         // Signed for NET_A: neither signature holds on another network.
-        assert!(receipt.verify_signature(NET_B).is_err());
         assert!(
             receipt
-                .verify_worker_signature(&address(&owner), NET_B)
+                .verify_signature(NET_B, coordinator.public_key())
+                .is_err()
+        );
+        assert!(
+            receipt
+                .verify_worker_signature(owner.public_key(), NET_B)
                 .is_err()
         );
         assert_eq!(receipt.client_cost, RECEIPT_TOKENS * 2);

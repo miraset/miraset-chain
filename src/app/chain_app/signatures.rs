@@ -13,9 +13,13 @@
 //! failed before (validators refuse the block; the leader evicts the candidate), because only
 //! transactions whose signature verified are ever exempted from the inline check.
 
+use super::MirasetApp;
 use crate::core::types::{NetworkId, Transaction};
+use crate::crypto::PqPublicKey;
 use crate::mempool::{SignatureCache, TxDigest};
-use std::collections::HashSet;
+use hotstuff_rs::block_tree::accessors::app::AppBlockTreeView;
+use hotstuff_rs::block_tree::pluggables::KVStore;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Most threads one batch uses. Five validators share the measurement host's 16 cores, and the
@@ -30,8 +34,6 @@ pub(super) enum SignatureCheck {
     /// Verify every signature inline (the behaviour without a pre-pass).
     #[default]
     Inline,
-    /// Every transaction this execution will see was verified (validation of a whole payload).
-    AllVerified,
     /// Transactions with these digests were verified; any other is verified inline.
     Verified(Arc<HashSet<TxDigest>>),
 }
@@ -41,7 +43,6 @@ impl SignatureCheck {
     pub(super) fn needs_check(&self, tx: &Transaction, network: NetworkId) -> bool {
         match self {
             Self::Inline => true,
-            Self::AllVerified => false,
             Self::Verified(set) => tx
                 .canonical_digest(network)
                 .is_none_or(|d| !set.contains(&d)),
@@ -49,29 +50,57 @@ impl SignatureCheck {
     }
 }
 
-/// Whether every transaction's signature verifies. Transactions in `cache` are skipped; the
-/// rest are verified across threads and, if all pass, recorded in `cache`.
-pub(super) fn all_valid(cache: &SignatureCache, txs: &[Transaction], network: NetworkId) -> bool {
-    let digests = parallel_map(txs, |tx| tx.canonical_digest(network));
-    let cached = cache.contains_each(&digests);
-    let unchecked: Vec<(Option<TxDigest>, &Transaction)> = digests
-        .iter()
-        .zip(&cached)
-        .zip(txs)
-        .filter(|((_, hit), _)| !**hit)
-        .map(|((digest, _), tx)| (*digest, tx))
-        .collect();
-    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(network).is_ok());
-    let all_ok = results.iter().all(|ok| *ok);
-    // Each transaction's signature stands on its own: record the ones that verified even when
-    // another fails, so a proposal re-sent with one forgery does not cost the whole pass again.
-    cache.insert_verified(
-        unchecked
-            .iter()
-            .zip(&results)
-            .filter_map(|((digest, _), ok)| digest.filter(|_| *ok)),
-    );
-    all_ok
+/// Keys the chain holds for the senders of transactions that do not carry their own key
+/// (`docs/adr/proposal-post-quantum-signatures.md` P2). Read once, before the parallel pass.
+pub(super) type RegisteredKeys = HashMap<String, PqPublicKey>;
+
+/// The registered keys of the senders in `txs` that do not carry a key, read from `tree`.
+pub(super) fn registered_keys<K: KVStore>(
+    tree: &AppBlockTreeView<'_, K>,
+    txs: &[Transaction],
+) -> RegisteredKeys {
+    txs.iter()
+        .filter(|tx| tx.pubkey.is_empty())
+        .filter_map(|tx| {
+            MirasetApp::read_public_key(tree, &tx.sender).map(|key| (tx.sender.clone(), key))
+        })
+        .collect()
+}
+
+/// What a signature check outside execution found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Valid,
+    Invalid,
+    /// The transaction carries no key and its sender has none registered in committed state:
+    /// only execution can tell (an earlier transaction in the block may register it).
+    Unresolved,
+}
+
+fn check(tx: &Transaction, network: NetworkId, keys: &RegisteredKeys) -> Outcome {
+    let registered = keys.get(&tx.sender);
+    if tx.pubkey.is_empty() && registered.is_none() {
+        return Outcome::Unresolved;
+    }
+    if tx.verify_signature(network, registered).is_ok() {
+        Outcome::Valid
+    } else {
+        Outcome::Invalid
+    }
+}
+
+/// Digests of the transactions in a proposed block whose signatures verify; `None` if any
+/// signature that could be checked is invalid (validators then refuse the block). Transactions
+/// in `cache` are skipped; the rest are verified across threads and the valid ones recorded in
+/// `cache`. A transaction left out of the set is checked inline by execution.
+pub(super) fn verified_block(
+    cache: &SignatureCache,
+    txs: &[Transaction],
+    network: NetworkId,
+    keys: &RegisteredKeys,
+) -> Option<Arc<HashSet<TxDigest>>> {
+    let (verified, any_invalid) = verify_uncached(cache, txs, network, keys);
+    (!any_invalid).then_some(verified)
 }
 
 /// Digests of the `pending` transactions whose signature verifies: cached ones directly, the
@@ -81,29 +110,44 @@ pub(super) fn verified_pending(
     cache: &SignatureCache,
     pending: &[Transaction],
     network: NetworkId,
+    keys: &RegisteredKeys,
 ) -> Arc<HashSet<TxDigest>> {
-    let digests = parallel_map(pending, |tx| tx.canonical_digest(network));
+    verify_uncached(cache, pending, network, keys).0
+}
+
+/// The verified digests of `txs`, and whether any checked signature was invalid. Each
+/// transaction's signature stands on its own: the valid ones are recorded even when another
+/// fails, so a proposal re-sent with one forgery does not cost the whole pass again.
+fn verify_uncached(
+    cache: &SignatureCache,
+    txs: &[Transaction],
+    network: NetworkId,
+    keys: &RegisteredKeys,
+) -> (Arc<HashSet<TxDigest>>, bool) {
+    let digests = parallel_map(txs, |tx| tx.canonical_digest(network));
     let cached = cache.contains_each(&digests);
     let mut verified: HashSet<TxDigest> = digests
         .iter()
         .zip(&cached)
         .filter_map(|(digest, hit)| digest.filter(|_| *hit))
         .collect();
-    let unchecked: Vec<(TxDigest, &Transaction)> = digests
+    let unchecked: Vec<(Option<TxDigest>, &Transaction)> = digests
         .iter()
         .zip(&cached)
-        .zip(pending)
-        .filter_map(|((digest, hit), tx)| digest.filter(|_| !*hit).map(|d| (d, tx)))
+        .zip(txs)
+        .filter(|((_, hit), _)| !**hit)
+        .map(|((digest, _), tx)| (*digest, tx))
         .collect();
-    let results = parallel_map(&unchecked, |(_, tx)| tx.verify_signature(network).is_ok());
+    let outcomes = parallel_map(&unchecked, |(_, tx)| check(tx, network, keys));
+    let any_invalid = outcomes.contains(&Outcome::Invalid);
     let newly: Vec<TxDigest> = unchecked
         .iter()
-        .zip(results)
-        .filter_map(|((digest, _), ok)| ok.then_some(*digest))
+        .zip(&outcomes)
+        .filter_map(|((digest, _), outcome)| digest.filter(|_| *outcome == Outcome::Valid))
         .collect();
     cache.insert_verified(newly.iter().copied());
     verified.extend(newly);
-    Arc::new(verified)
+    (Arc::new(verified), any_invalid)
 }
 
 /// `items.iter().map(f)` across up to [`MAX_THREADS`] scoped threads, in order.
@@ -135,22 +179,33 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use crate::crypto::PqSigningKey;
 
     const CHAIN: NetworkId = NetworkId::from_bytes([0x13; 32]);
     const OTHER_NETWORK: NetworkId = NetworkId::from_bytes([0x14; 32]);
 
+    /// A transfer signed by the key of `seed`, carrying the public key.
     fn signed(seed: u8, nonce: u64) -> Transaction {
-        let key = SigningKey::from_bytes(&[seed; 32]);
-        let mut tx = Transaction::new(
-            hex::encode(key.verifying_key().to_bytes()),
-            nonce,
-            "bob",
-            1,
-            1,
-        );
-        tx.sign_with(&key, CHAIN);
+        signed_by(&PqSigningKey::from_seed(&[seed; 32]), nonce, true)
+    }
+
+    fn signed_by(key: &PqSigningKey, nonce: u64, include_pubkey: bool) -> Transaction {
+        let mut tx = Transaction::new(key.address(), nonce, "bob", 1, 1);
+        tx.sign_with(key, CHAIN, include_pubkey);
         tx
+    }
+
+    /// The validator's pass with no registered keys: whether the block's signatures hold.
+    fn all_valid(cache: &SignatureCache, txs: &[Transaction], network: NetworkId) -> bool {
+        verified_block(cache, txs, network, &RegisteredKeys::new()).is_some()
+    }
+
+    fn pending(
+        cache: &SignatureCache,
+        txs: &[Transaction],
+        network: NetworkId,
+    ) -> Arc<HashSet<TxDigest>> {
+        verified_pending(cache, txs, network, &RegisteredKeys::new())
     }
 
     #[test]
@@ -189,11 +244,11 @@ mod tests {
         );
         let cache = SignatureCache::default();
         let start = std::time::Instant::now();
-        let set = verified_pending(&cache, &txs, CHAIN);
+        let set = pending(&cache, &txs, CHAIN);
         eprintln!("leader pre-pass, uncached: {:?}", start.elapsed());
         assert_eq!(set.len(), 20_000);
         let start = std::time::Instant::now();
-        let _ = verified_pending(&cache, &txs, CHAIN);
+        let _ = pending(&cache, &txs, CHAIN);
         eprintln!("leader pre-pass, all cached: {:?}", start.elapsed());
         let start = std::time::Instant::now();
         assert!(all_valid(&cache, &txs, CHAIN));
@@ -245,7 +300,7 @@ mod tests {
         let cache = SignatureCache::default();
         let txs = vec![signed(6, 0), signed(6, 1)];
         assert!(!all_valid(&cache, &txs, OTHER_NETWORK));
-        assert!(verified_pending(&cache, &txs, OTHER_NETWORK).is_empty());
+        assert!(pending(&cache, &txs, OTHER_NETWORK).is_empty());
         assert!(
             cache.is_empty(),
             "nothing verified for the wrong network is cached"
@@ -255,7 +310,7 @@ mod tests {
         // even through one shared cache (security review, opencode/Kimi, 2026-11-28).
         assert_eq!(cache.len(), 2);
         assert!(!all_valid(&cache, &txs, OTHER_NETWORK));
-        let check = SignatureCheck::Verified(verified_pending(&cache, &txs, CHAIN));
+        let check = SignatureCheck::Verified(pending(&cache, &txs, CHAIN));
         assert!(!check.needs_check(&txs[0], CHAIN));
         assert!(check.needs_check(&txs[0], OTHER_NETWORK));
     }
@@ -268,7 +323,7 @@ mod tests {
         cache.record_verified(&admitted, CHAIN); // as RPC admission does
         let mut forged = signed(4, 1);
         forged.amount += 1;
-        let set = verified_pending(
+        let set = pending(
             &cache,
             &[good.clone(), forged.clone(), admitted.clone()],
             CHAIN,
@@ -285,5 +340,45 @@ mod tests {
             2,
             "the newly verified one is recorded, the forgery is not"
         );
+    }
+
+    /// A transaction without a key whose sender has none committed is left to execution (an
+    /// earlier transaction in the block may register it): not a reason to refuse the block,
+    /// and not exempted from the inline check either.
+    #[test]
+    fn test_a_transaction_without_a_resolvable_key_is_left_to_execution() {
+        let cache = SignatureCache::default();
+        let key = PqSigningKey::from_seed(&[9; 32]);
+        let first = signed_by(&key, 0, true);
+        let second = signed_by(&key, 1, false);
+        let txs = [first.clone(), second.clone()];
+        let set = verified_block(&cache, &txs, CHAIN, &RegisteredKeys::new())
+            .expect("an unresolved key does not fail the block");
+        assert!(set.contains(&first.canonical_digest(CHAIN).unwrap()));
+        assert!(!set.contains(&second.canonical_digest(CHAIN).unwrap()));
+        let check = SignatureCheck::Verified(set);
+        assert!(check.needs_check(&second, CHAIN));
+        assert_eq!(cache.len(), 1, "only the checked signature is cached");
+    }
+
+    /// With the sender's key registered, a keyless transaction verifies in the pre-pass, and a
+    /// forged one fails the block as any bad signature does.
+    #[test]
+    fn test_a_keyless_transaction_verifies_against_the_registered_key() {
+        let cache = SignatureCache::default();
+        let key = PqSigningKey::from_seed(&[10; 32]);
+        let keys: RegisteredKeys = [(key.address(), key.public_key().clone())].into();
+        let good = signed_by(&key, 1, false);
+        let set = verified_block(&cache, std::slice::from_ref(&good), CHAIN, &keys)
+            .expect("valid signature");
+        assert!(set.contains(&good.canonical_digest(CHAIN).unwrap()));
+        let mut forged = signed_by(&key, 2, false);
+        forged.amount += 1;
+        assert!(verified_block(&cache, &[forged], CHAIN, &keys).is_none());
+        // A registered key for another address does not stand in for the sender's.
+        let other = PqSigningKey::from_seed(&[11; 32]);
+        let wrong: RegisteredKeys = [(key.address(), other.public_key().clone())].into();
+        let later = signed_by(&key, 3, false);
+        assert!(verified_block(&SignatureCache::default(), &[later], CHAIN, &wrong).is_none());
     }
 }

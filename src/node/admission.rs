@@ -11,6 +11,7 @@ use crate::core::types::{
     AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams,
     Transaction, WorkerBondAction, WorkerInfo,
 };
+use crate::crypto::PqPublicKey;
 use crate::mempool::InsertError;
 
 /// Refusal of a nonce that does not continue the sender's committed and pending nonces (also
@@ -62,6 +63,7 @@ pub fn check_transaction(
     next_nonce: u64,
     min_fee: u64,
     network: NetworkId,
+    registered: Option<&PqPublicKey>,
 ) -> Result<(), AdmissionError> {
     if tx.sender.is_empty() || tx.recipient.is_empty() {
         return Err(AdmissionError::Invalid("missing sender or recipient"));
@@ -85,7 +87,9 @@ pub fn check_transaction(
     if required > committed.balance {
         return Err(AdmissionError::Invalid("insufficient committed balance"));
     }
-    tx.verify_signature(network)
+    // A transaction without a key is admitted only once its sender's key is committed: until
+    // then each transaction must carry it (the first one registers it on commit).
+    tx.verify_signature(network, registered)
         .map_err(AdmissionError::Invalid)
 }
 
@@ -104,20 +108,13 @@ pub fn check_system_transaction(
             }
             let action: AllowanceAction = serde_json::from_slice(&tx.payload)
                 .map_err(|_| AdmissionError::Invalid("malformed allowance"))?;
+            // By address: genesis lists only valid hybrid keys (`ProtocolParams::validate`).
             if !params.is_coordinator(&action.coordinator) {
                 return Err(AdmissionError::Invalid(
                     "allowance is only for genesis coordinators",
                 ));
             }
-            let key: Option<[u8; 32]> = hex::decode(&action.coordinator)
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok());
-            match key.map(|k| ed25519_dalek::VerifyingKey::from_bytes(&k)) {
-                Some(Ok(_)) => Ok(()),
-                _ => Err(AdmissionError::Invalid(
-                    "allowance coordinator is not a public key",
-                )),
-            }
+            Ok(())
         }
         "system:epoch_manager" => {
             if !params.is_governance(&tx.sender) {
@@ -174,6 +171,8 @@ pub struct ReceiptContext<'a> {
     pub client: Option<&'a AccountState>,
     /// What the client has allowed the receipt's coordinator to charge it (committed).
     pub allowance: u64,
+    /// The public key registered for the worker's owner address (committed), if any.
+    pub worker_key: Option<&'a PqPublicKey>,
 }
 
 /// Check a compute receipt against the settlement rules (TODO 8.5.1, see `ComputeReceipt`):
@@ -187,9 +186,10 @@ pub fn check_receipt(
     if receipt.task_id.is_empty() || receipt.worker_id.is_empty() {
         return Err(AdmissionError::Invalid("missing task or worker identifier"));
     }
-    if !ctx.params.is_coordinator(&receipt.coordinator_pubkey) {
-        return Err(AdmissionError::Invalid("coordinator is not authorized"));
-    }
+    let coordinator_key = ctx
+        .params
+        .coordinator_key(&receipt.coordinator)
+        .ok_or(AdmissionError::Invalid("coordinator is not authorized"))?;
     if ctx.task_settled {
         return Err(AdmissionError::Replay("task already settled"));
     }
@@ -241,32 +241,40 @@ pub fn check_receipt(
         ));
     }
     receipt
-        .verify_signature(ctx.network)
+        .verify_signature(ctx.network, &coordinator_key)
         .map_err(AdmissionError::Invalid)?;
+    let worker_key = ctx.worker_key.ok_or(AdmissionError::Invalid(
+        "worker owner has no registered public key",
+    ))?;
     receipt
-        .verify_worker_signature(&worker.owner_address, ctx.network)
+        .verify_worker_signature(worker_key, ctx.network)
         .map_err(AdmissionError::Invalid)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use crate::crypto::PqSigningKey;
 
     const MIN_FEE: u64 = 1;
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> PqSigningKey {
+        PqSigningKey::from_seed(&[seed; 32])
     }
 
-    fn address(key: &SigningKey) -> String {
-        hex::encode(key.verifying_key().to_bytes())
+    fn address(key: &PqSigningKey) -> String {
+        key.address()
     }
 
+    fn public_hex(key: &PqSigningKey) -> String {
+        key.public_key().to_hex()
+    }
+
+    /// A transfer by `key(1)`, carrying its public key.
     fn signed_tx(nonce: u64, amount: u64, fee: u64) -> Transaction {
         let sender = key(1);
         let mut tx = Transaction::new(address(&sender), nonce, "bob", amount, fee);
-        tx.sign_with(&sender, CHAIN);
+        tx.sign_with(&sender, CHAIN, true);
         tx
     }
 
@@ -282,7 +290,7 @@ mod tests {
 
     fn params() -> ProtocolParams {
         ProtocolParams {
-            coordinators: vec![address(&key(COORDINATOR))],
+            coordinators: vec![public_hex(&key(COORDINATOR))],
             price_per_token: PRICE,
             ..ProtocolParams::default()
         }
@@ -335,6 +343,7 @@ mod tests {
                 worker,
                 client,
                 allowance: client.map_or(0, |c| c.balance),
+                worker_key: Some(key(WORKER_OWNER).public_key()),
             },
         )
     }
@@ -342,12 +351,26 @@ mod tests {
     #[test]
     fn test_valid_transaction_is_admitted() {
         assert_eq!(
-            check_transaction(&signed_tx(3, 90, 10), &account(100, 3), 3, MIN_FEE, CHAIN),
+            check_transaction(
+                &signed_tx(3, 90, 10),
+                &account(100, 3),
+                3,
+                MIN_FEE,
+                CHAIN,
+                None
+            ),
             Ok(())
         );
         // Extending a pending chain: committed nonce 3, nonces 3..=5 pending.
         assert_eq!(
-            check_transaction(&signed_tx(6, 1, 1), &account(100, 3), 6, MIN_FEE, CHAIN),
+            check_transaction(
+                &signed_tx(6, 1, 1),
+                &account(100, 3),
+                6,
+                MIN_FEE,
+                CHAIN,
+                None
+            ),
             Ok(())
         );
     }
@@ -357,12 +380,12 @@ mod tests {
         let mut forged = signed_tx(0, 1, 1);
         forged.amount = 2; // signature no longer covers the payload
         assert!(matches!(
-            check_transaction(&forged, &account(100, 0), 0, MIN_FEE, CHAIN),
+            check_transaction(&forged, &account(100, 0), 0, MIN_FEE, CHAIN, None),
             Err(AdmissionError::Invalid(_))
         ));
         let unsigned = Transaction::new(address(&key(1)), 0, "bob", 1, 1);
         assert!(matches!(
-            check_transaction(&unsigned, &account(100, 0), 0, MIN_FEE, CHAIN),
+            check_transaction(&unsigned, &account(100, 0), 0, MIN_FEE, CHAIN, None),
             Err(AdmissionError::Invalid(_))
         ));
         // Signed for another network that shares the key, balance and nonce (TX:SIGN:v3).
@@ -372,7 +395,8 @@ mod tests {
                 &account(100, 0),
                 0,
                 MIN_FEE,
-                OTHER_NETWORK
+                OTHER_NETWORK,
+                None
             ),
             Err(AdmissionError::Invalid(_))
         ));
@@ -381,16 +405,37 @@ mod tests {
     #[test]
     fn test_used_nonce_is_a_replay_and_far_nonce_is_invalid() {
         assert_eq!(
-            check_transaction(&signed_tx(2, 1, 1), &account(100, 3), 3, MIN_FEE, CHAIN),
+            check_transaction(
+                &signed_tx(2, 1, 1),
+                &account(100, 3),
+                3,
+                MIN_FEE,
+                CHAIN,
+                None
+            ),
             Err(AdmissionError::Replay("nonce already used"))
         );
         // A gap, before or after pending nonces, is refused.
         assert!(matches!(
-            check_transaction(&signed_tx(4, 1, 1), &account(100, 3), 3, MIN_FEE, CHAIN),
+            check_transaction(
+                &signed_tx(4, 1, 1),
+                &account(100, 3),
+                3,
+                MIN_FEE,
+                CHAIN,
+                None
+            ),
             Err(AdmissionError::Invalid(_))
         ));
         assert!(matches!(
-            check_transaction(&signed_tx(7, 1, 1), &account(100, 3), 6, MIN_FEE, CHAIN),
+            check_transaction(
+                &signed_tx(7, 1, 1),
+                &account(100, 3),
+                6,
+                MIN_FEE,
+                CHAIN,
+                None
+            ),
             Err(AdmissionError::Invalid(_))
         ));
     }
@@ -398,7 +443,14 @@ mod tests {
     #[test]
     fn test_unfunded_or_overflowing_transaction_is_invalid() {
         assert_eq!(
-            check_transaction(&signed_tx(0, 95, 10), &account(100, 0), 0, MIN_FEE, CHAIN),
+            check_transaction(
+                &signed_tx(0, 95, 10),
+                &account(100, 0),
+                0,
+                MIN_FEE,
+                CHAIN,
+                None
+            ),
             Err(AdmissionError::Invalid("insufficient committed balance"))
         );
         assert_eq!(
@@ -407,7 +459,8 @@ mod tests {
                 &account(u64::MAX, 0),
                 0,
                 MIN_FEE,
-                CHAIN
+                CHAIN,
+                None
             ),
             Err(AdmissionError::Invalid("amount + fee overflow"))
         );
@@ -416,13 +469,20 @@ mod tests {
     #[test]
     fn test_fee_floor_and_uppercase_sender_are_invalid() {
         assert_eq!(
-            check_transaction(&signed_tx(0, 1, 0), &account(100, 0), 0, MIN_FEE, CHAIN),
+            check_transaction(
+                &signed_tx(0, 1, 0),
+                &account(100, 0),
+                0,
+                MIN_FEE,
+                CHAIN,
+                None
+            ),
             Err(AdmissionError::Invalid("fee below the node minimum"))
         );
         let mut upper = signed_tx(0, 1, 1);
         upper.sender = upper.sender.to_ascii_uppercase();
         assert_eq!(
-            check_transaction(&upper, &account(100, 0), 0, MIN_FEE, CHAIN),
+            check_transaction(&upper, &account(100, 0), 0, MIN_FEE, CHAIN, None),
             Err(AdmissionError::Invalid("sender must be lowercase hex"))
         );
     }
@@ -515,10 +575,10 @@ mod tests {
         let governance = key(30);
         let stranger = key(31);
         let params = ProtocolParams {
-            governance: vec![address(&governance)],
+            governance: vec![public_hex(&governance)],
             ..ProtocolParams::default()
         };
-        let tx = |signer: &SigningKey, recipient: &str, amount: u64, payload: Vec<u8>| {
+        let tx = |signer: &PqSigningKey, recipient: &str, amount: u64, payload: Vec<u8>| {
             let mut tx = Transaction::new(address(signer), 0, recipient, amount, 1);
             tx.payload = payload;
             tx
@@ -608,8 +668,8 @@ mod tests {
     fn test_epoch_close_and_allowances_are_checked_at_admission() {
         let governance = key(32);
         let params = ProtocolParams {
-            governance: vec![address(&governance)],
-            coordinators: vec![address(&key(34))],
+            governance: vec![public_hex(&governance)],
+            coordinators: vec![public_hex(&key(34))],
             ..ProtocolParams::default()
         };
         let mut close = Transaction::new(address(&governance), 0, "system:epoch_manager", 0, 1);
@@ -637,11 +697,16 @@ mod tests {
         );
         assert!(allow(address(&key(34)), 5).is_err(), "no amount attached");
         assert!(allow("not-a-key".into(), 0).is_err());
+        assert!(
+            allow(public_hex(&key(34)), 0).is_err(),
+            "a coordinator is named by address, not key"
+        );
     }
 
     #[test]
     fn test_receipt_above_the_clients_allowance_is_invalid() {
         let (w, funded) = (worker(), account(100, 0));
+        let owner = key(WORKER_OWNER);
         let params = params();
         let ctx = |allowance| ReceiptContext {
             network: CHAIN,
@@ -650,6 +715,7 @@ mod tests {
             worker: Some(&w),
             client: Some(&funded),
             allowance,
+            worker_key: Some(owner.public_key()),
         };
         // Cost 10: an allowance of 9 is not enough, 10 is.
         assert!(matches!(
@@ -657,5 +723,66 @@ mod tests {
             Err(AdmissionError::Invalid(_))
         ));
         assert_eq!(check_receipt(&signed_receipt(), &ctx(10)), Ok(()));
+    }
+
+    /// A transaction without its key is admitted against the committed key of its sender, and
+    /// refused while there is none (the first transaction must carry it).
+    #[test]
+    fn test_keyless_transaction_needs_a_committed_key() {
+        let sender = key(1);
+        let mut tx = Transaction::new(address(&sender), 3, "bob", 1, 1);
+        tx.sign_with(&sender, CHAIN, false);
+        assert!(matches!(
+            check_transaction(&tx, &account(100, 3), 3, MIN_FEE, CHAIN, None),
+            Err(AdmissionError::Invalid(_))
+        ));
+        assert_eq!(
+            check_transaction(
+                &tx,
+                &account(100, 3),
+                3,
+                MIN_FEE,
+                CHAIN,
+                Some(sender.public_key())
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            check_transaction(
+                &tx,
+                &account(100, 3),
+                3,
+                MIN_FEE,
+                CHAIN,
+                Some(key(2).public_key())
+            ),
+            Err(AdmissionError::Invalid(_))
+        ));
+    }
+
+    /// The worker's signature is checked against its owner's committed key: none, or another
+    /// key, is refused.
+    #[test]
+    fn test_receipt_needs_the_worker_owners_committed_key() {
+        let (w, funded) = (worker(), account(100, 0));
+        let params = params();
+        let stranger = key(79);
+        let ctx = |worker_key| ReceiptContext {
+            network: CHAIN,
+            params: &params,
+            task_settled: false,
+            worker: Some(&w),
+            client: Some(&funded),
+            allowance: 100,
+            worker_key,
+        };
+        assert!(matches!(
+            check_receipt(&signed_receipt(), &ctx(None)),
+            Err(AdmissionError::Invalid(_))
+        ));
+        assert!(matches!(
+            check_receipt(&signed_receipt(), &ctx(Some(stranger.public_key()))),
+            Err(AdmissionError::Invalid(_))
+        ));
     }
 }

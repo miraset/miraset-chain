@@ -5,6 +5,7 @@
 
 use ed25519_dalek::SigningKey;
 use miraset_chain::app::MirasetApp;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
@@ -47,7 +48,7 @@ fn start_params(
     extra: &[(&str, u64)],
     params: &miraset_chain::core::types::ProtocolParams,
 ) -> MirasetNode<MemKVStore, ChannelNetwork> {
-    let validator = key(150);
+    let validator = SigningKey::from_bytes(&[150; 32]);
     let vk = validator.verifying_key();
     let kv = MemKVStore::new();
     let parties = pocc.genesis_accounts();
@@ -65,7 +66,7 @@ fn start_params(
 fn allow(
     node: &MirasetNode<MemKVStore, ChannelNetwork>,
     pocc: &Pocc,
-    client: &SigningKey,
+    client: &PqSigningKey,
     amount: u64,
 ) {
     assert!(
@@ -221,7 +222,7 @@ fn test_a_settled_task_is_never_paid_twice() {
 fn test_rewards_are_minted_only_by_governance_once_per_epoch() {
     let mut pocc = Pocc::new("worker-epoch", 164);
     let client = address(&key(153));
-    let stranger: SigningKey = key(154);
+    let stranger: PqSigningKey = key(154);
     // Funded, so its rollover can only fail for lack of authority.
     let stranger_address = address(&stranger);
     let node = start_with(&mut pocc, &client, &[(stranger_address.as_str(), 1_000)]);
@@ -236,7 +237,7 @@ fn test_rewards_are_minted_only_by_governance_once_per_epoch() {
         1,
     );
     rogue.payload = 0u64.to_be_bytes().to_vec();
-    rogue.sign_with(&stranger, pocc.network);
+    rogue.sign_with(&stranger, pocc.network, true);
     assert!(node.mempool().insert_tx(rogue).is_ok());
     assert!(node.mempool().insert_tx(pocc.close_epoch(0, 5)).is_ok());
     let height = node.highest_committed_height().unwrap_or(0);
@@ -309,7 +310,7 @@ fn test_receipts_need_the_clients_allowance() {
         serde_json::from_slice(&stray.payload).unwrap();
     action.coordinator = address(&key(168));
     stray.payload = action.to_bytes().unwrap();
-    stray.sign_with(&client_key, pocc.network);
+    stray.sign_with(&client_key, pocc.network, true);
     assert!(node.submit_transaction(stray).is_err());
 
     let height = node.highest_committed_height().unwrap();
@@ -382,7 +383,7 @@ fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
         unbond,
     )
     .unwrap();
-    tx.sign_with(&pocc.worker_owner, pocc.network);
+    tx.sign_with(&pocc.worker_owner, pocc.network, true);
     assert!(node.submit_transaction(tx).is_ok());
     wait("unbonded", || {
         node.get_worker(&pocc.worker_id).is_some_and(|w| !w.active)

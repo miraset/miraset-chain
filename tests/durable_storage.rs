@@ -1,5 +1,6 @@
 use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::{NetworkId, Transaction};
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
@@ -25,8 +26,8 @@ fn test_node_consensus_with_durable_redb() {
 
     let signing_key = SigningKey::from_bytes(&[10u8; 32]);
     let vk = signing_key.verifying_key();
-    let alice_key = SigningKey::from_bytes(&[11u8; 32]);
-    let alice_addr = hex::encode(alice_key.verifying_key().to_bytes());
+    let alice_key = PqSigningKey::from_seed(&[11u8; 32]);
+    let alice_addr = alice_key.address();
     let hub = ChannelNetworkHub::new();
     let network = ChannelNetwork::new(vk, hub);
     let kv_store = RedbKVStore::open(&db_path).expect("failed to open redb store");
@@ -68,7 +69,7 @@ fn test_node_consensus_with_durable_redb() {
         node.allowance(&alice_addr, &coordinator) == 500
     });
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 2_000, 100);
-    tx.sign_with(&alice_key, node.network_id());
+    tx.sign_with(&alice_key, node.network_id(), true);
     assert!(node.submit_transaction(tx).is_ok());
     assert!(
         node.submit_receipt(pocc.receipt("redb_task_01", &alice_addr, 250))

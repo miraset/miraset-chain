@@ -2,6 +2,7 @@ use crate::core::types::{
     AccountState, BlockPayload, ComputeReceipt, EpochInfo, NetworkId, ProtocolParams, Transaction,
     WorkerInfo,
 };
+use crate::crypto::PqPublicKey;
 use crate::mempool::{Mempool, ReceiptVerdict, TxVerdict};
 use hotstuff_rs::app::{
     App, ProduceBlockRequest, ProduceBlockResponse, ValidateBlockRequest, ValidateBlockResponse,
@@ -133,6 +134,23 @@ impl MirasetApp {
         let mut key = b"acc:".to_vec();
         key.extend_from_slice(address.as_bytes());
         key
+    }
+
+    /// State key of the public key registered for `address` (raw tagged bytes; written once, by
+    /// the first transaction that carries it).
+    pub fn public_key_key(address: &str) -> Vec<u8> {
+        let mut key = b"pk:".to_vec();
+        key.extend_from_slice(address.as_bytes());
+        key
+    }
+
+    /// The public key registered for `address`, if any.
+    pub(crate) fn read_public_key<K: KVStore>(
+        tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
+        address: &str,
+    ) -> Option<PqPublicKey> {
+        tree.app_state(&Self::public_key_key(address))
+            .and_then(|bytes| PqPublicKey::from_bytes(&bytes).ok())
     }
 
     pub fn worker_key(worker_id: &str) -> Vec<u8> {
@@ -285,7 +303,7 @@ impl MirasetApp {
         tx: &Transaction,
         sender_acc: &AccountState,
     ) -> Result<AccountState, &'static str> {
-        tx.verify_signature(TEST_NETWORK)?;
+        tx.verify_signature(TEST_NETWORK, None)?;
         Self::apply_signed_transaction_to_sender(tx, sender_acc)
     }
 
@@ -357,14 +375,12 @@ impl MirasetApp {
     ) -> Option<(AppStateUpdates, [u8; 32])> {
         // Signatures first, across threads; execution then skips them (see signatures.rs).
         let start = std::time::Instant::now();
-        let signatures_ok = signatures::all_valid(cache, &payload.transactions, network);
+        let keys = signatures::registered_keys(tree, &payload.transactions);
+        let verified = signatures::verified_block(cache, &payload.transactions, network, &keys);
         phases.signatures = start.elapsed();
-        if !signatures_ok {
-            return None;
-        }
         let start = std::time::Instant::now();
         let mut execution =
-            BlockExecution::new(tree, network).with_signatures(SignatureCheck::AllVerified);
+            BlockExecution::new(tree, network).with_signatures(SignatureCheck::Verified(verified?));
         execution.set_block_time(tree, payload.timestamp_ms)?;
         for tx in &payload.transactions {
             execution.apply_transaction(tree, tx)?;
@@ -401,10 +417,13 @@ impl<K: KVStore> App<K> for MirasetApp {
         let build_start = std::time::Instant::now();
         let tree = request.block_tree();
         // Verify pending signatures across threads (each once while it waits in the pool).
+        let pending = self.mempool.pending_txs();
+        let keys = signatures::registered_keys(tree, &pending);
         let verified = signatures::verified_pending(
             self.mempool.signature_cache(),
-            &self.mempool.pending_txs(),
+            &pending,
             self.network,
+            &keys,
         );
         // Block time: the local clock, but always after the parent block's (TODO 8.5.1).
         let timestamp_ms = now_ms().max(Self::read_chain_time_ms(tree).saturating_add(1));
@@ -699,9 +718,7 @@ mod tests {
 
     #[test]
     fn test_compute_receipt_signature_verification() {
-        use ed25519_dalek::SigningKey;
-
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+        let signing_key = crate::crypto::PqSigningKey::from_seed(&[42u8; 32]);
         let mut receipt = ComputeReceipt::new(
             "task_crypto_1",
             "alice",
@@ -714,25 +731,33 @@ mod tests {
             90,
         );
 
+        let key = signing_key.public_key();
         // Before signing, signature is empty and must be rejected.
-        assert!(receipt.verify_signature(TEST_NETWORK).is_err());
+        assert!(receipt.verify_signature(TEST_NETWORK, key).is_err());
 
         // Sign with key
         receipt.sign_with(&signing_key, TEST_NETWORK);
         assert!(!receipt.signature.is_empty());
-        assert!(!receipt.coordinator_pubkey.is_empty());
+        assert_eq!(receipt.coordinator, signing_key.address());
 
         // Valid signature verifies ok, on its own network only
-        assert!(receipt.verify_signature(TEST_NETWORK).is_ok());
+        assert!(receipt.verify_signature(TEST_NETWORK, key).is_ok());
         assert!(
             receipt
-                .verify_signature(NetworkId::from_bytes([0x14; 32]))
+                .verify_signature(NetworkId::from_bytes([0x14; 32]), key)
+                .is_err()
+        );
+        // Only against the key of the coordinator the receipt names.
+        let other = crate::crypto::PqSigningKey::from_seed(&[43u8; 32]);
+        assert!(
+            receipt
+                .verify_signature(TEST_NETWORK, other.public_key())
                 .is_err()
         );
 
         // Tampering with payload fails verification
         receipt.tokens_computed = 9999;
-        assert!(receipt.verify_signature(TEST_NETWORK).is_err());
+        assert!(receipt.verify_signature(TEST_NETWORK, key).is_err());
     }
 
     #[test]
@@ -747,12 +772,10 @@ mod tests {
 
     #[test]
     fn test_apply_transaction_rejects_wrong_nonce() {
-        use ed25519_dalek::SigningKey;
-
-        let key = SigningKey::from_bytes(&[21u8; 32]);
-        let addr = hex::encode(key.verifying_key().to_bytes());
+        let key = crate::crypto::PqSigningKey::from_seed(&[21u8; 32]);
+        let addr = key.address();
         let mut tx = Transaction::new(&addr, 5, "bob", 100, 5); // account is at nonce 0
-        tx.sign_with(&key, TEST_NETWORK);
+        tx.sign_with(&key, TEST_NETWORK, true);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -763,12 +786,10 @@ mod tests {
 
     #[test]
     fn test_apply_transaction_rejects_replay() {
-        use ed25519_dalek::SigningKey;
-
-        let key = SigningKey::from_bytes(&[23u8; 32]);
-        let addr = hex::encode(key.verifying_key().to_bytes());
+        let key = crate::crypto::PqSigningKey::from_seed(&[23u8; 32]);
+        let addr = key.address();
         let mut tx = Transaction::new(&addr, 0, "bob", 100, 5);
-        tx.sign_with(&key, TEST_NETWORK);
+        tx.sign_with(&key, TEST_NETWORK, true);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -785,12 +806,10 @@ mod tests {
 
     #[test]
     fn test_apply_transaction_accepts_valid_signed_tx() {
-        use ed25519_dalek::SigningKey;
-
-        let key = SigningKey::from_bytes(&[22u8; 32]);
-        let addr = hex::encode(key.verifying_key().to_bytes());
+        let key = crate::crypto::PqSigningKey::from_seed(&[22u8; 32]);
+        let addr = key.address();
         let mut tx = Transaction::new(&addr, 0, "bob", 100, 5);
-        tx.sign_with(&key, TEST_NETWORK);
+        tx.sign_with(&key, TEST_NETWORK, true);
 
         let sender_acc = AccountState {
             balance: 1_000,
@@ -804,13 +823,11 @@ mod tests {
 
     #[test]
     fn test_apply_transaction_rejects_arithmetic_overflow() {
-        use ed25519_dalek::SigningKey;
-
-        let key = SigningKey::from_bytes(&[24u8; 32]);
-        let addr = hex::encode(key.verifying_key().to_bytes());
+        let key = crate::crypto::PqSigningKey::from_seed(&[24u8; 32]);
+        let addr = key.address();
         // amount + fee overflows u64::MAX
         let mut tx = Transaction::new(&addr, 0, "bob", u64::MAX, 10);
-        tx.sign_with(&key, TEST_NETWORK);
+        tx.sign_with(&key, TEST_NETWORK, true);
 
         let sender_acc = AccountState {
             balance: u64::MAX,

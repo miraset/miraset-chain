@@ -4,6 +4,7 @@
 
 use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::{NetworkId, Transaction};
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::{InsertError, Mempool};
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{
@@ -33,13 +34,18 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn address(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+fn address(key: &PqSigningKey) -> String {
+    key.address()
 }
 
-fn transfer(net: NetworkId, from: &SigningKey, nonce: u64, to: &str, amount: u64) -> Transaction {
+/// A hybrid account key (transactions); `key` makes validator keys.
+fn account(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
+}
+
+fn transfer(net: NetworkId, from: &PqSigningKey, nonce: u64, to: &str, amount: u64) -> Transaction {
     let mut tx = Transaction::new(address(from), nonce, to, amount, 1);
-    tx.sign_with(from, net);
+    tx.sign_with(from, net, true);
     tx
 }
 
@@ -105,7 +111,7 @@ fn wait(deadline: Duration, what: &str, mut done: impl FnMut() -> bool) -> Durat
 
 #[test]
 fn test_full_mempool_is_finalized_quickly() {
-    let alice = key(41);
+    let alice = account(41);
     let alice_addr = address(&alice);
     let accounts = [(alice_addr.as_str(), BALANCE)];
     let net = network(&accounts);
@@ -131,10 +137,10 @@ fn test_full_mempool_is_finalized_quickly() {
 
 #[test]
 fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
-    let alice = key(42);
-    let carol = key(43);
-    let dave = key(44);
-    let forger = key(45);
+    let alice = account(42);
+    let carol = account(43);
+    let dave = account(44);
+    let forger = account(45);
     let (alice_addr, carol_addr, dave_addr) = (address(&alice), address(&carol), address(&dave));
     let accounts = [
         (alice_addr.as_str(), 1_000),
@@ -158,7 +164,7 @@ fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
     );
     // Carol: signed by someone else (forged sender).
     let mut forged = Transaction::new(&carol_addr, 0, "bob", 10, 1);
-    forged.sign_with(&forger, net);
+    forged.sign_with(&forger, net, true);
     assert!(mempool.insert_tx(forged).is_ok());
     // Dave: first transfer spends almost everything, the second cannot be funded after it.
     assert!(
@@ -224,16 +230,16 @@ fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
 /// still commit.
 #[test]
 fn test_unappliable_high_fee_chains_do_not_crowd_out_valid_transactions() {
-    let alice = key(47);
+    let alice = account(47);
     let alice_addr = address(&alice);
     let accounts = [(alice_addr.as_str(), BALANCE)];
     let net = network(&accounts);
     let mempool = Mempool::new();
     for seed in 0..500u32 {
         let bytes = Sha256::digest(seed.to_be_bytes());
-        let squatter = SigningKey::from_bytes(&bytes.into());
+        let squatter = PqSigningKey::from_seed(&bytes.into());
         let mut tx = Transaction::new(address(&squatter), 1, "bob", 1, 1_000);
-        tx.sign_with(&squatter, net);
+        tx.sign_with(&squatter, net, true);
         assert!(mempool.insert_tx(tx).is_ok());
     }
     assert!(
@@ -253,10 +259,10 @@ fn test_unappliable_high_fee_chains_do_not_crowd_out_valid_transactions() {
 /// high-fee ones cannot exhaust the producer's failure budget and keep a valid transaction out.
 #[test]
 fn test_candidates_that_fail_execution_are_evicted_and_do_not_block_progress() {
-    let alice = key(48);
+    let alice = account(48);
     let alice_addr = address(&alice);
-    let squatters: Vec<SigningKey> = (0..300u32)
-        .map(|seed| SigningKey::from_bytes(&Sha256::digest((seed + 1_000).to_be_bytes()).into()))
+    let squatters: Vec<PqSigningKey> = (0..300u32)
+        .map(|seed| PqSigningKey::from_seed(&Sha256::digest((seed + 1_000).to_be_bytes()).into()))
         .collect();
     let addresses: Vec<String> = squatters.iter().map(address).collect();
     let mut accounts: Vec<(&str, u64)> = addresses.iter().map(|a| (a.as_str(), 10_000)).collect();
@@ -267,7 +273,7 @@ fn test_candidates_that_fail_execution_are_evicted_and_do_not_block_progress() {
     for squatter in &squatters {
         let mut tx = Transaction::new(address(squatter), 0, "system:worker_registry", 1, 1_000);
         tx.payload = b"not a worker action".to_vec();
-        tx.sign_with(squatter, net);
+        tx.sign_with(squatter, net, true);
         assert!(mempool.insert_tx(tx).is_ok());
     }
     assert!(
@@ -296,8 +302,8 @@ fn test_candidates_that_fail_execution_are_evicted_and_do_not_block_progress() {
 /// a copy of the block state) while the sender's other candidates are dropped with it.
 #[test]
 fn test_self_transfer_plain_system_recipient_and_failed_system_call() {
-    let frank = key(46);
-    let erin = key(47);
+    let frank = account(46);
+    let erin = account(47);
     let (frank_addr, erin_addr) = (address(&frank), address(&erin));
     let accounts = [(frank_addr.as_str(), 1_000), (erin_addr.as_str(), 1_000)];
     let net = network(&accounts);
@@ -315,7 +321,7 @@ fn test_self_transfer_plain_system_recipient_and_failed_system_call() {
     // An allowance must carry amount 0; this one fails inside the system call, after the
     // sender's nonce and fee were already applied on the trial copy.
     let mut bad_allowance = Transaction::new(&erin_addr, 0, "system:allowance", 5, 1);
-    bad_allowance.sign_with(&erin, net);
+    bad_allowance.sign_with(&erin, net, true);
     assert!(mempool.insert_tx(bad_allowance).is_ok());
 
     let node = start(&accounts, mempool);
@@ -341,7 +347,7 @@ fn test_self_transfer_plain_system_recipient_and_failed_system_call() {
 /// RPC admission only once it is pooled: refused submissions leave nothing behind.
 #[test]
 fn test_admission_records_signatures_only_for_pooled_transactions() {
-    let gina = key(48);
+    let gina = account(48);
     let gina_addr = address(&gina);
     let node = start(&[(gina_addr.as_str(), 100)], Mempool::new());
     let net = node.network_id();

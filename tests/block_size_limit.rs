@@ -8,6 +8,7 @@ use miraset_chain::app::chain_app::block_budget::{
 };
 use miraset_chain::app::chain_app::{MAX_BLOCK_BYTES, RECEIPT_RESERVED_BYTES};
 use miraset_chain::core::types::{BlockPayload, Transaction};
+use miraset_chain::crypto::{PUBLIC_KEY_BYTES, PqSigningKey, SIGNATURE_BYTES};
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
@@ -31,13 +32,18 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn address(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+fn address(key: &PqSigningKey) -> String {
+    key.address()
+}
+
+/// A hybrid account key (transactions); `key` makes validator keys.
+fn account(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
 #[test]
 fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
-    let senders: Vec<SigningKey> = (0..SENDERS).map(|i| key(120 + i)).collect();
+    let senders: Vec<PqSigningKey> = (0..SENDERS).map(|i| account(120 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let validator = key(119);
     let vk = validator.verifying_key();
@@ -77,13 +83,20 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
     });
     let start_height = node.highest_committed_height().unwrap();
 
+    // Signed first, then pooled at once: hybrid signing and admission are slow enough in a
+    // debug build that blocks would be cut before the backlog is pooled. This test is about
+    // packing blocks, not admission; the leader's pre-pass still verifies every signature.
+    let mut backlog = Vec::new();
     for nonce in 0..PER_SENDER {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender, node.network_id());
-            node.submit_transaction(tx).expect("admitted");
+            tx.sign_with(sender, node.network_id(), true);
+            backlog.push(tx);
         }
+    }
+    for tx in backlog {
+        node.mempool().insert_tx(tx).expect("pooled");
     }
     let total = u64::from(SENDERS) * PER_SENDER;
     wait_until(Duration::from_secs(60), "backlog committed", &|| {
@@ -110,10 +123,12 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
     );
     let (largest_txs, largest_bytes) = blocks.iter().copied().max_by_key(|b| b.1).unwrap();
     assert!(largest_txs > 120, "still the old count limit: {blocks:?}");
-    // Full to within one transaction of the transaction budget.
+    // Full to within one transaction of the transaction budget (each carries its hybrid public
+    // key and signature besides the payload).
     let tx_budget = MAX_BLOCK_BYTES - RECEIPT_RESERVED_BYTES;
+    let tx_bytes = TX_PAYLOAD + PUBLIC_KEY_BYTES + SIGNATURE_BYTES + 1024;
     assert!(
-        largest_bytes > tx_budget - 2 * (TX_PAYLOAD + 1024),
+        largest_bytes > tx_budget - 2 * tx_bytes,
         "largest block {largest_bytes} bytes, budget {tx_budget}"
     );
     assert!(blocks.len() >= 2, "the backlog cannot fit one block");
@@ -124,7 +139,7 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
 /// commit, so an 8 MB backlog is spread over several blocks instead of one full block.
 #[test]
 fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
-    let senders: Vec<SigningKey> = (0..SENDERS).map(|i| key(150 + i)).collect();
+    let senders: Vec<PqSigningKey> = (0..SENDERS).map(|i| account(150 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let validator = key(149);
     let vk = validator.verifying_key();
@@ -180,7 +195,7 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender, node.network_id());
+            tx.sign_with(sender, node.network_id(), true);
             node.submit_transaction(tx).expect("admitted");
         }
     }
@@ -226,7 +241,7 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
 /// block, so it cannot keep every block empty while the budget stays at its floor.
 #[test]
 fn test_an_item_larger_than_the_shrunk_budget_still_commits() {
-    let sender = key(180);
+    let sender = account(180);
     let addr = address(&sender);
     let validator = key(179);
     let vk = validator.verifying_key();
@@ -270,7 +285,7 @@ fn test_an_item_larger_than_the_shrunk_budget_still_commits() {
     };
     let mut tx = Transaction::new(&addr, 0, "bob", 1, 1);
     tx.payload = vec![7; 300 * 1024];
-    tx.sign_with(&sender, node.network_id());
+    tx.sign_with(&sender, node.network_id(), true);
     let tx_bytes = tx.to_canonical_bytes().expect("canonical").len();
     assert!(tx_bytes > MIN_BLOCK_BUDGET_BYTES);
     node.submit_transaction(tx).expect("admitted");

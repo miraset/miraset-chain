@@ -1,12 +1,14 @@
 //! PoCC settlement parties for tests (TODO 8.5.1): a genesis coordinator and governance key, and
-//! a worker whose owner key registers a bond and signs receipts.
+//! a worker whose owner key registers a bond and signs receipts. Keys are hybrid account keys;
+//! fixture transactions always carry the sender's public key, so they are valid whether or not
+//! an earlier one has committed.
 #![allow(dead_code)]
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::{
     AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
     WorkerBondAction,
 };
+use miraset_chain::crypto::PqSigningKey;
 
 /// The chain id the PoCC test node runs (genesis and `NodeConfig::devnet`).
 pub const CHAIN_ID: u64 = 1337;
@@ -17,19 +19,24 @@ pub const EPOCH_SECONDS: u64 = 1;
 /// Fee on fixture transactions.
 pub const FEE: u64 = 1;
 
-pub fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+pub fn key(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
-pub fn address(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+pub fn address(key: &PqSigningKey) -> String {
+    key.address()
+}
+
+/// The hex public key of `key`, as genesis lists protocol authorities.
+pub fn public_hex(key: &PqSigningKey) -> String {
+    key.public_key().to_hex()
 }
 
 /// Coordinator (seed 200), governance (201) and one worker whose owner is seed 202.
 pub struct Pocc {
-    pub coordinator: SigningKey,
-    pub governance: SigningKey,
-    pub worker_owner: SigningKey,
+    pub coordinator: PqSigningKey,
+    pub governance: PqSigningKey,
+    pub worker_owner: PqSigningKey,
     pub worker_id: String,
     /// What the parties sign for: set it to the node's `network_id()` once the node runs.
     pub network: NetworkId,
@@ -54,8 +61,8 @@ impl Pocc {
 
     pub fn params(&self) -> ProtocolParams {
         ProtocolParams {
-            coordinators: vec![address(&self.coordinator)],
-            governance: vec![address(&self.governance)],
+            coordinators: vec![public_hex(&self.coordinator)],
+            governance: vec![public_hex(&self.governance)],
             price_per_token: PRICE_PER_TOKEN,
             epoch_reward_budget: EPOCH_REWARD_BUDGET,
             epoch_seconds: EPOCH_SECONDS,
@@ -89,7 +96,7 @@ impl Pocc {
         };
         let mut tx =
             Transaction::new_worker_bond(self.owner_address(), nonce, FEE, action).unwrap();
-        tx.sign_with(&self.worker_owner, self.network);
+        tx.sign_with(&self.worker_owner, self.network, true);
         tx
     }
 
@@ -122,19 +129,19 @@ impl Pocc {
     pub fn governance_tx(&self, nonce: u64, recipient: &str, payload: Vec<u8>) -> Transaction {
         let mut tx = Transaction::new(self.governance_address(), nonce, recipient, 0, FEE);
         tx.payload = payload;
-        tx.sign_with(&self.governance, self.network);
+        tx.sign_with(&self.governance, self.network, true);
         tx
     }
 
     /// `client` allows the fixture coordinator to charge it up to `amount` (TODO 8.5.1).
-    pub fn allow(&self, client: &SigningKey, nonce: u64, amount: u64) -> Transaction {
+    pub fn allow(&self, client: &PqSigningKey, nonce: u64, amount: u64) -> Transaction {
         let action = AllowanceAction {
             coordinator: address(&self.coordinator),
             amount,
         };
         let mut tx = Transaction::new(address(client), nonce, "system:allowance", 0, FEE);
         tx.payload = action.to_bytes().unwrap();
-        tx.sign_with(client, self.network);
+        tx.sign_with(client, self.network, true);
         tx
     }
 

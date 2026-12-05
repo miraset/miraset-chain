@@ -12,8 +12,8 @@ use crate::core::types::{
     AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams,
     Transaction, WorkerBondAction,
 };
+use crate::crypto::PqSigningKey;
 use crate::rpc::{AllowanceResponse, ApiResponse, HealthResponse, TaskSettlementResponse};
-use ed25519_dalek::SigningKey;
 use hyper::StatusCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -105,7 +105,7 @@ pub struct TransferStream {
     pub index: usize,
     /// The chain the transfers are signed for.
     pub network: NetworkId,
-    pub key: SigningKey,
+    pub key: PqSigningKey,
     pub recipient: String,
 }
 
@@ -194,9 +194,9 @@ pub struct ReceiptStream {
     pub network: NetworkId,
     pub run_id: u64,
     /// The devnet's genesis coordinator key.
-    pub coordinator: SigningKey,
+    pub coordinator: PqSigningKey,
     /// Owner key of this stream's registered worker; signs every receipt as the worker.
-    pub worker_owner: SigningKey,
+    pub worker_owner: PqSigningKey,
     pub price_per_token: u64,
     /// Funded client accounts that allowed the coordinator to charge them, used in turn.
     pub clients: Vec<String>,
@@ -310,7 +310,7 @@ pub async fn set_allowances(
     client: &RpcClient,
     node_url: &str,
     network: NetworkId,
-    clients: &[SigningKey],
+    clients: &[PqSigningKey],
     coordinator: &str,
     amount: u64,
     timeout: Duration,
@@ -331,7 +331,7 @@ pub async fn set_allowances(
         tx.payload = action
             .to_bytes()
             .map_err(|e| FundingError::Setup(e.to_string()))?;
-        tx.sign_with(key, network);
+        tx.sign_with(key, network, true);
         match client.post_json(&submit, &tx).await {
             Ok(status) if status.is_success() => {}
             Ok(status) => {
@@ -369,7 +369,7 @@ pub async fn register_workers(
     client: &RpcClient,
     node_url: &str,
     network: NetworkId,
-    workers: &[(SigningKey, String)],
+    workers: &[(PqSigningKey, String)],
     timeout: Duration,
 ) -> Result<(), FundingError> {
     let submit = format!("{node_url}/v1/transactions");
@@ -383,7 +383,7 @@ pub async fn register_workers(
         let mut tx =
             Transaction::new_worker_bond(workload::address(owner), 0, TRANSFER_FEE, action)
                 .map_err(|e| FundingError::Setup(e.to_string()))?;
-        tx.sign_with(owner, network);
+        tx.sign_with(owner, network, true);
         match client.post_json(&submit, &tx).await {
             Ok(status) if status.is_success() => {}
             Ok(status) => {
@@ -417,7 +417,7 @@ pub async fn fund(
     client: &RpcClient,
     node_url: &str,
     network: NetworkId,
-    faucet: &SigningKey,
+    faucet: &PqSigningKey,
     recipients: &[String],
     amount: u64,
     timeout: Duration,

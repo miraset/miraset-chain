@@ -122,6 +122,7 @@ impl StateSnapshot {
 
 fn is_app_state_key(key: &[u8]) -> bool {
     key.starts_with(b"acc:")
+        || key.starts_with(b"pk:")
         || key.starts_with(b"worker:")
         || key.starts_with(b"workers:")
         || key.starts_with(b"epoch:")

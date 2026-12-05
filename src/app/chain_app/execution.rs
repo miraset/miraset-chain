@@ -12,10 +12,12 @@ use crate::core::types::{
     MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction, WorkerBondAction, WorkerInfo,
     compute_state_commitment,
 };
+use crate::crypto::PqPublicKey;
 use hotstuff_rs::block_tree::accessors::app::AppBlockTreeView;
 use hotstuff_rs::block_tree::pluggables::KVStore;
 use hotstuff_rs::types::update_sets::AppStateUpdates;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const WORKER_IDS_KEY: &[u8] = b"workers:all_ids";
 
@@ -26,6 +28,9 @@ pub(super) struct BlockExecution {
     updates: AppStateUpdates,
     committed_entries: BTreeMap<Vec<u8>, Vec<u8>>,
     local_accounts: BTreeMap<String, AccountState>,
+    /// Public keys this block registers (address -> key), written once each by `finish`.
+    /// Shared, so the per-system-call trial copy of this execution does not copy ~2 KB keys.
+    local_keys: BTreeMap<String, Arc<PqPublicKey>>,
     local_workers: BTreeMap<String, WorkerInfo>,
     local_tasks: BTreeSet<String>,
     /// Allowances changed in this block: `(client, coordinator)` -> remaining.
@@ -52,6 +57,7 @@ impl BlockExecution {
             updates: AppStateUpdates::new(),
             committed_entries: BTreeMap::new(),
             local_accounts: BTreeMap::new(),
+            local_keys: BTreeMap::new(),
             local_workers: BTreeMap::new(),
             local_tasks: BTreeSet::new(),
             local_allowances: BTreeMap::new(),
@@ -75,12 +81,47 @@ impl BlockExecution {
         self
     }
 
-    /// `tx`'s sender after paying for it: signature (unless already verified), nonce, funds.
-    fn charged_sender(&self, tx: &Transaction, sender: &AccountState) -> Option<AccountState> {
+    /// The public key registered for `address` on top of this state.
+    fn registered_key<K: KVStore>(
+        &self,
+        tree: &Tree<'_, '_, K>,
+        address: &str,
+    ) -> Option<PqPublicKey> {
+        self.local_keys
+            .get(address)
+            .map(|key| PqPublicKey::clone(key))
+            .or_else(|| MirasetApp::read_public_key(tree, address))
+    }
+
+    /// `tx`'s sender after paying for it: signature (unless already verified), nonce, funds. A
+    /// transaction without a key needs its sender's key registered by now, whatever the
+    /// pre-pass found, so validators and the leader apply one rule.
+    fn charged_sender<K: KVStore>(
+        &self,
+        tree: &Tree<'_, '_, K>,
+        tx: &Transaction,
+        sender: &AccountState,
+    ) -> Option<AccountState> {
+        let registered = self.registered_key(tree, &tx.sender);
+        if tx.pubkey.is_empty() && registered.is_none() {
+            return None;
+        }
         if self.signatures.needs_check(tx, self.network) {
-            tx.verify_signature(self.network).ok()?;
+            tx.verify_signature(self.network, registered.as_ref())
+                .ok()?;
         }
         MirasetApp::apply_signed_transaction_to_sender(tx, sender).ok()
+    }
+
+    /// Register the key `tx` carries for its sender, if the sender has none yet. Call only once
+    /// `tx` is known to apply: its signature, and so the key's address, were checked.
+    fn register_key<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, tx: &Transaction) {
+        if tx.pubkey.is_empty() || self.registered_key(tree, &tx.sender).is_some() {
+            return;
+        }
+        if let Ok(key) = PqPublicKey::from_hex(&tx.pubkey) {
+            self.local_keys.insert(tx.sender.clone(), Arc::new(key));
+        }
     }
 
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
@@ -168,12 +209,11 @@ impl BlockExecution {
             return None;
         }
         let action: AllowanceAction = serde_json::from_slice(&tx.payload).ok()?;
-        // Only for genesis coordinators: anything else would only add state (review M3).
+        // Only for genesis coordinators (by exact, lowercase address): anything else would
+        // only add state (review M3).
         if !self.params.is_coordinator(&action.coordinator) {
             return None;
         }
-        let key: [u8; 32] = hex::decode(&action.coordinator).ok()?.try_into().ok()?;
-        ed25519_dalek::VerifyingKey::from_bytes(&key).ok()?;
         self.set_allowance(&tx.sender, &action.coordinator, action.amount);
         Some(())
     }
@@ -198,9 +238,10 @@ impl BlockExecution {
         let sender_acc = self.take_account(tree, &tx.sender);
         // Reject an unsigned/forged sender, a replayed or out-of-order nonce, overflow, or
         // insufficient funds.
-        let updated_sender = self.charged_sender(tx, &sender_acc)?;
+        let updated_sender = self.charged_sender(tree, tx, &sender_acc)?;
         self.local_accounts
             .insert(tx.sender.clone(), updated_sender);
+        self.register_key(tree, tx);
 
         match tx.recipient.as_str() {
             "system:allowance" => self.apply_allowance(tx),
@@ -245,7 +286,7 @@ impl BlockExecution {
     ) -> Option<()> {
         // Reject an unsigned/forged sender, a replayed or out-of-order nonce, overflow, or
         // insufficient funds.
-        let updated_sender = self.charged_sender(tx, &self.account(tree, &tx.sender))?;
+        let updated_sender = self.charged_sender(tree, tx, &self.account(tree, &tx.sender))?;
         let mut recipient = if tx.recipient == tx.sender {
             updated_sender.clone()
         } else {
@@ -255,6 +296,7 @@ impl BlockExecution {
         self.local_accounts
             .insert(tx.sender.clone(), updated_sender);
         self.local_accounts.insert(tx.recipient.clone(), recipient);
+        self.register_key(tree, tx);
         Some(())
     }
 
@@ -457,10 +499,10 @@ impl BlockExecution {
         tree: &Tree<'_, '_, K>,
         receipt: &ComputeReceipt,
     ) -> Option<()> {
-        if !self.params.is_coordinator(&receipt.coordinator_pubkey) {
-            return None;
-        }
-        receipt.verify_signature(self.network).ok()?;
+        let coordinator_key = self.params.coordinator_key(&receipt.coordinator)?;
+        receipt
+            .verify_signature(self.network, &coordinator_key)
+            .ok()?;
 
         let t_key = MirasetApp::task_key(&receipt.task_id);
         if tree.app_state(&t_key).is_some() || self.local_tasks.contains(&receipt.task_id) {
@@ -476,8 +518,9 @@ impl BlockExecution {
         if !worker.active || worker.stake < MIN_WORKER_BOND || worker.owner_address.is_empty() {
             return None;
         }
+        let worker_key = self.registered_key(tree, &worker.owner_address)?;
         receipt
-            .verify_worker_signature(&worker.owner_address, self.network)
+            .verify_worker_signature(&worker_key, self.network)
             .ok()?;
 
         // Every settled job is paid: JobCost = output tokens × PRICE_PER_TOKEN (REWARDS §6),
@@ -500,7 +543,7 @@ impl BlockExecution {
             return None;
         }
         // The client must have allowed this coordinator to charge it at least the cost.
-        let allowed = self.allowance(tree, &receipt.client_address, &receipt.coordinator_pubkey);
+        let allowed = self.allowance(tree, &receipt.client_address, &receipt.coordinator);
         let remaining = allowed.checked_sub(cost)?;
         // Client and owner differ (checked above), so both updates read the unchanged state.
         let mut client = self.account(tree, &receipt.client_address);
@@ -517,11 +560,7 @@ impl BlockExecution {
         let total_receipts = self.current_epoch.total_receipts.checked_add(1)?;
 
         // Every check passed: commit.
-        self.set_allowance(
-            &receipt.client_address,
-            &receipt.coordinator_pubkey,
-            remaining,
-        );
+        self.set_allowance(&receipt.client_address, &receipt.coordinator, remaining);
         self.local_accounts
             .insert(receipt.client_address.clone(), client);
         self.local_accounts
@@ -563,6 +602,9 @@ impl BlockExecution {
             } else {
                 self.put(key, remaining.to_be_bytes().to_vec());
             }
+        }
+        for (addr, key) in std::mem::take(&mut self.local_keys) {
+            self.put(MirasetApp::public_key_key(&addr), key.as_bytes().to_vec());
         }
         for (addr, acc) in std::mem::take(&mut self.local_accounts) {
             let val = serde_json::to_vec(&acc).ok()?;

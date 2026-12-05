@@ -3,6 +3,7 @@
 
 use crate::core::network::parse_hex32;
 use crate::core::types::{NetworkId, ProtocolParams};
+use crate::crypto::PqPublicKey;
 use ed25519_dalek::VerifyingKey;
 use hotstuff_rs::block_tree::pluggables::KVGet;
 use hotstuff_rs::types::data_types::Power;
@@ -86,20 +87,23 @@ impl GenesisConfig {
             validate_host_port(&validator.p2p_addr)?;
         }
         self.protocol.validate()?;
-        // Separate roles (ADR-0007): a validator key is never a coordinator or governance key.
+        // Separate roles (ADR-0007): a validator key is never a coordinator or governance key,
+        // not even as the Ed25519 half of a hybrid authority key.
         for key in self
             .protocol
             .coordinators
             .iter()
             .chain(&self.protocol.governance)
         {
-            if self
-                .validators
-                .iter()
-                .any(|v| v.pubkey.eq_ignore_ascii_case(key))
-            {
+            let ed25519 = PqPublicKey::from_hex(key)
+                .map_err(|e| format!("invalid protocol authority key: {e}"))?
+                .ed25519_bytes();
+            if let Some(validator) = self.validators.iter().find(|v| {
+                hex::decode(&v.pubkey).is_ok_and(|bytes| bytes.as_slice() == ed25519.as_slice())
+            }) {
                 return Err(format!(
-                    "validator key {key} cannot also be a protocol authority"
+                    "validator key {} cannot also be a protocol authority",
+                    validator.pubkey
                 ));
             }
         }
@@ -216,6 +220,15 @@ mod tests {
     use crate::node::init_genesis_with_chain_id;
     use crate::storage::MemKVStore;
     use ed25519_dalek::SigningKey;
+
+    /// A hybrid authority key whose Ed25519 half is the validator key `pubkey(seed)` (the
+    /// hybrid seed split derives a different Ed25519 key, so splice it in).
+    fn authority(seed: u8) -> String {
+        let hybrid = crate::crypto::PqSigningKey::from_seed(&[seed; 32]);
+        let mut bytes = hybrid.public_key().as_bytes().to_vec();
+        bytes[1..33].copy_from_slice(&hex::decode(pubkey(seed)).unwrap());
+        hex::encode(bytes)
+    }
 
     fn pubkey(seed: u8) -> String {
         hex::encode(
@@ -360,12 +373,21 @@ mod tests {
         let parsed: GenesisConfig = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.protocol, ProtocolParams::default());
 
-        genesis.protocol.coordinators = vec![pubkey(7)];
+        genesis.protocol.coordinators = vec![authority(7)];
         assert!(genesis.validate().is_ok());
         assert_ne!(genesis.state_commitment(), without, "params are committed");
-        // A validator key cannot double as a protocol authority.
+        // A validator key cannot double as a protocol authority: not as such (it is no hybrid
+        // key) and not as the Ed25519 half of one.
         genesis.protocol.governance = vec![pubkey(1)];
         assert!(genesis.validate().is_err());
+        genesis.protocol.governance = vec![authority(1)];
+        let error = genesis.validate().unwrap_err();
+        assert!(
+            error.contains("cannot also be a protocol authority"),
+            "{error}"
+        );
+        genesis.protocol.governance = vec![authority(8)];
+        assert!(genesis.validate().is_ok());
     }
 
     /// TODO 8.5.2 F2: the pacemaker epoch length is a genesis parameter, so validators of one

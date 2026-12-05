@@ -9,6 +9,7 @@
 use ed25519_dalek::SigningKey;
 use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
@@ -83,13 +84,10 @@ fn late_validator_syncs(lanes: u8) {
         .map(|(k, a)| (k.verifying_key(), a.to_string()))
         .collect();
     let validator_set: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 100)).collect();
-    let senders: Vec<SigningKey> = (0..SENDERS)
-        .map(|i| SigningKey::from_bytes(&[180 + i; 32]))
+    let senders: Vec<PqSigningKey> = (0..SENDERS)
+        .map(|i| PqSigningKey::from_seed(&[180 + i; 32]))
         .collect();
-    let sender_addrs: Vec<String> = senders
-        .iter()
-        .map(|k| hex::encode(k.verifying_key().to_bytes()))
-        .collect();
+    let sender_addrs: Vec<String> = senders.iter().map(|k| k.address()).collect();
     let mut accounts: Vec<(&str, u64)> =
         sender_addrs.iter().map(|a| (a.as_str(), BALANCE)).collect();
     accounts.push(("bob", 0));
@@ -110,7 +108,7 @@ fn late_validator_syncs(lanes: u8) {
         for (sender, addr) in senders.iter().zip(&sender_addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.payload = vec![7; TX_PAYLOAD];
-            tx.sign_with(sender, running[0].0.network_id());
+            tx.sign_with(sender, running[0].0.network_id(), true);
             for (node, _) in &running {
                 node.submit_transaction(tx.clone()).expect("admitted");
             }

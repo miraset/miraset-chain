@@ -2,22 +2,29 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use super::network::NetworkId;
+use crate::crypto::{PqPublicKey, PqSignature, PqSigningKey};
 
-/// Current canonical protocol encoding version (PRD R03).
-pub const PROTOCOL_ENCODING_VERSION: u8 = 1;
+/// Current canonical protocol encoding version (PRD R03). v2 (2026-12-05,
+/// `docs/adr/proposal-post-quantum-signatures.md`): transaction public keys and signatures are
+/// the hybrid Ed25519 + ML-DSA-65 scheme (`crate::crypto`) and are stored as raw bytes.
+pub const PROTOCOL_ENCODING_VERSION: u8 = 2;
 
 /// Domain-separation tags for cryptographic signing and commitments (PRD R03).
 /// Transaction signatures. v3 (network-binding proposal, 2026-11-29) binds the network id in
 /// place of v2's numeric chain id.
-pub const DOMAIN_TX_SIGN_V3: &[u8] = b"MIRASET:TX:SIGN:v3";
+/// v4 (post-quantum proposal, 2026-12-05): signed by the hybrid scheme; `sender` is an address
+/// (a hash of the public key), not the key.
+pub const DOMAIN_TX_SIGN_V4: &[u8] = b"MIRASET:TX:SIGN:v4";
 pub const DOMAIN_TX_COMMIT_V1: &[u8] = b"MIRASET:TX:COMMIT:v1";
-/// Coordinator signatures over a receipt. v3 binds the network id after the domain, so a
-/// receipt signed for one network never verifies on another that shares keys (v2 bound only
-/// the chain id).
-pub const DOMAIN_RECEIPT_SIGN_V3: &[u8] = b"MIRASET:RECEIPT:SIGN:v3";
+/// Coordinator signatures over a receipt. The network id follows the domain, so a receipt
+/// signed for one network never verifies on another that shares keys (since v3).
+/// v4 (post-quantum proposal, 2026-12-05): hybrid signatures; the signed bytes also name the
+/// coordinator address, which replaces the coordinator's public key in the receipt.
+pub const DOMAIN_RECEIPT_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:SIGN:v4";
 /// Worker signatures sign the receipt under their own domain (the signer's role), so a
 /// coordinator signature can never stand in for a worker's (or the reverse).
-pub const DOMAIN_RECEIPT_WORKER_SIGN_V3: &[u8] = b"MIRASET:RECEIPT:WORKER:v3";
+/// v4: the worker's hybrid signature, by the key registered for the worker's owner address.
+pub const DOMAIN_RECEIPT_WORKER_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:WORKER:v4";
 pub const DOMAIN_RECEIPT_COMMIT_V1: &[u8] = b"MIRASET:RECEIPT:COMMIT:v1";
 pub const DOMAIN_BLOCK_COMMIT_V1: &[u8] = b"MIRASET:BLOCK:COMMIT:v1";
 pub const DOMAIN_STATE_COMMIT_V1: &[u8] = b"MIRASET:STATE:COMMIT:v1";
@@ -235,7 +242,7 @@ impl Transaction {
     /// shares keys, state and nonces (TX:SIGN:v3).
     pub fn canonical_sign_bytes(&self, network: NetworkId) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(DOMAIN_TX_SIGN_V3);
+        bytes.extend_from_slice(DOMAIN_TX_SIGN_V4);
         bytes.extend_from_slice(network.as_bytes());
         bytes.push(self.version);
         write_length_prefixed(&mut bytes, self.sender.as_bytes());
@@ -244,6 +251,9 @@ impl Transaction {
         bytes.extend_from_slice(&self.amount.to_be_bytes());
         bytes.extend_from_slice(&self.fee.to_be_bytes());
         write_length_prefixed(&mut bytes, &self.payload);
+        // The carried key (or its absence) is signed too, so a relay cannot add or strip it
+        // and give one signed transaction two digests.
+        write_length_prefixed(&mut bytes, self.pubkey.as_bytes());
         bytes
     }
 
@@ -261,8 +271,14 @@ impl Transaction {
         buf.extend_from_slice(&self.amount.to_be_bytes());
         buf.extend_from_slice(&self.fee.to_be_bytes());
         write_length_prefixed(&mut buf, &self.payload);
-        write_length_prefixed(&mut buf, self.pubkey.as_bytes());
-        write_length_prefixed(&mut buf, self.signature.as_bytes());
+        write_length_prefixed(
+            &mut buf,
+            &decode_hex_field(&self.pubkey, "invalid hex in pubkey")?,
+        );
+        write_length_prefixed(
+            &mut buf,
+            &decode_hex_field(&self.signature, "invalid hex in signature")?,
+        );
         Ok(buf)
     }
 
@@ -283,8 +299,8 @@ impl Transaction {
         let amount = read_u64(&mut input)?;
         let fee = read_u64(&mut input)?;
         let payload = read_length_prefixed_bytes(&mut input)?;
-        let pubkey = read_length_prefixed_string(&mut input)?;
-        let signature = read_length_prefixed_string(&mut input)?;
+        let pubkey = hex::encode(read_length_prefixed_bytes(&mut input)?);
+        let signature = hex::encode(read_length_prefixed_bytes(&mut input)?);
         if !input.is_empty() {
             return Err("noncanonical trailing bytes in transaction");
         }
@@ -310,16 +326,24 @@ impl Transaction {
         Ok(hasher.finalize().into())
     }
 
-    /// Sign this transaction using an Ed25519 signing key. Sets `sender` and `pubkey`
-    /// to the signer's hex-encoded verifying key, so the signed sender always matches
-    /// the key that produced the signature.
-    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, network: NetworkId) {
-        use ed25519_dalek::Signer;
-        self.pubkey = hex::encode(signing_key.verifying_key().to_bytes());
-        self.sender = self.pubkey.clone();
+    /// Sign this transaction with `signing_key` for network `network`. Sets `sender` to the key's
+    /// address. With `include_pubkey` the transaction carries the full public key, which
+    /// registers it on chain; an account's first transaction must carry it, later ones may
+    /// leave it out (`docs/adr/proposal-post-quantum-signatures.md` P2).
+    pub fn sign_with(
+        &mut self,
+        signing_key: &PqSigningKey,
+        network: NetworkId,
+        include_pubkey: bool,
+    ) {
+        self.sender = signing_key.address();
+        self.pubkey = if include_pubkey {
+            signing_key.public_key().to_hex()
+        } else {
+            String::new()
+        };
         let sign_bytes = self.canonical_sign_bytes(network);
-        let sig = signing_key.sign(&sign_bytes);
-        self.signature = hex::encode(sig.to_bytes());
+        self.signature = signing_key.sign(&sign_bytes).to_hex();
     }
 
     /// SHA-256 of the network id and this transaction's canonical bytes, signature included:
@@ -336,46 +360,67 @@ impl Transaction {
         })
     }
 
-    /// Verify the sender's signature. Unlike `ComputeReceipt::verify_signature`, a
-    /// missing signature is always rejected — transactions move funds and must always
-    /// be authenticated. `network` is the network the verifier runs.
-    pub fn verify_signature(&self, network: NetworkId) -> Result<(), &'static str> {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    /// The key that authorizes this transaction: the one it carries, which must hash to
+    /// `sender`, or else `registered`, the key the chain holds for `sender` (callers pass the
+    /// registered key whenever they have one).
+    pub fn signer_key(
+        &self,
+        registered: Option<&PqPublicKey>,
+    ) -> Result<PqPublicKey, &'static str> {
+        signer_key(&self.sender, &self.pubkey, registered)
+    }
 
+    /// Verify the sender's signature. Unlike `ComputeReceipt::verify_signature`, a missing
+    /// signature is always rejected: transactions move funds and must always be authenticated.
+    /// `network` is the network the verifier runs; `registered` is the key the chain holds for
+    /// `sender`, if any (see [`Self::signer_key`]).
+    pub fn verify_signature(
+        &self,
+        network: NetworkId,
+        registered: Option<&PqPublicKey>,
+    ) -> Result<(), &'static str> {
         if self.version != PROTOCOL_ENCODING_VERSION {
             return Err("unsupported transaction encoding version");
         }
-
-        if self.signature.is_empty() || self.pubkey.is_empty() {
+        if self.signature.is_empty() {
             return Err("missing transaction signature");
         }
-
-        let pubkey_bytes = hex::decode(&self.pubkey).map_err(|_| "Invalid hex in pubkey")?;
-        if pubkey_bytes.len() != 32 {
-            return Err("Invalid pubkey length (must be 32 bytes)");
-        }
-        let mut pk_arr = [0u8; 32];
-        pk_arr.copy_from_slice(&pubkey_bytes);
-        let verifying_key =
-            VerifyingKey::from_bytes(&pk_arr).map_err(|_| "Invalid Ed25519 verifying key")?;
-
-        if !self.sender.eq_ignore_ascii_case(&self.pubkey) {
-            return Err("sender does not match signing pubkey");
-        }
-
-        let sig_bytes = hex::decode(&self.signature).map_err(|_| "Invalid hex in signature")?;
-        if sig_bytes.len() != 64 {
-            return Err("Invalid signature length (must be 64 bytes)");
-        }
-        let mut sig_arr = [0u8; 64];
-        sig_arr.copy_from_slice(&sig_bytes);
-        let sig = Signature::from_bytes(&sig_arr);
-
-        let sign_bytes = self.canonical_sign_bytes(network);
-        verifying_key
-            .verify(&sign_bytes, &sig)
-            .map_err(|_| "Ed25519 transaction signature verification failed")
+        let key = self.signer_key(registered)?;
+        let signature =
+            PqSignature::from_hex(&self.signature).map_err(|_| "invalid transaction signature")?;
+        key.verify(&self.canonical_sign_bytes(network), &signature)
+            .map_err(|_| "transaction signature verification failed")
     }
+}
+
+/// The key that authorizes a signer named by `address`: `carried` (hex, which must hash to
+/// `address`) if present, else `registered` (which must also hash to `address`).
+pub fn signer_key(
+    address: &str,
+    carried: &str,
+    registered: Option<&PqPublicKey>,
+) -> Result<PqPublicKey, &'static str> {
+    let key = if carried.is_empty() {
+        registered
+            .cloned()
+            .ok_or("signer has no registered public key; include pubkey")?
+    } else {
+        PqPublicKey::from_hex(carried).map_err(|_| "invalid public key")?
+    };
+    if key.address() != address {
+        return Err("signer address is not the address of its public key");
+    }
+    Ok(key)
+}
+
+/// Hex-decode a key or signature field for the canonical encoding; an empty field stays empty.
+/// Lowercase only: one encoding per value, as verification accepts (`crate::crypto`), so a
+/// cached digest never stands for a spelling that would not verify.
+fn decode_hex_field(field: &str, error: &'static str) -> Result<Vec<u8>, &'static str> {
+    if field.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(error);
+    }
+    hex::decode(field).map_err(|_| error)
 }
 
 /// Compute receipt for MIRASET Proof of Compute & Capacity (PoCC): one settled job (TODO 8.5.1).
@@ -424,12 +469,12 @@ pub struct ComputeReceipt {
     /// Indicates that the client received all generated tokens/output.
     #[serde(default)]
     pub client_confirmed: bool,
-    /// Coordinator co-signature or authentication tag (hex-encoded Ed25519 signature).
+    /// Coordinator signature (hex, hybrid Ed25519 + ML-DSA-65; `crate::crypto`).
     #[serde(default)]
     pub signature: String,
-    /// Ed25519 hex public key of the coordinator; must be listed in genesis.
+    /// Address of the coordinator; its public key must be listed in genesis (`ProtocolParams`).
     #[serde(default)]
-    pub coordinator_pubkey: String,
+    pub coordinator: String,
     /// Worker's Ed25519 signature (hex) over the same signing bytes, by the key registered as
     /// the worker's owner.
     #[serde(default)]
@@ -463,7 +508,7 @@ impl ComputeReceipt {
             worker_reward,
             client_confirmed: true,
             signature: String::new(),
-            coordinator_pubkey: String::new(),
+            coordinator: String::new(),
             worker_signature: String::new(),
         }
     }
@@ -471,7 +516,7 @@ impl ComputeReceipt {
     /// Bytes the coordinator signs for network `network`: domain, network id, then the receipt's
     /// fields (length-prefixed).
     pub fn canonical_sign_bytes(&self, network: NetworkId) -> Vec<u8> {
-        self.sign_bytes_under(DOMAIN_RECEIPT_SIGN_V3, network)
+        self.sign_bytes_under(DOMAIN_RECEIPT_SIGN_V4, network)
     }
 
     /// `domain ‖ network_id (32) ‖ version ‖ fields`: the role is the domain.
@@ -484,6 +529,7 @@ impl ComputeReceipt {
         write_length_prefixed(&mut bytes, self.client_address.as_bytes());
         write_length_prefixed(&mut bytes, self.worker_id.as_bytes());
         write_length_prefixed(&mut bytes, self.coordinator_id.as_bytes());
+        write_length_prefixed(&mut bytes, self.coordinator.as_bytes());
         write_length_prefixed(&mut bytes, self.model_hash.as_bytes());
         write_length_prefixed(&mut bytes, self.proof_hash.as_bytes());
         bytes.extend_from_slice(&self.tokens_computed.to_be_bytes());
@@ -512,9 +558,15 @@ impl ComputeReceipt {
         buf.extend_from_slice(&self.client_cost.to_be_bytes());
         buf.extend_from_slice(&self.worker_reward.to_be_bytes());
         buf.push(u8::from(self.client_confirmed));
-        write_length_prefixed(&mut buf, self.signature.as_bytes());
-        write_length_prefixed(&mut buf, self.coordinator_pubkey.as_bytes());
-        write_length_prefixed(&mut buf, self.worker_signature.as_bytes());
+        write_length_prefixed(
+            &mut buf,
+            &decode_hex_field(&self.signature, "invalid hex in signature")?,
+        );
+        write_length_prefixed(&mut buf, self.coordinator.as_bytes());
+        write_length_prefixed(
+            &mut buf,
+            &decode_hex_field(&self.worker_signature, "invalid hex in worker signature")?,
+        );
         Ok(buf)
     }
 
@@ -545,9 +597,9 @@ impl ComputeReceipt {
             1 => true,
             _ => return Err("noncanonical boolean value in receipt"),
         };
-        let signature = read_length_prefixed_string(&mut input)?;
-        let coordinator_pubkey = read_length_prefixed_string(&mut input)?;
-        let worker_signature = read_length_prefixed_string(&mut input)?;
+        let signature = hex::encode(read_length_prefixed_bytes(&mut input)?);
+        let coordinator = read_length_prefixed_string(&mut input)?;
+        let worker_signature = hex::encode(read_length_prefixed_bytes(&mut input)?);
         if !input.is_empty() {
             return Err("noncanonical trailing bytes in receipt");
         }
@@ -565,7 +617,7 @@ impl ComputeReceipt {
             worker_reward,
             client_confirmed,
             signature,
-            coordinator_pubkey,
+            coordinator,
             worker_signature,
         })
     }
@@ -579,99 +631,73 @@ impl ComputeReceipt {
         Ok(hasher.finalize().into())
     }
 
-    /// Sign this receipt as coordinator for network `network`.
-    pub fn sign_with(&mut self, signing_key: &ed25519_dalek::SigningKey, network: NetworkId) {
-        use ed25519_dalek::Signer;
-        let sign_bytes = self.canonical_sign_bytes(network);
-        let sig = signing_key.sign(&sign_bytes);
-        self.signature = hex::encode(sig.to_bytes());
-        self.coordinator_pubkey = hex::encode(signing_key.verifying_key().to_bytes());
+    /// Sign this receipt as coordinator for network `network`. Sets `coordinator` to the key's
+    /// address first, since the signed bytes name it.
+    pub fn sign_with(&mut self, signing_key: &PqSigningKey, network: NetworkId) {
+        self.coordinator = signing_key.address();
+        self.signature = signing_key
+            .sign(&self.canonical_sign_bytes(network))
+            .to_hex();
     }
 
     /// Bytes the worker signs for network `network`: the same fields under the worker domain.
     pub fn worker_sign_bytes(&self, network: NetworkId) -> Vec<u8> {
-        self.sign_bytes_under(DOMAIN_RECEIPT_WORKER_SIGN_V3, network)
+        self.sign_bytes_under(DOMAIN_RECEIPT_WORKER_SIGN_V4, network)
     }
 
-    /// Sign this receipt, for network `network`, as the worker whose registered key is
+    /// Sign this receipt, for network `network`, as the worker whose owner account holds
     /// `signing_key`.
-    pub fn sign_as_worker(&mut self, signing_key: &ed25519_dalek::SigningKey, network: NetworkId) {
-        use ed25519_dalek::Signer;
-        let sig = signing_key.sign(&self.worker_sign_bytes(network));
-        self.worker_signature = hex::encode(sig.to_bytes());
+    pub fn sign_as_worker(&mut self, signing_key: &PqSigningKey, network: NetworkId) {
+        self.worker_signature = signing_key.sign(&self.worker_sign_bytes(network)).to_hex();
     }
 
-    /// Verify the worker signature, made for network `network`, against the worker's registered
-    /// key (hex).
+    /// Verify the worker signature, made for network `network`, against the key registered for
+    /// the worker's owner address.
     pub fn verify_worker_signature(
         &self,
-        worker_pubkey: &str,
+        worker_key: &PqPublicKey,
         network: NetworkId,
     ) -> Result<(), &'static str> {
         if self.worker_signature.is_empty() {
             return Err("missing worker signature");
         }
-        verify_ed25519(
-            worker_pubkey,
+        verify_hex(
+            worker_key,
             &self.worker_signature,
             &self.worker_sign_bytes(network),
         )
         .map_err(|_| "worker signature verification failed")
     }
 
-    /// Verify the coordinator signature, made for network `network`, against the key the receipt
-    /// names. Whether that key is an authorized coordinator is checked by the caller against
-    /// `ProtocolParams`.
-    pub fn verify_signature(&self, network: NetworkId) -> Result<(), &'static str> {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
+    /// Verify the coordinator signature, made for network `network`, against `coordinator_key`:
+    /// the genesis key of the coordinator the receipt names (`ProtocolParams::coordinator_key`).
+    pub fn verify_signature(
+        &self,
+        network: NetworkId,
+        coordinator_key: &PqPublicKey,
+    ) -> Result<(), &'static str> {
         if self.version != PROTOCOL_ENCODING_VERSION {
             return Err("unsupported receipt encoding version");
         }
-
-        if self.signature.is_empty() || self.coordinator_pubkey.is_empty() {
+        if self.signature.is_empty() {
             return Err("missing coordinator signature");
         }
-
-        let pubkey_bytes = hex::decode(&self.coordinator_pubkey)
-            .map_err(|_| "Invalid hex in coordinator_pubkey")?;
-        if pubkey_bytes.len() != 32 {
-            return Err("Invalid coordinator_pubkey length (must be 32 bytes)");
+        if coordinator_key.address() != self.coordinator {
+            return Err("coordinator is not the address of the coordinator key");
         }
-        let mut pk_arr = [0u8; 32];
-        pk_arr.copy_from_slice(&pubkey_bytes);
-        let verifying_key =
-            VerifyingKey::from_bytes(&pk_arr).map_err(|_| "Invalid Ed25519 verifying key")?;
-
-        let sig_bytes = hex::decode(&self.signature).map_err(|_| "Invalid hex in signature")?;
-        if sig_bytes.len() != 64 {
-            return Err("Invalid signature length (must be 64 bytes)");
-        }
-        let mut sig_arr = [0u8; 64];
-        sig_arr.copy_from_slice(&sig_bytes);
-        let sig = Signature::from_bytes(&sig_arr);
-
-        let sign_bytes = self.canonical_sign_bytes(network);
-        verifying_key
-            .verify(&sign_bytes, &sig)
-            .map_err(|_| "Ed25519 signature verification failed")
+        verify_hex(
+            coordinator_key,
+            &self.signature,
+            &self.canonical_sign_bytes(network),
+        )
+        .map_err(|_| "coordinator signature verification failed")
     }
 }
 
-/// Verify an Ed25519 signature given hex public key and hex signature.
-fn verify_ed25519(pubkey_hex: &str, signature_hex: &str, message: &[u8]) -> Result<(), ()> {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    let pubkey: [u8; 32] = hex::decode(pubkey_hex)
-        .map_err(|_| ())?
-        .try_into()
-        .map_err(|_| ())?;
-    let signature: [u8; 64] = hex::decode(signature_hex)
-        .map_err(|_| ())?
-        .try_into()
-        .map_err(|_| ())?;
-    let key = VerifyingKey::from_bytes(&pubkey).map_err(|_| ())?;
-    key.verify(message, &Signature::from_bytes(&signature))
-        .map_err(|_| ())
+/// Verify a hex-encoded hybrid signature by `key` over `message`.
+fn verify_hex(key: &PqPublicKey, signature_hex: &str, message: &[u8]) -> Result<(), ()> {
+    let signature = PqSignature::from_hex(signature_hex).map_err(|_| ())?;
+    key.verify(message, &signature).map_err(|_| ())
 }
 
 /// Payload of a transaction to `system:allowance` (TODO 8.5.1): the sender (a client account)
@@ -679,7 +705,7 @@ fn verify_ed25519(pubkey_hex: &str, signature_hex: &str, message: &[u8]) -> Resu
 /// allowance; setting it again replaces the remainder (0 revokes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowanceAction {
-    /// Coordinator public key (hex).
+    /// Coordinator address (`crate::crypto::PqPublicKey::address`).
     pub coordinator: String,
     pub amount: u64,
 }
@@ -758,6 +784,23 @@ impl Default for ProtocolParams {
     }
 }
 
+/// The key in `keys` (hex) whose address is `address`; unparsable entries never match
+/// (`ProtocolParams::validate` refuses them at genesis).
+fn key_with_address(keys: &[String], address: &str) -> Option<PqPublicKey> {
+    keys.iter()
+        .filter_map(|key| PqPublicKey::from_hex(key).ok())
+        .find(|key| key.address() == address)
+}
+
+/// The first characters of a long hex key, for error messages.
+fn abbreviate(key: &str) -> String {
+    const SHOWN: usize = 16;
+    match key.get(..SHOWN) {
+        Some(prefix) if key.len() > SHOWN => format!("{prefix}…"),
+        _ => key.to_string(),
+    }
+}
+
 /// Run-time fallback for unreadable stored parameters: they were readable at startup, so only
 /// disk corruption gets here. Logged once per process (readers run per block and per request).
 pub fn default_params_after_corruption(error: String) -> ProtocolParams {
@@ -788,23 +831,25 @@ impl ProtocolParams {
         )
     }
 
-    /// Whether `pubkey` (hex, any case) is an authorized receipt coordinator.
-    pub fn is_coordinator(&self, pubkey: &str) -> bool {
-        self.coordinators
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(pubkey))
+    /// Whether `address` belongs to an authorized receipt coordinator.
+    pub fn is_coordinator(&self, address: &str) -> bool {
+        self.coordinator_key(address).is_some()
     }
 
-    /// Whether `pubkey` (hex, any case) is a governance key.
-    pub fn is_governance(&self, pubkey: &str) -> bool {
-        self.governance
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(pubkey))
+    /// The genesis public key of the coordinator at `address`, if it is one.
+    pub fn coordinator_key(&self, address: &str) -> Option<PqPublicKey> {
+        key_with_address(&self.coordinators, address)
     }
 
-    /// Keys are 32-byte hex Ed25519 public keys, unique within and across the two lists (one
-    /// key, one role); the price and the epoch budget are positive, and the budget is small
-    /// enough that rolled-over budgets cannot overflow for an implausible number of epochs.
+    /// Whether `address` belongs to a governance key.
+    pub fn is_governance(&self, address: &str) -> bool {
+        key_with_address(&self.governance, address).is_some()
+    }
+
+    /// Keys are hybrid public keys (`crate::crypto`, lowercase hex), unique within and across the
+    /// two lists (one key, one role); the price and the epoch budget are positive, and the
+    /// budget is small enough that rolled-over budgets cannot overflow for an implausible number
+    /// of epochs.
     pub fn validate(&self) -> Result<(), String> {
         if self.price_per_token == 0 {
             return Err("price_per_token must be positive".into());
@@ -822,32 +867,23 @@ impl ProtocolParams {
                 "epoch_reward_budget must be in 1..={MAX_EPOCH_REWARD_BUDGET}"
             ));
         }
-        let lower: std::collections::BTreeSet<String> = self
-            .coordinators
-            .iter()
-            .map(|k| k.to_ascii_lowercase())
-            .collect();
-        if let Some(key) = self
-            .governance
-            .iter()
-            .find(|k| lower.contains(&k.to_ascii_lowercase()))
-        {
-            return Err(format!("key {key} is both coordinator and governance"));
-        }
+        let mut seen = std::collections::BTreeSet::new();
         for (role, keys) in [
             ("coordinator", &self.coordinators),
             ("governance", &self.governance),
         ] {
-            let mut seen = std::collections::BTreeSet::new();
             for key in keys {
-                let bytes: [u8; 32] = hex::decode(key)
-                    .ok()
-                    .and_then(|b| b.try_into().ok())
-                    .ok_or_else(|| format!("{role} key {key} is not 32-byte hex"))?;
-                ed25519_dalek::VerifyingKey::from_bytes(&bytes)
-                    .map_err(|_| format!("{role} key {key} is not an Ed25519 public key"))?;
-                if !seen.insert(key.to_ascii_lowercase()) {
-                    return Err(format!("duplicate {role} key {key}"));
+                let parsed = PqPublicKey::from_hex(key).map_err(|e| {
+                    format!(
+                        "{role} key {} is not a hybrid public key: {e}",
+                        abbreviate(key)
+                    )
+                })?;
+                if !seen.insert(parsed.address()) {
+                    return Err(format!(
+                        "{role} key {} is listed twice (one key, one role)",
+                        abbreviate(key)
+                    ));
                 }
             }
         }
@@ -1334,36 +1370,112 @@ mod tests {
     use super::*;
 
     const NET: NetworkId = NetworkId::from_bytes([7u8; 32]);
+    const OTHER_NET: NetworkId = NetworkId::from_bytes([8u8; 32]);
 
-    #[test]
-    fn test_transaction_signature_roundtrip() {
-        use ed25519_dalek::SigningKey;
-
-        let key = SigningKey::from_bytes(&[11u8; 32]);
-        let mut tx = Transaction::new("placeholder", 0, "bob", 100, 5);
-
-        // Unsigned transactions must never verify.
-        assert!(tx.verify_signature(NET).is_err());
-
-        tx.sign_with(&key, NET);
-        assert_eq!(tx.sender, hex::encode(key.verifying_key().to_bytes()));
-        assert!(tx.verify_signature(NET).is_ok());
-
-        // Tampering with any signed field invalidates the signature.
-        tx.amount = 999;
-        assert!(tx.verify_signature(NET).is_err());
+    fn key(seed: u8) -> PqSigningKey {
+        PqSigningKey::from_seed(&[seed; 32])
     }
 
     #[test]
-    fn test_transaction_rejects_sender_pubkey_mismatch() {
-        use ed25519_dalek::SigningKey;
+    fn test_transaction_signature_roundtrip() {
+        let key = key(11);
+        let mut tx = Transaction::new("placeholder", 0, "bob", 100, 5);
 
-        let signer = SigningKey::from_bytes(&[12u8; 32]);
+        // Unsigned transactions must never verify.
+        assert!(tx.verify_signature(NET, None).is_err());
+
+        tx.sign_with(&key, NET, true);
+        assert_eq!(tx.sender, key.address());
+        assert_eq!(tx.pubkey, key.public_key().to_hex());
+        assert!(tx.verify_signature(NET, None).is_ok());
+        assert!(tx.verify_signature(NET, Some(key.public_key())).is_ok());
+        assert!(tx.verify_signature(OTHER_NET, None).is_err());
+
+        // Tampering with any signed field invalidates the signature.
+        tx.amount = 999;
+        assert!(tx.verify_signature(NET, None).is_err());
+    }
+
+    /// Without a key in the transaction, the signature verifies only against the sender's
+    /// registered key; with neither, never.
+    #[test]
+    fn test_keyless_transaction_needs_the_registered_key() {
+        let key = key(13);
+        let mut tx = Transaction::new("placeholder", 1, "bob", 100, 5);
+        tx.sign_with(&key, NET, false);
+        assert!(tx.pubkey.is_empty());
+        assert!(tx.verify_signature(NET, None).is_err());
+        assert!(tx.verify_signature(NET, Some(key.public_key())).is_ok());
+        // A registered key of another address is refused even though it would verify nothing.
+        assert!(
+            tx.verify_signature(NET, Some(self::key(14).public_key()))
+                .is_err()
+        );
+    }
+
+    /// A carried key must hash to the sender; the registered key cannot override it.
+    #[test]
+    fn test_carried_key_must_match_the_sender_address() {
+        let signer = key(12);
         let mut tx = Transaction::new("not-the-signer", 0, "bob", 100, 5);
-        tx.sign_with(&signer, NET);
+        tx.sign_with(&signer, NET, true);
         // Force a mismatch between the claimed sender and the actual signing key.
         tx.sender = "0".repeat(64);
-        assert!(tx.verify_signature(NET).is_err());
+        assert!(tx.verify_signature(NET, None).is_err());
+        assert!(tx.verify_signature(NET, Some(signer.public_key())).is_err());
+
+        // Another key's signature with the victim's address and the attacker's carried key.
+        let victim = key(15);
+        let mut forged = Transaction::new(victim.address(), 0, "bob", 100, 5);
+        forged.sign_with(&signer, NET, true);
+        forged.sender = victim.address();
+        assert!(forged.verify_signature(NET, None).is_err());
+        assert!(
+            forged
+                .verify_signature(NET, Some(victim.public_key()))
+                .is_err()
+        );
+    }
+
+    /// Public key and signature travel as raw bytes in the canonical encoding and as lowercase
+    /// hex in JSON; both round-trip, and the signature still verifies after decoding.
+    #[test]
+    fn test_signed_transaction_canonical_roundtrip() {
+        let key = key(16);
+        let mut tx = Transaction::new("placeholder", 0, "bob", 100, 5);
+        tx.sign_with(&key, NET, true);
+        let bytes = tx.to_canonical_bytes().unwrap();
+        let back = Transaction::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(back, tx);
+        assert!(back.verify_signature(NET, None).is_ok());
+        // Hex that is not hex, or not lowercase, cannot be encoded (so it has no digest).
+        let mut broken = tx.clone();
+        broken.signature = "zz".into();
+        assert!(broken.to_canonical_bytes().is_err());
+        let mut upper = tx.clone();
+        upper.signature = upper.signature.to_uppercase();
+        assert!(upper.canonical_digest(NET).is_none());
+    }
+
+    /// The carried key is signed: adding it to or stripping it from a signed transaction
+    /// breaks the signature, so a relay cannot make a second valid variant.
+    #[test]
+    fn test_carried_key_is_covered_by_the_signature() {
+        let key = key(18);
+        let mut with_key = Transaction::new("placeholder", 1, "bob", 100, 5);
+        with_key.sign_with(&key, NET, true);
+        let mut stripped = with_key.clone();
+        stripped.pubkey.clear();
+        assert!(
+            stripped
+                .verify_signature(NET, Some(key.public_key()))
+                .is_err()
+        );
+        let mut keyless = Transaction::new("placeholder", 1, "bob", 100, 5);
+        keyless.sign_with(&key, NET, false);
+        let mut added = keyless.clone();
+        added.pubkey = key.public_key().to_hex();
+        assert!(added.verify_signature(NET, None).is_err());
     }
 
     #[test]
@@ -1471,7 +1583,7 @@ mod tests {
         assert_eq!(tx_bytes[4], PROTOCOL_ENCODING_VERSION);
         assert_eq!(
             hex::encode(&tx_bytes),
-            "4d5458310100000005616c696365000000000000000100000003626f6200000000000001f4000000000000000a000000000000000000000000"
+            "4d5458310200000005616c696365000000000000000100000003626f6200000000000001f4000000000000000a000000000000000000000000"
         );
         assert_eq!(Transaction::from_canonical_bytes(&tx_bytes).unwrap(), tx);
 
@@ -1549,9 +1661,9 @@ mod tests {
     #[test]
     fn test_canonical_encoding_rejects_unsupported_version() {
         let mut tx = Transaction::new("alice", 1, "bob", 500, 10);
-        tx.version = 2;
+        tx.version = PROTOCOL_ENCODING_VERSION - 1;
         assert!(tx.to_canonical_bytes().is_err());
-        assert!(tx.verify_signature(NET).is_err());
+        assert!(tx.verify_signature(NET, None).is_err());
 
         let mut valid_tx_bytes = Transaction::new("alice", 1, "bob", 500, 10)
             .to_canonical_bytes()
@@ -1562,21 +1674,23 @@ mod tests {
         let mut receipt = ComputeReceipt::new("t1", "alice", "w1", "c1", "m1", "p1", 10, 5, 4);
         receipt.version = 0;
         assert!(receipt.to_canonical_bytes().is_err());
-        assert!(receipt.verify_signature(NET).is_err());
+        let coordinator = key(17);
+        receipt.coordinator = coordinator.address();
+        assert!(
+            receipt
+                .verify_signature(NET, coordinator.public_key())
+                .is_err()
+        );
 
         let block = BlockPayload {
-            version: 2,
+            version: PROTOCOL_ENCODING_VERSION + 1,
             ..Default::default()
         };
         assert!(block.to_canonical_bytes().is_err());
     }
 
     fn hex_key(seed: u8) -> String {
-        hex::encode(
-            ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
+        key(seed).public_key().to_hex()
     }
 
     #[test]
@@ -1631,11 +1745,25 @@ mod tests {
                 ..good.clone()
             },
             ProtocolParams {
-                coordinators: vec![hex_key(1), hex_key(1).to_uppercase()],
+                coordinators: vec![hex_key(1), hex_key(1)],
                 ..good.clone()
             },
             ProtocolParams {
                 governance: vec![hex_key(1)],
+                ..good.clone()
+            },
+            // Keys are lowercase hex (one key, one spelling) ...
+            ProtocolParams {
+                coordinators: vec![hex_key(1).to_uppercase()],
+                ..good.clone()
+            },
+            // ... and hybrid: a bare Ed25519 key is not accepted.
+            ProtocolParams {
+                coordinators: vec![hex::encode(
+                    ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                )],
                 ..good.clone()
             },
         ];
@@ -1646,14 +1774,71 @@ mod tests {
 
     #[test]
     fn test_coordinator_and_worker_signatures_are_not_interchangeable() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let key = key(5);
         let mut receipt = ComputeReceipt::new("t", "c", "w", "co", "m", "p", 1, 1, 1);
         receipt.sign_with(&key, NET);
         // The coordinator signature, copied into the worker slot, is not a worker signature.
         receipt.worker_signature = receipt.signature.clone();
-        assert!(receipt.verify_worker_signature(&hex_key(5), NET).is_err());
+        assert!(
+            receipt
+                .verify_worker_signature(key.public_key(), NET)
+                .is_err()
+        );
         receipt.sign_as_worker(&key, NET);
-        assert!(receipt.verify_worker_signature(&hex_key(5), NET).is_ok());
+        assert!(
+            receipt
+                .verify_worker_signature(key.public_key(), NET)
+                .is_ok()
+        );
         assert_ne!(receipt.worker_signature, receipt.signature);
+        // And the worker signature does not pass as the coordinator's.
+        let mut swapped = receipt.clone();
+        swapped.signature = receipt.worker_signature.clone();
+        assert!(swapped.verify_signature(NET, key.public_key()).is_err());
+    }
+
+    /// A receipt is the coordinator's only for the key whose address it names, and a signed
+    /// receipt round-trips through the canonical encoding.
+    #[test]
+    fn test_receipt_names_its_coordinator_by_address() {
+        let coordinator = key(6);
+        let mut receipt = ComputeReceipt::new("t", "c", "w", "co", "m", "p", 1, 1, 1);
+        receipt.sign_with(&coordinator, NET);
+        assert_eq!(receipt.coordinator, coordinator.address());
+        let back =
+            ComputeReceipt::from_canonical_bytes(&receipt.to_canonical_bytes().unwrap()).unwrap();
+        assert_eq!(back, receipt);
+        assert!(back.verify_signature(NET, coordinator.public_key()).is_ok());
+        // The address is signed: pointing it at another coordinator breaks the signature.
+        let other = key(7);
+        let mut renamed = receipt.clone();
+        renamed.coordinator = other.address();
+        assert!(renamed.verify_signature(NET, other.public_key()).is_err());
+        assert!(
+            renamed
+                .verify_signature(NET, coordinator.public_key())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_protocol_params_find_keys_by_address() {
+        let params = ProtocolParams {
+            coordinators: vec![hex_key(1)],
+            governance: vec![hex_key(2)],
+            ..ProtocolParams::default()
+        };
+        assert!(params.is_coordinator(&key(1).address()));
+        assert!(!params.is_coordinator(&key(2).address()));
+        assert!(params.is_governance(&key(2).address()));
+        assert!(!params.is_coordinator(&key(1).address().to_uppercase()));
+        assert!(
+            !params.is_coordinator(&hex_key(1)),
+            "a key is not an address"
+        );
+        assert_eq!(
+            params.coordinator_key(&key(1).address()).as_ref(),
+            Some(key(1).public_key())
+        );
     }
 }

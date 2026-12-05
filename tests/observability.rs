@@ -6,6 +6,7 @@ use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use miraset_chain::core::types::Transaction;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{AdmissionError, MirasetNode, NodeConfig, init_genesis};
@@ -24,11 +25,7 @@ fn start_node(ready_max_commit_age: Duration) -> TestNode {
     let key = SigningKey::from_bytes(&[11u8; 32]);
     let vk = key.verifying_key();
     let kv_store = MemKVStore::new();
-    let funded = hex::encode(
-        SigningKey::from_bytes(&[13u8; 32])
-            .verifying_key()
-            .to_bytes(),
-    );
+    let funded = PqSigningKey::from_seed(&[13u8; 32]).address();
     init_genesis(
         kv_store.clone(),
         &[(vk, 100)],
@@ -195,10 +192,10 @@ async fn test_draining_rejects_admission_with_503_and_withdraws_readiness() {
     wait_ready(&node).await;
     node.lifecycle().begin_drain();
 
-    let key = SigningKey::from_bytes(&[12u8; 32]);
-    let sender = hex::encode(key.verifying_key().to_bytes());
+    let key = PqSigningKey::from_seed(&[12u8; 32]);
+    let sender = key.address();
     let mut tx = Transaction::new(&sender, 0, "bob", 1, 1);
-    tx.sign_with(&key, node.network_id());
+    tx.sign_with(&key, node.network_id(), true);
     assert_eq!(
         node.submit_transaction(tx.clone()),
         Err(AdmissionError::Draining)
@@ -234,10 +231,10 @@ async fn test_metrics_endpoint_exports_commits_admission_and_readiness() {
     let node = start_node(Duration::from_secs(30));
     wait_ready(&node).await;
 
-    let key = SigningKey::from_bytes(&[13u8; 32]);
-    let sender = hex::encode(key.verifying_key().to_bytes());
+    let key = PqSigningKey::from_seed(&[13u8; 32]);
+    let sender = key.address();
     let mut tx = Transaction::new(&sender, 0, "bob", 1, 1);
-    tx.sign_with(&key, node.network_id());
+    tx.sign_with(&key, node.network_id(), true);
     assert!(node.submit_transaction(tx.clone()).is_ok());
     assert_eq!(node.submit_transaction(tx), Err(AdmissionError::Duplicate));
 

@@ -173,15 +173,9 @@ mod tests {
     fn mempool_work_includes_transactions() {
         let mempool = Mempool::new();
         assert!(!has_work(&mempool));
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        let mut tx = crate::core::types::Transaction::new(
-            hex::encode(key.verifying_key().to_bytes()),
-            0,
-            "bob",
-            1,
-            1,
-        );
-        tx.sign_with(&key, crate::app::chain_app::TEST_NETWORK);
+        let key = crate::crypto::PqSigningKey::from_seed(&[7; 32]);
+        let mut tx = crate::core::types::Transaction::new(key.address(), 0, "bob", 1, 1);
+        tx.sign_with(&key, crate::app::chain_app::TEST_NETWORK, true);
         assert!(mempool.insert_tx(tx).is_ok());
         assert!(has_work(&mempool));
     }

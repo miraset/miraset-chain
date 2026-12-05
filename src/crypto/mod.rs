@@ -136,6 +136,13 @@ impl PqPublicKey {
         hex::encode(address_bytes(self.as_bytes()))
     }
 
+    /// The Ed25519 component, as bytes (for role checks against validator keys).
+    pub fn ed25519_bytes(&self) -> [u8; ED25519_PUBLIC_BYTES] {
+        let mut ed = [0u8; ED25519_PUBLIC_BYTES];
+        ed.copy_from_slice(&self.bytes[1..=ED25519_PUBLIC_BYTES]);
+        ed
+    }
+
     fn ed25519(&self) -> Result<ed25519_dalek::VerifyingKey, CryptoError> {
         let mut ed = [0u8; ED25519_PUBLIC_BYTES];
         ed.copy_from_slice(&self.bytes[1..=ED25519_PUBLIC_BYTES]);
@@ -239,6 +246,21 @@ impl std::fmt::Debug for PqSigningKey {
         f.debug_struct("PqSigningKey")
             .field("address", &self.public.address())
             .finish_non_exhaustive()
+    }
+}
+
+impl Clone for PqSigningKey {
+    /// A second copy of the secrets, zeroized on its own drop.
+    fn clone(&self) -> Self {
+        let mut mldsa65 = Box::new(MLDSA65SigningKey::zero());
+        mldsa65
+            .as_ref_mut()
+            .copy_from_slice(self.mldsa65.as_slice());
+        Self {
+            ed25519: self.ed25519.clone(),
+            mldsa65,
+            public: self.public.clone(),
+        }
     }
 }
 

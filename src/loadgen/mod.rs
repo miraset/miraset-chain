@@ -15,8 +15,8 @@ pub mod tracker;
 pub mod workload;
 
 use crate::core::types::{MIN_WORKER_BOND, NetworkId};
+use crate::crypto::PqSigningKey;
 use driver::{Generator, Lag, ReceiptStream, TransferStream};
-use ed25519_dalek::SigningKey;
 use http::RpcClient;
 use observer::{BlockReport, Observer};
 use serde::Serialize;
@@ -40,7 +40,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
 pub struct LoadConfig {
     /// Node RPC base URLs (`http://host:port`); the first one funds senders and observes commits.
     pub rpc_urls: Vec<String>,
-    pub faucet: SigningKey,
+    pub faucet: PqSigningKey,
     pub senders: usize,
     /// Offered items (transfers + receipts) per second, all nodes together.
     pub rate: f64,
@@ -64,7 +64,7 @@ pub struct LoadConfig {
     /// `--rpc-api-keys`.
     pub api_key: Option<String>,
     /// A genesis coordinator key; required when receipts are offered (TODO 8.5.1).
-    pub coordinator: Option<SigningKey>,
+    pub coordinator: Option<PqSigningKey>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,7 +216,7 @@ pub async fn run(config: &LoadConfig) -> Result<LoadReport, LoadError> {
     }
     let client = RpcClient::new().with_bearer(config.api_key.clone());
     let observer_url = config.rpc_urls[0].clone();
-    let sender_keys: Vec<SigningKey> = (0..config.senders)
+    let sender_keys: Vec<PqSigningKey> = (0..config.senders)
         .map(|i| workload::derive_key(config.run_id, "sender", i))
         .collect();
     let senders: Vec<String> = sender_keys.iter().map(workload::address).collect();
@@ -397,7 +397,7 @@ const RECEIPTS_PER_CLIENT_PER_SEC: f64 = 32.0;
 struct ReceiptWorkers {
     /// The observer node's chain id: receipts are signed for it.
     network: NetworkId,
-    owners: Vec<SigningKey>,
+    owners: Vec<PqSigningKey>,
     /// `clients_per_stream` client accounts per stream, stream after stream (receipts are paid
     /// by them, out of their allowances).
     clients: Vec<String>,
@@ -414,7 +414,7 @@ async fn prepare_receipt_workers(
         return Ok(None);
     }
     let params = driver::protocol_params(client, observer_url).await?;
-    let owners: Vec<SigningKey> = (0..config.receipt_streams())
+    let owners: Vec<PqSigningKey> = (0..config.receipt_streams())
         .map(|i| workload::derive_key(config.run_id, "worker", i))
         .collect();
     let addresses: Vec<String> = owners.iter().map(workload::address).collect();
@@ -432,7 +432,7 @@ async fn prepare_receipt_workers(
         FUNDING_TIMEOUT,
     )
     .await?;
-    let registrations: Vec<(SigningKey, String)> = owners
+    let registrations: Vec<(PqSigningKey, String)> = owners
         .iter()
         .enumerate()
         .map(|(i, owner)| (owner.clone(), workload::worker_id(config.run_id, i)))
@@ -451,7 +451,8 @@ async fn prepare_receipt_workers(
     let Some(coordinator) = &config.coordinator else {
         return Err(LoadError::Config("receipts need a genesis coordinator key"));
     };
-    let client_keys: Vec<SigningKey> = (0..config.receipt_streams() * config.clients_per_stream())
+    let client_keys: Vec<PqSigningKey> = (0..config.receipt_streams()
+        * config.clients_per_stream())
         .map(|i| workload::derive_key(config.run_id, "client", i))
         .collect();
     let clients: Vec<String> = client_keys.iter().map(workload::address).collect();
@@ -487,7 +488,7 @@ async fn prepare_receipt_workers(
 fn spawn_generators(
     config: &LoadConfig,
     client: &RpcClient,
-    sender_keys: Vec<SigningKey>,
+    sender_keys: Vec<PqSigningKey>,
     senders: &[String],
     network: NetworkId,
     workers: Option<ReceiptWorkers>,
@@ -569,7 +570,7 @@ mod tests {
     fn config() -> LoadConfig {
         LoadConfig {
             rpc_urls: vec!["http://a:1".into(), "http://b:1".into()],
-            faucet: SigningKey::from_bytes(&[1; 32]),
+            faucet: PqSigningKey::from_seed(&[1; 32]),
             senders: 4,
             rate: 100.0,
             receipt_share: 0.2,

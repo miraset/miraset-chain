@@ -8,6 +8,7 @@ use miraset_chain::core::types::{
     AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
     WorkerBondAction,
 };
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::devnet::{self, DevnetSpec};
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub, TcpNetwork, TransportIdentity};
@@ -205,13 +206,22 @@ enum Commands {
     /// Offline database maintenance (the validator must be stopped)
     #[command(subcommand)]
     Db(DbCommand),
-    /// Generate a validator Ed25519 keypair; the secret is written to --out (mode 0600)
+    /// Generate a validator Ed25519 keypair, or with --account an account's hybrid
+    /// Ed25519 + ML-DSA-65 key; the secret seed is written to --out (mode 0600)
     Keygen {
         #[arg(long)]
         out: PathBuf,
+        /// Generate an account key (transactions, receipts, coordinator, governance)
+        #[arg(long, default_value_t = false)]
+        account: bool,
     },
-    /// Print the hex public key (account address) for a key file
+    /// Print the hex Ed25519 public key of a validator key file
     Pubkey {
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Print the address and hex hybrid public key of an account key file, as JSON
+    Address {
         #[arg(long)]
         key_file: PathBuf,
     },
@@ -253,6 +263,10 @@ enum Commands {
         fee: u64,
         #[arg(long)]
         nonce: u64,
+        /// Carry the public key even when nonce > 0. The first transaction of an account
+        /// (nonce 0) always carries it; later ones need it only until the key is committed
+        #[arg(long, default_value_t = false)]
+        include_pubkey: bool,
         /// Genesis file of the network the transfer is valid on; its network id is computed
         /// from the file. A transfer signed for one network is refused by every other
         #[arg(
@@ -339,10 +353,21 @@ async fn main() -> CliResult {
     let open_files = process_hardening::raise_open_file_limit();
     tracing::debug!(open_file_limit = ?open_files, "open-file limit");
     match cli.command {
-        Commands::Keygen { out } => keygen(&out),
+        Commands::Keygen { out, account } => keygen(&out, account),
         Commands::Pubkey { key_file } => {
             let key = devnet::read_key_file(&key_file)?;
             println!("{}", hex::encode(key.verifying_key().to_bytes()));
+            Ok(())
+        }
+        Commands::Address { key_file } => {
+            let key = devnet::read_account_key_file(&key_file)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "address": key.address(),
+                    "pubkey": key.public_key().to_hex(),
+                })
+            );
             Ok(())
         }
         Commands::DevnetInit {
@@ -375,6 +400,7 @@ async fn main() -> CliResult {
             amount,
             fee,
             nonce,
+            include_pubkey,
             genesis,
             network_id,
         } => {
@@ -383,7 +409,14 @@ async fn main() -> CliResult {
                 (None, Some(hex)) => NetworkId::from_hex(&hex)?,
                 (None, None) => return Err("--genesis or --network-id is required".into()),
             };
-            sign_transfer(&key_file, &to, amount, fee, nonce, network)
+            let transfer = Transfer {
+                to: &to,
+                amount,
+                fee,
+                nonce,
+                include_pubkey: include_pubkey || nonce == 0,
+            };
+            sign_transfer(&key_file, &transfer, network)
         }
         Commands::Signer {
             genesis,
@@ -515,11 +548,11 @@ async fn run_loadgen(args: &LoadgenArgs) -> CliResult {
             .iter()
             .map(|u| u.trim_end_matches('/').to_string())
             .collect(),
-        faucet: devnet::read_key_file(&args.faucet_key)?,
+        faucet: devnet::read_account_key_file(&args.faucet_key)?,
         coordinator: args
             .coordinator_key
             .as_deref()
-            .map(devnet::read_key_file)
+            .map(devnet::read_account_key_file)
             .transpose()?,
         senders: args.senders,
         rate: args.rate,
@@ -546,7 +579,13 @@ async fn run_loadgen(args: &LoadgenArgs) -> CliResult {
     Ok(())
 }
 
-fn keygen(out: &Path) -> CliResult {
+fn keygen(out: &Path, account: bool) -> CliResult {
+    if account {
+        let key = devnet::generate_account_key_file(out)?;
+        println!("Address: {}", key.address());
+        println!("Secret seed written to {} (mode 0600)", out.display());
+        return Ok(());
+    }
     let key = devnet::generate_signing_key();
     devnet::write_key_file(out, &key)?;
     println!(
@@ -575,18 +614,25 @@ fn devnet_init(spec: &DevnetSpec<'_>) -> CliResult {
     Ok(())
 }
 
-fn sign_transfer(
-    key_file: &Path,
-    to: &str,
+/// A transfer to sign with `sign-transfer`.
+struct Transfer<'a> {
+    to: &'a str,
     amount: u64,
     fee: u64,
     nonce: u64,
-    network: NetworkId,
-) -> CliResult {
-    let key = devnet::read_key_file(key_file)?;
-    let sender = hex::encode(key.verifying_key().to_bytes());
-    let mut tx = Transaction::new(&sender, nonce, to, amount, fee);
-    tx.sign_with(&key, network);
+    include_pubkey: bool,
+}
+
+fn sign_transfer(key_file: &Path, transfer: &Transfer<'_>, network: NetworkId) -> CliResult {
+    let key = devnet::read_account_key_file(key_file)?;
+    let mut tx = Transaction::new(
+        key.address(),
+        transfer.nonce,
+        transfer.to,
+        transfer.amount,
+        transfer.fee,
+    );
+    tx.sign_with(&key, network, transfer.include_pubkey);
     println!("{}", serde_json::to_string(&tx)?);
     Ok(())
 }
@@ -931,16 +977,16 @@ async fn run_devnet_demo() {
     let hub = ChannelNetworkHub::new();
     let network = ChannelNetwork::new(vk, hub);
 
-    // 3. Initialize Genesis State. Alice's account is keyed by her Ed25519 address
+    // 3. Initialize Genesis State. Alice's account is keyed by the address of her hybrid key
     // (not a free-text label) since transactions must be signed by the account they debit.
-    let alice_key = SigningKey::from_bytes(&[7u8; 32]);
-    let alice_addr = hex::encode(alice_key.verifying_key().to_bytes());
-    let coordinator_key = SigningKey::from_bytes(&[8u8; 32]);
-    let worker_owner_key = SigningKey::from_bytes(&[9u8; 32]);
-    let worker_owner = hex::encode(worker_owner_key.verifying_key().to_bytes());
+    let alice_key = PqSigningKey::from_seed(&[7u8; 32]);
+    let alice_addr = alice_key.address();
+    let coordinator_key = PqSigningKey::from_seed(&[8u8; 32]);
+    let worker_owner_key = PqSigningKey::from_seed(&[9u8; 32]);
+    let worker_owner = worker_owner_key.address();
     // TODO 8.5.1: receipts need a genesis coordinator and a registered, bonded worker.
     let params = ProtocolParams {
-        coordinators: vec![hex::encode(coordinator_key.verifying_key().to_bytes())],
+        coordinators: vec![coordinator_key.public_key().to_hex()],
         price_per_token: 2,
         ..ProtocolParams::default()
     };
@@ -997,7 +1043,8 @@ async fn run_devnet_demo() {
     // 6. Submit sample transaction, signed by Alice's key
     println!("\n[4] Submitting Transactions to Mempool:");
     let mut tx1 = Transaction::new(&alice_addr, 0, "bob", 75_000, 150);
-    tx1.sign_with(&alice_key, network_id);
+    // Alice's first transaction carries her public key; committing it registers the key.
+    tx1.sign_with(&alice_key, network_id, true);
     println!("    - Tx: Alice -> Bob (Amount: 75,000, Fee: 150)");
     node.submit_transaction(tx1).expect("Tx submission failed");
 
@@ -1012,22 +1059,23 @@ async fn run_devnet_demo() {
     };
     let mut bond_tx = Transaction::new_worker_bond(&worker_owner, 0, 10, register)
         .expect("worker bond transaction");
-    bond_tx.sign_with(&worker_owner_key, network_id);
+    bond_tx.sign_with(&worker_owner_key, network_id, true);
     node.submit_transaction(bond_tx)
         .expect("Worker registration failed");
     // Alice allows the coordinator to charge her up to 1 000 (her nonce 1; nonce 0 was the
     // transfer above).
     let mut allow = Transaction::new(&alice_addr, 1, "system:allowance", 0, 10);
     allow.payload = AllowanceAction {
-        coordinator: hex::encode(coordinator_key.verifying_key().to_bytes()),
+        coordinator: coordinator_key.address(),
         amount: 1_000,
     }
     .to_bytes()
     .expect("allowance payload");
-    allow.sign_with(&alice_key, network_id);
+    // Alice's key is not committed yet (her transfer is still pending), so carry it again.
+    allow.sign_with(&alice_key, network_id, true);
     node.submit_transaction(allow)
         .expect("Allowance submission failed");
-    let coordinator_hex = hex::encode(coordinator_key.verifying_key().to_bytes());
+    let coordinator_hex = coordinator_key.address();
     for _ in 0..100 {
         if node.get_worker("worker_4090").is_some()
             && node.allowance(&alice_addr, &coordinator_hex) > 0

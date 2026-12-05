@@ -3,6 +3,7 @@ use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use miraset_chain::core::types::{ComputeReceipt, NetworkId, Transaction};
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{
@@ -60,30 +61,31 @@ fn pocc() -> Pocc {
 }
 
 /// Funded account whose key signs the submissions in these tests.
-fn payer() -> SigningKey {
-    SigningKey::from_bytes(&[21u8; 32])
+fn payer() -> PqSigningKey {
+    PqSigningKey::from_seed(&[21u8; 32])
 }
 
 /// Funded client that has allowed the fixture coordinator to charge it.
-fn client() -> SigningKey {
-    SigningKey::from_bytes(&[24u8; 32])
+fn client() -> PqSigningKey {
+    PqSigningKey::from_seed(&[24u8; 32])
 }
 
 fn client_address() -> String {
     address(&client())
 }
 
-fn coordinator() -> SigningKey {
-    SigningKey::from_bytes(&[22u8; 32])
+fn coordinator() -> PqSigningKey {
+    PqSigningKey::from_seed(&[22u8; 32])
 }
 
-fn address(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+fn address(key: &PqSigningKey) -> String {
+    key.address()
 }
 
-fn signed_transfer(key: &SigningKey, nonce: u64, amount: u64) -> Transaction {
+/// A transfer carrying the sender's public key (valid before the key is registered).
+fn signed_transfer(key: &PqSigningKey, nonce: u64, amount: u64) -> Transaction {
     let mut tx = Transaction::new(address(key), nonce, "bob", amount, 10);
-    tx.sign_with(key, test_network());
+    tx.sign_with(key, test_network(), true);
     tx
 }
 
@@ -364,7 +366,7 @@ async fn test_rpc_worker_bond_submission() {
         endpoint: "127.0.0.1:8080".to_string(),
     };
     let mut tx = Transaction::new_worker_bond(address(&payer()), 0, 5, bond_action).unwrap();
-    tx.sign_with(&payer(), test_network());
+    tx.sign_with(&payer(), test_network(), true);
     assert_eq!(
         post(&app, "/v1/transactions", &tx).await,
         StatusCode::ACCEPTED
@@ -384,13 +386,21 @@ async fn test_rpc_rejects_items_that_can_never_apply() {
     );
     // Signed by a key other than the sender's.
     let mut forged = Transaction::new(address(&payer()), 0, "bob", 1, 10);
-    forged.sign_with(&coordinator(), test_network());
+    forged.sign_with(&coordinator(), test_network(), true);
+    forged.sender = address(&payer());
     assert_eq!(
         post(&app, "/v1/transactions", &forged).await,
         StatusCode::BAD_REQUEST
     );
+    // No public key, and none registered for the sender yet.
+    let mut keyless = Transaction::new(address(&payer()), 0, "bob", 1, 10);
+    keyless.sign_with(&payer(), test_network(), false);
+    assert_eq!(
+        post(&app, "/v1/transactions", &keyless).await,
+        StatusCode::BAD_REQUEST
+    );
     // Unfunded sender.
-    let broke = SigningKey::from_bytes(&[23u8; 32]);
+    let broke = PqSigningKey::from_seed(&[23u8; 32]);
     assert_eq!(
         post(&app, "/v1/transactions", &signed_transfer(&broke, 0, 1)).await,
         StatusCode::BAD_REQUEST
@@ -1044,4 +1054,43 @@ async fn test_allowances_are_readable() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resp.data.unwrap().remaining, 5_000);
+}
+
+/// Post-quantum proposal P2: the first transaction carries the sender's public key and its
+/// commit registers it; from then on a transaction without the key is admitted and applies.
+#[tokio::test]
+async fn test_rpc_keyless_transaction_after_the_key_is_registered() {
+    let (node, chain_id) = setup_test_node();
+    let app = create_router(RpcState {
+        node: Arc::clone(&node),
+        chain_id,
+    });
+    let payer = payer();
+    assert!(node.registered_key(&address(&payer)).is_none());
+    assert_eq!(
+        post(&app, "/v1/transactions", &signed_transfer(&payer, 0, 1)).await,
+        StatusCode::ACCEPTED
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while node.registered_key(&address(&payer)).is_none() {
+        assert!(std::time::Instant::now() < deadline, "key never registered");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        node.registered_key(&address(&payer)).as_ref(),
+        Some(payer.public_key())
+    );
+    let mut keyless = Transaction::new(address(&payer), 1, "bob", 2, 10);
+    keyless.sign_with(&payer, test_network(), false);
+    assert_eq!(
+        post(&app, "/v1/transactions", &keyless).await,
+        StatusCode::ACCEPTED
+    );
+    while node.get_account(&address(&payer)).map(|a| a.nonce) != Some(2) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keyless transfer never applied"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }

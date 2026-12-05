@@ -8,7 +8,11 @@ use crate::core::types::ProtocolParams;
 use crate::node::{GenesisAccount, GenesisConfig, GenesisValidator};
 use std::path::{Path, PathBuf};
 
-pub use crate::keys::{generate_signing_key, read_key_file, write_key_file};
+use crate::crypto::PqSigningKey;
+pub use crate::keys::{
+    generate_account_key_file, generate_signing_key, read_account_key_file, read_key_file,
+    write_key_file,
+};
 
 pub const GENESIS_FILE: &str = "genesis.json";
 pub const FAUCET_KEY_FILE: &str = "faucet.key";
@@ -57,16 +61,11 @@ pub fn spec_role_key_path(spec: &DevnetSpec<'_>, role: &str, file: &str) -> Path
     }
 }
 
-fn create_role_key(
-    spec: &DevnetSpec<'_>,
-    role: &str,
-    file: &str,
-) -> Result<ed25519_dalek::SigningKey, String> {
-    let key = generate_signing_key();
+/// Create the account key file of a role (faucet, coordinator, governance): a hybrid key.
+fn create_role_key(spec: &DevnetSpec<'_>, role: &str, file: &str) -> Result<PqSigningKey, String> {
     let path = spec_role_key_path(spec, role, file);
     ensure_key_dir(&path)?;
-    write_key_file(&path, &key)?;
-    Ok(key)
+    generate_account_key_file(&path)
 }
 
 /// Create the parent directory of a key file (owner-only when it is new).
@@ -128,12 +127,12 @@ pub fn init_devnet(spec: &DevnetSpec<'_>) -> Result<bool, String> {
         genesis_salt: hex::encode(rand::random::<[u8; 32]>()),
         validators,
         accounts: vec![GenesisAccount {
-            address: hex::encode(faucet.verifying_key().to_bytes()),
+            address: faucet.address(),
             balance: spec.faucet_balance,
         }],
         protocol: ProtocolParams {
-            coordinators: vec![hex::encode(coordinator.verifying_key().to_bytes())],
-            governance: vec![hex::encode(governance.verifying_key().to_bytes())],
+            coordinators: vec![coordinator.public_key().to_hex()],
+            governance: vec![governance.public_key().to_hex()],
             ..ProtocolParams::default()
         },
     };
@@ -178,11 +177,8 @@ mod tests {
             );
             assert_eq!(validator.p2p_addr, format!("node{index}:9948"));
         }
-        let faucet = read_key_file(&dir.path().join(FAUCET_KEY_FILE)).unwrap();
-        assert_eq!(
-            genesis.accounts[0].address,
-            hex::encode(faucet.verifying_key().to_bytes())
-        );
+        let faucet = read_account_key_file(&dir.path().join(FAUCET_KEY_FILE)).unwrap();
+        assert_eq!(genesis.accounts[0].address, faucet.address());
 
         // Idempotent: a second run leaves the existing devnet untouched.
         let before = std::fs::read(dir.path().join(GENESIS_FILE)).unwrap();
@@ -226,11 +222,8 @@ mod tests {
                 assert_eq!(mode & 0o077, 0, "new key directories are owner-only");
             }
         }
-        let faucet = read_key_file(&spec_faucet_key_path(&with_keys)).unwrap();
-        assert_eq!(
-            genesis.accounts[0].address,
-            hex::encode(faucet.verifying_key().to_bytes())
-        );
+        let faucet = read_account_key_file(&spec_faucet_key_path(&with_keys)).unwrap();
+        assert_eq!(genesis.accounts[0].address, faucet.address());
     }
 
     #[test]

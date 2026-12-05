@@ -1,10 +1,13 @@
 //! Validator and account key files (TODO 8.3.4, `docs/adr/proposal-validator-key-custody.md` D4).
 //!
-//! A key file holds a hex-encoded Ed25519 secret. It is created with mode 0600 and never
+//! A key file holds a hex-encoded 32-byte secret seed: a validator's Ed25519 secret, or the seed
+//! of an account's hybrid Ed25519 + ML-DSA-65 key (`crate::crypto`; post-quantum proposal P4). The
+//! file does not say which: the command that reads it does. It is created with mode 0600 and never
 //! overwritten. Reads fail closed unless the path is a regular file (not a symlink) owned by the
 //! process user with no group or other access. Every buffer that holds secret bytes is zeroized
 //! on drop. Secrets never appear in error messages.
 
+use crate::crypto::{PqSigningKey, random_seed};
 use ed25519_dalek::SigningKey;
 use rand::RngExt;
 use std::fs::{File, OpenOptions};
@@ -30,6 +33,23 @@ pub fn generate_signing_key() -> SigningKey {
 /// Write `key` as hex to a new file with mode 0600. Refuses to overwrite an existing file or
 /// to follow a symlink at `path`.
 pub fn write_key_file(path: &Path, key: &SigningKey) -> Result<(), String> {
+    write_seed_file(path, &Zeroizing::new(key.to_bytes()))
+}
+
+/// Create an account key file holding a fresh random seed and return its hybrid key.
+pub fn generate_account_key_file(path: &Path) -> Result<PqSigningKey, String> {
+    let seed = random_seed();
+    write_seed_file(path, &seed)?;
+    Ok(PqSigningKey::from_seed(&seed))
+}
+
+/// Read an account key file: the hybrid key derived from its seed.
+pub fn read_account_key_file(path: &Path) -> Result<PqSigningKey, String> {
+    Ok(PqSigningKey::from_seed(&*read_seed_file(path)?))
+}
+
+/// Write `seed` as hex to a new file with mode 0600 (see [`write_key_file`]).
+fn write_seed_file(path: &Path, seed: &[u8; SECRET_KEY_BYTES]) -> Result<(), String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -40,8 +60,7 @@ pub fn write_key_file(path: &Path, key: &SigningKey) -> Result<(), String> {
     let mut file = options
         .open(path)
         .map_err(|e| format!("cannot create key file {}: {e}", path.display()))?;
-    let secret = Zeroizing::new(key.to_bytes());
-    let encoded = Zeroizing::new(hex::encode(*secret));
+    let encoded = Zeroizing::new(hex::encode(seed));
     file.write_all(encoded.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("cannot write key file {}: {e}", path.display()))
@@ -49,6 +68,11 @@ pub fn write_key_file(path: &Path, key: &SigningKey) -> Result<(), String> {
 
 /// Read a hex-encoded Ed25519 secret key file, failing closed on anything unexpected.
 pub fn read_key_file(path: &Path) -> Result<SigningKey, String> {
+    Ok(SigningKey::from_bytes(&*read_seed_file(path)?))
+}
+
+/// Read the 32-byte seed of a key file, failing closed on anything unexpected.
+fn read_seed_file(path: &Path) -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, String> {
     let file = open_key_file(path)?;
     let mut content = Zeroizing::new(String::new());
     file.take(MAX_KEY_FILE_BYTES)
@@ -60,7 +84,7 @@ pub fn read_key_file(path: &Path) -> Result<SigningKey, String> {
         return Err(malformed(path));
     }
     secret.copy_from_slice(&decoded);
-    Ok(SigningKey::from_bytes(&secret))
+    Ok(secret)
 }
 
 fn malformed(path: &Path) -> String {

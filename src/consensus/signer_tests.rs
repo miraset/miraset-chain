@@ -178,22 +178,22 @@ fn test_transport_identity_is_signed_outside_the_vote_guard() {
 #[test]
 fn test_transport_identity_domain_differs_from_payload_domains() {
     use crate::core::types::{
-        DOMAIN_RECEIPT_SIGN_V3, DOMAIN_RECEIPT_WORKER_SIGN_V3, DOMAIN_TX_SIGN_V3,
+        DOMAIN_RECEIPT_SIGN_V4, DOMAIN_RECEIPT_WORKER_SIGN_V4, DOMAIN_TX_SIGN_V4,
     };
     use hotstuff_rs::types::signer::TRANSPORT_IDENTITY_DOMAIN;
     for domain in [
-        DOMAIN_TX_SIGN_V3,
-        DOMAIN_RECEIPT_SIGN_V3,
-        DOMAIN_RECEIPT_WORKER_SIGN_V3,
+        DOMAIN_TX_SIGN_V4,
+        DOMAIN_RECEIPT_SIGN_V4,
+        DOMAIN_RECEIPT_WORKER_SIGN_V4,
     ] {
         assert!(!domain.starts_with(TRANSPORT_IDENTITY_DOMAIN));
         assert!(!TRANSPORT_IDENTITY_DOMAIN.starts_with(domain));
     }
     // Nor is any payload domain a prefix of another (the network id follows at a fixed offset).
     let domains = [
-        DOMAIN_TX_SIGN_V3,
-        DOMAIN_RECEIPT_SIGN_V3,
-        DOMAIN_RECEIPT_WORKER_SIGN_V3,
+        DOMAIN_TX_SIGN_V4,
+        DOMAIN_RECEIPT_SIGN_V4,
+        DOMAIN_RECEIPT_WORKER_SIGN_V4,
     ];
     for (i, a) in domains.iter().enumerate() {
         for b in &domains[i + 1..] {

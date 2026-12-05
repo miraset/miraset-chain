@@ -4,6 +4,7 @@
 
 use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::Transaction;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis_with_params};
@@ -30,8 +31,13 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn address(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_bytes())
+fn address(key: &PqSigningKey) -> String {
+    key.address()
+}
+
+/// A hybrid account key (transactions); `key` makes validator keys.
+fn account(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
 fn start(interval: Duration, accounts: &[(&str, u64)]) -> MirasetNode<MemKVStore, ChannelNetwork> {
@@ -99,7 +105,7 @@ fn test_zero_interval_keeps_proposing_every_view() {
 
 #[test]
 fn test_transfer_on_an_idle_chain_commits_without_waiting_for_the_heartbeat() {
-    let alice = key(61);
+    let alice = account(61);
     let alice_addr = address(&alice);
     // A long interval (clamped to half the view time) makes any heartbeat wait obvious.
     let node = start(Duration::from_secs(60), &[(alice_addr.as_str(), 1_000)]);
@@ -110,7 +116,7 @@ fn test_transfer_on_an_idle_chain_commits_without_waiting_for_the_heartbeat() {
     thread::sleep(VIEW_TIME);
 
     let mut tx = Transaction::new(&alice_addr, 0, "bob", 7, 1);
-    tx.sign_with(&alice, node.network_id());
+    tx.sign_with(&alice, node.network_id(), true);
     node.submit_transaction(tx).expect("admitted");
     let took = wait(IDLE_TX_DEADLINE, "transfer committed", || {
         node.get_account("bob").map(|a| a.balance) == Some(7)
@@ -127,7 +133,7 @@ fn test_transfer_on_an_idle_chain_commits_without_waiting_for_the_heartbeat() {
 fn test_transfers_commit_promptly_with_a_crashed_validator() {
     const VALIDATORS: u8 = 5;
     const TRANSFERS: u64 = 5;
-    let senders: Vec<SigningKey> = (0..TRANSFERS as u8).map(|i| key(80 + i)).collect();
+    let senders: Vec<PqSigningKey> = (0..TRANSFERS as u8).map(|i| account(80 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let keys: Vec<SigningKey> = (0..VALIDATORS).map(|i| key(70 + i)).collect();
     let validators: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 1)).collect();
@@ -158,7 +164,7 @@ fn test_transfers_commit_promptly_with_a_crashed_validator() {
     for (sender, to) in senders.iter().zip(1..) {
         thread::sleep(VIEW_TIME);
         let mut tx = Transaction::new(address(sender), 0, format!("to{to}"), 7, 1);
-        tx.sign_with(sender, nodes[0].network_id());
+        tx.sign_with(sender, nodes[0].network_id(), true);
         for node in &nodes {
             node.submit_transaction(tx.clone()).expect("admitted");
         }
@@ -181,7 +187,7 @@ fn test_transfers_commit_promptly_with_a_crashed_validator() {
 fn test_min_block_interval_limits_blocks_even_with_work() {
     const LIMIT: Duration = Duration::from_millis(500);
     const SENDERS: u8 = 40;
-    let senders: Vec<SigningKey> = (0..SENDERS).map(|i| key(100 + i)).collect();
+    let senders: Vec<PqSigningKey> = (0..SENDERS).map(|i| account(100 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let validator = key(60);
     let vk = validator.verifying_key();
@@ -209,7 +215,7 @@ fn test_min_block_interval_limits_blocks_even_with_work() {
     for nonce in 0..10 {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
-            tx.sign_with(sender, node.network_id());
+            tx.sign_with(sender, node.network_id(), true);
             let _ = node.submit_transaction(tx);
         }
     }

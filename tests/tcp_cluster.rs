@@ -14,6 +14,7 @@ use ed25519_dalek::SigningKey;
 use hotstuff_rs::types::data_types::{BlockHeight, CryptoHash};
 use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
@@ -139,9 +140,9 @@ impl Cluster {
         self.nodes.iter().flatten().map(|n| &n.node)
     }
 
-    fn transfer(&self, via: usize, nonce: u64, signer: &SigningKey) {
+    fn transfer(&self, via: usize, nonce: u64, signer: &PqSigningKey) {
         let mut tx = Transaction::new(&self.alice_addr, nonce, "bob", TRANSFER, FEE);
-        tx.sign_with(signer, self.node(via).network_id());
+        tx.sign_with(signer, self.node(via).network_id(), true);
         assert!(self.node(via).submit_transaction(tx).is_ok());
     }
 
@@ -204,8 +205,8 @@ fn committed_chain(node: &TcpNode) -> Vec<CryptoHash> {
 
 #[test]
 fn test_four_validator_tcp_redb_crash_restart_and_catch_up() {
-    let alice_key = SigningKey::from_bytes(&[70u8; 32]);
-    let alice_addr = hex::encode(alice_key.verifying_key().to_bytes());
+    let alice_key = PqSigningKey::from_seed(&[70u8; 32]);
+    let alice_addr = alice_key.address();
     let mut cluster = Cluster::new(4, &alice_addr);
     let all: Vec<usize> = (0..4).collect();
 
@@ -237,8 +238,8 @@ fn test_four_validator_tcp_redb_crash_restart_and_catch_up() {
 
 #[test]
 fn test_five_validator_tcp_redb_progress_with_one_crashed() {
-    let alice_key = SigningKey::from_bytes(&[71u8; 32]);
-    let alice_addr = hex::encode(alice_key.verifying_key().to_bytes());
+    let alice_key = PqSigningKey::from_seed(&[71u8; 32]);
+    let alice_addr = alice_key.address();
     let mut cluster = Cluster::new(5, &alice_addr);
     let all: Vec<usize> = (0..5).collect();
 

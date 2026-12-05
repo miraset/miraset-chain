@@ -29,6 +29,7 @@ use miraset_chain::consensus::{
 };
 use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
 use miraset_chain::node::{MirasetNode, NodeConfig, genesis_state_commitment, init_genesis};
@@ -277,9 +278,9 @@ impl Cluster {
         &self.nodes[i].as_ref().expect("node running").node
     }
 
-    fn transfer(&self, via: usize, nonce: u64, signer: &SigningKey) {
+    fn transfer(&self, via: usize, nonce: u64, signer: &PqSigningKey) {
         let mut tx = Transaction::new(&self.accounts[0].0, nonce, "bob", TRANSFER, FEE);
-        tx.sign_with(signer, self.node(via).network_id());
+        tx.sign_with(signer, self.node(via).network_id(), true);
         assert!(self.node(via).submit_transaction(tx).is_ok());
     }
 
@@ -373,9 +374,9 @@ fn run_times() -> impl Iterator<Item = Duration> {
     })
 }
 
-fn new_cluster(alice_seed: u8) -> (Cluster, SigningKey) {
-    let alice_key = SigningKey::from_bytes(&[alice_seed; 32]);
-    let alice_addr = hex::encode(alice_key.verifying_key().to_bytes());
+fn new_cluster(alice_seed: u8) -> (Cluster, PqSigningKey) {
+    let alice_key = PqSigningKey::from_seed(&[alice_seed; 32]);
+    let alice_addr = alice_key.address();
     let cluster = Cluster::new(&alice_addr);
     cluster.transfer(0, 0, &alice_key);
     assert!(cluster.wait_for_bob_everywhere(TRANSFER), "healthy commit");
