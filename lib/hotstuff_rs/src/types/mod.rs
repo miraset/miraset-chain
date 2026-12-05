@@ -9,6 +9,9 @@ pub mod update_sets;
 
 pub mod crypto_primitives;
 
+/// MIRASET PATCH #23: hybrid Ed25519 + ML-DSA-65 signatures.
+pub mod hybrid_signature;
+
 pub mod block;
 
 pub mod validator_set;

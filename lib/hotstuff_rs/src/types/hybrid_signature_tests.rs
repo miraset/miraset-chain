@@ -26,11 +26,9 @@ fn address_is_64_lowercase_hex_and_differs_from_the_key() {
     let key = key(3);
     let address = key.address();
     assert_eq!(address.len(), ADDRESS_BYTES * 2);
-    assert!(
-        address
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    );
+    assert!(address
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     assert!(!key.public_key().to_hex().contains(&address));
 }
 

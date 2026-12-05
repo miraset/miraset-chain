@@ -21,9 +21,21 @@ log = "0.4"
 rand = "0.7"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 sha2 = "0.10"
+# MIRASET PATCH #23: the hybrid Ed25519 + ML-DSA-65 scheme (`types::hybrid_signature`). Exact
+# pin, only ML-DSA-65; the module calls the `portable` instantiation by name, so every node runs
+# the same code whatever SIMD features another crate enables.
+hex = "0.4"
+hkdf = "0.12"
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa65"] }
+thiserror = "2.0"
+zeroize = "1"
 typed-builder = "0.16.2"
 # MIRASET PATCH: silence upstream dead-code and lifetime-syntax warnings in the vendored copy so
 # they do not drown out miraset-chain's own `cargo clippy -D warnings` output.
+[dev-dependencies]
+# MIRASET PATCH #23: differential oracle for libcrux-ml-dsa (ADR P6).
+ml-dsa = "=0.1.2"
+
 [lints.rust]
 dead_code = "allow"
 mismatched_lifetime_syntaxes = "allow"

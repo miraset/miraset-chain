@@ -266,7 +266,7 @@ Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (sc
 
 **Done.**
 
-- `src/crypto` (P4, P6): tag `2` = `Ed25519MlDsa65`. A public key is
+- `src/crypto` (P4, P6; since 2026-12-05 a re-export of `hotstuff_rs::types::hybrid_signature`, vendored patch #23): tag `2` = `Ed25519MlDsa65`. A public key is
   `0x02 ‖ ed25519 (32) ‖ mldsa65 (1 952)` = 1 985 bytes and a signature
   `0x02 ‖ ed25519 (64) ‖ mldsa65 (3 309)` = 3 374 bytes. Both halves sign `0x02 ‖ message`;
   ML-DSA context `MIRASET:PQ:v1`, hedged signing. Ed25519 is verified strictly and refuses
