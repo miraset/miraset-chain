@@ -1,3 +1,4 @@
+use super::witness_pruning::WitnessPruner;
 use hotstuff_rs::block_tree::accessors::public::BlockTreeCamera;
 use hotstuff_rs::block_tree::pluggables::KVStore;
 use hotstuff_rs::events::{
@@ -276,6 +277,10 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         let metrics_for_timeout = Arc::clone(&metrics);
         let metrics_for_tc = Arc::clone(&metrics);
         let ready_max_commit_age = config.ready_max_commit_age;
+        // Drops old block witnesses from the commit hook (`witness_pruning`); `None` keeps all.
+        let pruner = config.witness_retention.map(|retention| {
+            std::sync::Mutex::new(WitnessPruner::new(kv_store.clone(), retention))
+        });
 
         let replica = ReplicaSpec::builder()
             .app(app)
@@ -387,6 +392,15 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                     receipt_count,
                     height,
                 });
+                // Housekeeping after the event is out. Only this handler takes the lock.
+                if let Some(pruner) = &pruner {
+                    match pruner.lock() {
+                        Ok(mut pruner) => {
+                            pruner.on_commit(Instant::now());
+                        }
+                        Err(_) => tracing::error!("witness pruner lock poisoned; pruning stopped"),
+                    }
+                }
             })
             .build()
             .start();

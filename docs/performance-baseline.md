@@ -870,8 +870,9 @@ table as ±50 %):
 | 5 000 (soak) | 203 | 74 |
 
 At the planned average load a validator writes about 1–12 GB/day without pruning; anything near
-the peak sustained needs retention or pruning, which is not implemented (owner decision, open
-since finding 16).
+the peak sustained needs retention or pruning (open since finding 16). Since 2026-12-05 nodes
+drop block signatures after `--witness-retention-hours` (default 7 days) and keep bodies; these
+figures predate hybrid signatures and that retention, and must be measured again (8.5.3).
 
 **Resources per committed item** (soak, per validator): 0.15 CPU-ms, ≈ 470 B disk, ≈ 650 B P2P;
 RSS ≈ 1.2 GiB at 5 000 items/s.

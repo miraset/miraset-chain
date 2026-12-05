@@ -87,6 +87,10 @@ pub struct NodeConfig {
     pub safety_halt: SafetyHalt,
     /// `/readyz` reports not ready when no block was committed within this time (TODO 8.4.4).
     pub ready_max_commit_age: Duration,
+    /// Keep the signatures (witness) of committed blocks this long, by block time, then drop
+    /// them (owner decision 2026-12-05; `node::witness_pruning`). `None` keeps them all, as an
+    /// archive node does. Node-local: peers accept synced blocks with or without witness.
+    pub witness_retention: Option<Duration>,
 }
 
 impl std::fmt::Debug for NodeConfig {
@@ -132,6 +136,7 @@ impl NodeConfig {
             expected_network_id: None,
             safety_halt: SafetyHalt::new(),
             ready_max_commit_age: DEFAULT_READY_MAX_COMMIT_AGE,
+            witness_retention: None,
         }
     }
 
@@ -168,6 +173,14 @@ impl NodeConfig {
         }
         if self.epoch_length == 0 {
             return Err("epoch_length must be non-zero");
+        }
+        // Witnesses of blocks younger than a view can still be read by consensus and RPC while
+        // they are dropped; the CLI takes hours.
+        if self
+            .witness_retention
+            .is_some_and(|retention| retention < self.max_view_time)
+        {
+            return Err("witness_retention must be at least max_view_time");
         }
         // A zero limit makes block sync serve and fetch nothing (vendored patch #12).
         if self.block_sync_request_limit == 0 {

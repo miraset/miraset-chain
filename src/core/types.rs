@@ -1264,6 +1264,17 @@ impl BlockPayload {
         Self::from_canonical_bytes(bytes)
     }
 
+    /// The proposer timestamp of a canonical body, read at its fixed offset without decoding the
+    /// items (the body may be megabytes). `None` unless the magic and version match.
+    #[must_use]
+    pub fn peek_timestamp_ms(body: &[u8]) -> Option<u64> {
+        const AT: usize = 4 + 1 + 32 + 32;
+        if body.get(..4)? != BLOCK_MAGIC || *body.get(4)? != PROTOCOL_ENCODING_VERSION {
+            return None;
+        }
+        Some(u64::from_be_bytes(body.get(AT..AT + 8)?.try_into().ok()?))
+    }
+
     /// Decode a block's data items: the body, and the witness when present (validators drop
     /// it from old blocks).
     pub fn from_data_items(body: &[u8], witness: Option<&[u8]>) -> Result<Self, &'static str> {
@@ -1789,6 +1800,16 @@ mod tests {
         // and encodes back to the same body.
         let detached = BlockPayload::from_bytes(&body).unwrap();
         assert!(detached.is_witness_detached());
+        assert_eq!(
+            BlockPayload::peek_timestamp_ms(&body),
+            Some(payload.timestamp_ms)
+        );
+        let stamped = payload.clone().with_timestamp_ms(1_234_567);
+        assert_eq!(
+            BlockPayload::peek_timestamp_ms(&stamped.to_bytes()),
+            Some(1_234_567)
+        );
+        assert_eq!(BlockPayload::peek_timestamp_ms(b"MBLK"), None);
         assert_eq!(detached.to_bytes(), body);
         assert_eq!(
             detached.commitment_hash().unwrap(),

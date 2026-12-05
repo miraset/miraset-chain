@@ -250,6 +250,15 @@ taken before the restore), then restart. Restoring a backup taken at the current
 - **Block rate:** a leader proposes an empty block at most once per second (heartbeat) and a
   block with work at once; `--min-block-interval-ms N` additionally limits every block to one per
   N ms (owner request 2026-11-13). Both are capped at half of `max_view_time` (2 s).
+- **Signature retention:** a node drops the signatures (witness) of committed blocks older than
+  `--witness-retention-hours` (default 168, 7 days, by block time) and keeps their bodies,
+  headers and certificates (owner decision 2026-12-05). `0` keeps every signature (archive
+  node). Node-local: block sync serves old blocks without their witness and peers accept them
+  (live proposals always carry it). Progress is under `meta:witness_pruned_height`; a store
+  restored from a state snapshot starts the scan again from height 0. A dropped signature
+  cannot be recovered from that node (the body keeps only the witness root): keep an archive
+  node (`0`) if signatures must stay available. Like any chain write, a failed pruning write
+  halts the node.
 - **Block size:** at most 8 MiB of payload per block (`MAX_BLOCK_BYTES`, owner decision
   2026-11-13; 7 MiB for transactions, ≈ 23 000 plain transfers), refused by validators above
   that. At one block per second the mempool (20 000 transactions) and the RPC submission

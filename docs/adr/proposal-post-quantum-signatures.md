@@ -315,7 +315,7 @@ Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (sc
 - Vault protocol ADR amending 0008 (Q4): vault ADR-0018, Accepted 2026-12-05. It settles the
   MSR-C payload as `class ‖ address (32)` (ADR-0017 had `class ‖ Ed25519 key (32)`).
 - Validator signatures (P1, P3, P5.1, P5.2): release gate before production use (ADR-0018 item 5).
-- Per-byte signature fees and pruning (P7): decided and implemented, §11.
+- Per-byte signature fees and signature retention (P7): decided and implemented, §11.
 - Review findings left at LOW: `ProtocolParams` re-parses its listed keys on every lookup, and
   receipt signatures are verified serially without a cache.
 
@@ -344,3 +344,15 @@ of blocks is right".
   highest certified block, and never commits. Since its signatures are not checked, such a
   block can carry arbitrary (still consistently executed) transitions: the cost to the victim
   is one wasted execution and a dead sibling in its block tree.
+- **Retention**: a validator drops the witness of committed blocks stamped more than
+  `--witness-retention-hours` (default 168, 7 days) before its committed tip and keeps
+  everything else: headers and certificates (the chain of blocks) and bodies (which
+  transactions happened, their keys, the state and witness roots). `node::witness_pruning`
+  runs from the commit hook, at most once a second and 256 blocks per pass, oldest first; one
+  write rewrites a block's data length to 1 and deletes the witness, and
+  `meta:witness_pruned_height` records progress. `0` keeps every signature (archive node).
+  `tests/witness_retention.rs`: pruned nodes keep committing, and a validator started later
+  with an empty store syncs pruned blocks from them and reaches the same state.
+- **Not done**: the fee values (economics); certificates (QCs) are kept in full, which matters
+  once validators sign with hybrid keys; the fee, block format and retention decisions are not
+  yet recorded in the vault (ADR-0018 is Accepted and immutable, so a new ADR).

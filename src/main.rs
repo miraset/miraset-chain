@@ -144,6 +144,12 @@ struct StartArgs {
     #[arg(long, default_value_t = 0)]
     min_block_interval_ms: u64,
 
+    /// Keep the signatures of committed blocks this many hours (by block time), then drop them;
+    /// bodies, headers and certificates stay, so the chain of blocks and transactions remains
+    /// verifiable. 0 keeps every signature (archive node). Node-local
+    #[arg(long, default_value_t = DEFAULT_WITNESS_RETENTION_HOURS)]
+    witness_retention_hours: u64,
+
     /// Start block sync after this long without consensus progress (milliseconds), but never
     /// sooner than 3 view times. Node-local; on a slow or lossy link a short value starts sync
     /// sessions whose responses compete with consensus messages on one connection (TODO 8.5.3)
@@ -467,6 +473,15 @@ async fn main() -> CliResult {
 /// Environment variable holding the RPC API token `loadgen` sends with submissions.
 const LOADGEN_API_KEY_ENV: &str = "MIRASET_RPC_API_KEY";
 
+/// Default signature retention: 7 days (owner decision 2026-12-05: keep a window, not the whole
+/// chain). Long enough for operators to investigate a disputed receipt from its signatures.
+const DEFAULT_WITNESS_RETENTION_HOURS: u64 = 7 * 24;
+
+/// `--witness-retention-hours`: 0 keeps every signature.
+fn witness_retention(hours: u64) -> Option<Duration> {
+    (hours > 0).then(|| Duration::from_secs(hours.saturating_mul(3_600)))
+}
+
 fn parse_positive_rate(value: &str) -> Result<f64, String> {
     match value.parse::<f64>() {
         Ok(rate) if rate.is_finite() && rate > 0.0 => Ok(rate),
@@ -709,6 +724,7 @@ async fn run_validator(cli: &StartArgs) -> CliResult {
     config.safety_halt = safety_halt.clone();
     config.ready_max_commit_age = Duration::from_secs(cli.ready_max_commit_age_secs);
     config.min_block_interval = Duration::from_millis(cli.min_block_interval_ms);
+    config.witness_retention = witness_retention(cli.witness_retention_hours);
     config.block_sync_trigger_timeout = Duration::from_millis(cli.block_sync_trigger_timeout_ms);
     config.block_sync_response_timeout = Duration::from_millis(cli.block_sync_response_timeout_ms);
     // A consensus parameter fixed at genesis (TODO 8.5.2 F2).
