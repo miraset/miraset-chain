@@ -186,6 +186,10 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   and addresses: recreate devnets made before (`docker compose down -v`). Validator keys are
   unchanged (Ed25519). Print an account key file's address and public key with
   `miraset-chain address --key-file <file>`; `pubkey` prints only a validator's Ed25519 key.
+  Also since 2026-12-05: genesis `protocol.fee_base` and `protocol.fee_per_byte` (a protocol
+  minimum fee per byte, both 0 by default; the new fields change every genesis hash), and
+  canonical encoding v3, in which a block stores its signatures apart from its body. Recreate
+  devnets made before either change.
 - A consensus safety halt (guard fault, chain write failure, or a panic on any `hs-*` consensus
   thread) makes `/v1/health` return 503
   `{"status":"halted","reason":…}` and the process exit with code 3 after 5s; compose restarts it

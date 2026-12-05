@@ -308,15 +308,39 @@ Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (sc
 
 - P1 for consensus, P3, P5.1 and P5.2: out of scope by the owner decision.
 - `RotateKey`: deferred (§9).
-- Per-byte signature fees (P6): fees are unchanged, although every transaction is now several
-  KB larger.
+- Per-byte signature fees (P6): done in §11.
 - ACVP and Wycheproof vectors and fuzzing in CI (P6): only the pinned known-answer test and the
   differential tests exist.
 - Re-run of the 8.5.3 measurements (S6).
 - Vault protocol ADR amending 0008 (Q4): vault ADR-0018, Accepted 2026-12-05. It settles the
   MSR-C payload as `class ‖ address (32)` (ADR-0017 had `class ‖ Ed25519 key (32)`).
 - Validator signatures (P1, P3, P5.1, P5.2): release gate before production use (ADR-0018 item 5).
-- Per-byte signature fees and pruning (P7): the next decision.
+- Per-byte signature fees and pruning (P7): decided and implemented, §11.
 - Review findings left at LOW: `ProtocolParams` re-parses its listed keys on every lookup, and
   receipt signatures are verified serially without a cache.
 
+## 11. Fees and signature retention (owner decisions 2026-12-05)
+
+Decisions: (1) option B, a protocol minimum fee per byte enforced by validators; (2) change
+the block format now, before genesis, so signatures can be dropped later; (3) keep signatures
+for a window only: "we only need proof that the transactions happened and that the sequence
+of blocks is right".
+
+- **Fee** (commit `95a6d84`): a transaction pays at least `fee_base + fee_per_byte × its
+  canonical size`, key and signature included. Both are genesis `ProtocolParams` (0 until
+  economics sets them). Execution, shared by block production and validation, refuses an
+  underpaying transaction; admission answers 400. System calls pay it too; receipts carry no
+  fee.
+- **Block format v3**: a block's data is two items. The body holds every field with the
+  signatures left empty, plus a witness root; the witness holds the signatures in block order
+  (every transaction's, then each receipt's coordinator and worker signatures). The block's
+  data hash commits to the body, and the body to the witness through the witness root
+  (`SHA-256("MIRASET:WITNESS:COMMIT:v1" ‖ witness)`). Public keys stay in the body, because
+  registering them is state. Live proposals must carry both items. Block sync also accepts a
+  body alone and executes it without signature checks: the certificates on the block and its
+  descendants vouch for it, as they vouch for its execution. It still checks that every carried
+  key hashes to its sender, since registering keys is state. Only the last block a sync session
+  inserts can lack a certificate; a forged one is speculative, never becomes the locked or
+  highest certified block, and never commits. Since its signatures are not checked, such a
+  block can carry arbitrary (still consistently executed) transitions: the cost to the victim
+  is one wasted execution and a dead sibling in its block tree.

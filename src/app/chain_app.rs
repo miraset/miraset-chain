@@ -35,10 +35,10 @@ const _: () = assert!(
 /// copies the block's state so far (see `BlockExecution::try_transaction`), so this bounds
 /// block production time; transfers and receipts are not limited by count.
 const MAX_SYSTEM_CALLS_PER_BLOCK: usize = 256;
-/// Canonical payload bytes with no transactions or receipts: magic, version, state root,
-/// timestamp and the two item counts.
-const EMPTY_PAYLOAD_BYTES: usize = 4 + 1 + 32 + 8 + 4 + 4;
-/// Length prefix of each transaction or receipt in the canonical payload.
+/// Canonical block bytes with no transactions or receipts: the empty body and the empty witness.
+const EMPTY_PAYLOAD_BYTES: usize =
+    crate::core::types::EMPTY_BODY_BYTES + crate::core::types::EMPTY_WITNESS_BYTES;
+/// Length prefix of each item in the canonical body, and of each signature in the witness.
 const ITEM_PREFIX_BYTES: usize = 4;
 /// How far a proposed block's timestamp may run ahead of a validator's clock. Validators need
 /// clocks synchronised well within this (NTP); a larger skew makes a validator refuse honest
@@ -55,6 +55,16 @@ pub const MAX_PAST_DRIFT_MS: u64 = 60_000;
 pub fn timestamp_near_clock(timestamp_ms: u64, clock_ms: u64) -> bool {
     timestamp_ms <= clock_ms.saturating_add(MAX_FUTURE_DRIFT_MS)
         && timestamp_ms >= clock_ms.saturating_sub(MAX_PAST_DRIFT_MS)
+}
+
+/// How a block reaches validation.
+#[derive(Clone, Copy, Debug)]
+enum Validation {
+    /// A live proposal: it must carry its witness, and its timestamp must be near `clock_ms`.
+    Live { clock_ms: u64 },
+    /// Block sync: history, checked against its parent's time only, and possibly without its
+    /// witness (validators drop old witnesses; `node::witness_pruning`).
+    Sync,
 }
 
 fn now_ms() -> u64 {
@@ -373,14 +383,23 @@ impl MirasetApp {
         cache: &crate::mempool::SignatureCache,
         network: NetworkId,
     ) -> Option<(AppStateUpdates, [u8; 32])> {
-        // Signatures first, across threads; execution then skips them (see signatures.rs).
+        // Signatures first, across threads; execution then skips them (see signatures.rs). A
+        // block synced without its witness has none to check (`decode_proposed_payload`).
         let start = std::time::Instant::now();
-        let keys = signatures::registered_keys(tree, &payload.transactions);
-        let verified = signatures::verified_block(cache, &payload.transactions, network, &keys);
+        let check = if payload.is_witness_detached() {
+            SignatureCheck::Detached
+        } else {
+            let keys = signatures::registered_keys(tree, &payload.transactions);
+            SignatureCheck::Verified(signatures::verified_block(
+                cache,
+                &payload.transactions,
+                network,
+                &keys,
+            )?)
+        };
         phases.signatures = start.elapsed();
         let start = std::time::Instant::now();
-        let mut execution =
-            BlockExecution::new(tree, network).with_signatures(SignatureCheck::Verified(verified?));
+        let mut execution = BlockExecution::new(tree, network).with_signatures(check);
         execution.set_block_time(tree, payload.timestamp_ms)?;
         for tx in &payload.transactions {
             execution.apply_transaction(tree, tx)?;
@@ -396,10 +415,19 @@ impl MirasetApp {
     }
 }
 
-/// Canonical bytes `item` adds to a payload; `None` if it has no canonical encoding.
-fn item_bytes(encoded: Result<Vec<u8>, &'static str>) -> Option<usize> {
-    encoded.ok().map(|bytes| ITEM_PREFIX_BYTES + bytes.len())
+/// Block bytes an item with `signatures` signatures adds, body and witness together, from its
+/// full canonical encoding: the body entry's prefix plus one witness prefix per signature (the
+/// signature bytes move from the body to the witness). `None` if it has no canonical encoding.
+fn item_bytes(encoded: Result<Vec<u8>, &'static str>, signatures: usize) -> Option<usize> {
+    encoded
+        .ok()
+        .map(|bytes| ITEM_PREFIX_BYTES * (1 + signatures) + bytes.len())
 }
+
+/// Signatures a transaction carries in the witness.
+const TX_SIGNATURES: usize = 1;
+/// Signatures a receipt carries in the witness: coordinator and worker.
+const RECEIPT_SIGNATURES: usize = 2;
 
 impl<K: KVStore> App<K> for MirasetApp {
     fn produce_block(&mut self, request: ProduceBlockRequest<'_, K>) -> ProduceBlockResponse {
@@ -449,7 +477,7 @@ impl<K: KVStore> App<K> for MirasetApp {
             if tx.nonce > expected {
                 return TxVerdict::DropSender;
             }
-            let Some(size) = item_bytes(tx.to_canonical_bytes()) else {
+            let Some(size) = item_bytes(tx.to_canonical_bytes(), TX_SIGNATURES) else {
                 return TxVerdict::Evict;
             };
             if EMPTY_PAYLOAD_BYTES + size > MAX_BLOCK_BYTES - RECEIPT_RESERVED_BYTES {
@@ -481,7 +509,8 @@ impl<K: KVStore> App<K> for MirasetApp {
         failures = 0;
         let selected_receipts: Vec<ComputeReceipt> =
             self.mempool.select_receipts(usize::MAX, |receipt| {
-                let Some(size) = item_bytes(receipt.to_canonical_bytes()) else {
+                let Some(size) = item_bytes(receipt.to_canonical_bytes(), RECEIPT_SIGNATURES)
+                else {
                     return ReceiptVerdict::Evict;
                 };
                 if EMPTY_PAYLOAD_BYTES + size > MAX_BLOCK_BYTES {
@@ -517,7 +546,11 @@ impl<K: KVStore> App<K> for MirasetApp {
         };
         // Validators refuse anything over the limit; the byte accounting above keeps blocks
         // within it, and this check keeps an accounting error from stalling the chain.
-        let (payload, app_state_updates) = if payload.to_bytes().len() > MAX_BLOCK_BYTES {
+        let encoded = payload.to_body_and_witness();
+        let oversized = encoded.as_ref().map_or(true, |(body, witness)| {
+            body.len() + witness.len() > MAX_BLOCK_BYTES
+        });
+        let (payload, app_state_updates) = if oversized {
             tracing::error!(
                 transactions = payload.transactions.len(),
                 receipts = payload.compute_receipts.len(),
@@ -527,9 +560,14 @@ impl<K: KVStore> App<K> for MirasetApp {
         } else {
             (payload, app_state_updates)
         };
-        let payload_bytes = payload.to_bytes();
-        let data_hash = CryptoHash::new(BlockPayload::commitment_hash_of_canonical(&payload_bytes));
-        let data = Data::new(vec![Datum::new(payload_bytes)]);
+        let (body, witness) = match encoded {
+            Ok(parts) if !oversized => parts,
+            _ => payload
+                .to_body_and_witness()
+                .expect("an empty block always encodes"),
+        };
+        let data_hash = CryptoHash::new(BlockPayload::commitment_hash_of_canonical(&body));
+        let data = Data::new(vec![Datum::new(body), Datum::new(witness)]);
 
         if let Some(metrics) = &self.metrics {
             metrics
@@ -552,7 +590,7 @@ impl<K: KVStore> App<K> for MirasetApp {
         let mut phases = ValidationPhases::default();
         let response = Self::validate(
             request,
-            Some(now_ms()),
+            Validation::Live { clock_ms: now_ms() },
             &mut phases,
             self.mempool.signature_cache(),
             self.network,
@@ -576,7 +614,7 @@ impl<K: KVStore> App<K> for MirasetApp {
     ) -> ValidateBlockResponse {
         Self::validate(
             request,
-            None,
+            Validation::Sync,
             &mut ValidationPhases::default(),
             self.mempool.signature_cache(),
             self.network,
@@ -598,45 +636,59 @@ impl MirasetApp {
         (payload.with_state_root(state_root), updates)
     }
 
-    /// The payload of a proposed block, if its data is exactly one canonical payload datum of
-    /// at most [`MAX_BLOCK_BYTES`] that matches `data_hash`. The size is checked first, so an
-    /// oversized block is refused before any decoding work.
-    fn decode_proposed_payload(data: &Data, data_hash: CryptoHash) -> Option<BlockPayload> {
-        let [datum] = data.vec().as_slice() else {
-            return None;
+    /// The payload of a proposed block, if its data is a canonical body that matches
+    /// `data_hash` and its witness, at most [`MAX_BLOCK_BYTES`] together. With
+    /// `allow_detached` (block sync) the witness may be missing: validators drop the witnesses
+    /// of old blocks, and a synced block's contents are vouched for by the certificates on it
+    /// and its descendants, as its execution is. The size is checked first, so an oversized
+    /// block is refused before any decoding work.
+    fn decode_proposed_payload(
+        data: &Data,
+        data_hash: CryptoHash,
+        allow_detached: bool,
+    ) -> Option<BlockPayload> {
+        let (body, witness) = match data.vec().as_slice() {
+            [body, witness] => (body.bytes().as_slice(), Some(witness.bytes().as_slice())),
+            [body] if allow_detached => (body.bytes().as_slice(), None),
+            _ => return None,
         };
-        if datum.bytes().len() > MAX_BLOCK_BYTES {
+        if body.len() + witness.map_or(0, <[u8]>::len) > MAX_BLOCK_BYTES {
             return None;
         }
-        let payload = BlockPayload::from_bytes(datum.bytes()).ok()?;
+        // Domain-separated commitment hash integrity over the body as sent.
+        if data_hash.bytes() != BlockPayload::commitment_hash_of_canonical(body) {
+            return None;
+        }
+        // The witness must hash to the body's witness root (`attach_witness`).
+        let payload = BlockPayload::from_data_items(body, witness).ok()?;
         // Reject any noncanonical representation.
-        if payload.to_canonical_bytes().ok()?.as_slice() != datum.bytes() {
-            return None;
-        }
-        // Domain-separated commitment hash integrity, over the bytes just shown canonical.
-        (data_hash.bytes() == BlockPayload::commitment_hash_of_canonical(datum.bytes()))
-            .then_some(payload)
+        (payload.to_canonical_bytes().ok()?.as_slice() == body).then_some(payload)
     }
 
-    /// Validate a proposed block; with `clock_ms`, also refuse a timestamp more than
-    /// `MAX_FUTURE_DRIFT_MS` ahead of that clock (a proposer cannot pull epoch closes forward).
+    /// Validate a proposed block. A live proposal must carry its witness and a timestamp near
+    /// this validator's clock (a proposer cannot pull epoch closes forward); a synced block is
+    /// history and may come without its witness ([`Validation`]).
     fn validate<K: KVStore>(
         request: ValidateBlockRequest<'_, '_, K>,
-        clock_ms: Option<u64>,
+        mode: Validation,
         phases: &mut ValidationPhases,
         cache: &crate::mempool::SignatureCache,
         network: NetworkId,
     ) -> ValidateBlockResponse {
         let block = request.proposed_block();
         let start = std::time::Instant::now();
-        let decoded = Self::decode_proposed_payload(&block.data, block.data_hash);
+        let decoded = Self::decode_proposed_payload(
+            &block.data,
+            block.data_hash,
+            matches!(mode, Validation::Sync),
+        );
         phases.decode = start.elapsed();
         let Some(payload) = decoded else {
             return ValidateBlockResponse::Invalid;
         };
 
         // Validate state transitions and deterministic state commitment root
-        if let Some(now) = clock_ms
+        if let Validation::Live { clock_ms: now } = mode
             && !timestamp_near_clock(payload.timestamp_ms, now)
         {
             tracing::warn!(
@@ -900,20 +952,26 @@ mod tests {
         assert!(!timestamp_near_clock(1, now));
     }
 
-    /// A payload with `count` transactions of `payload_len` payload bytes each, and its data.
+    /// A payload with `count` transactions of `payload_len` payload bytes each, signed with a
+    /// placeholder signature, and its data (body and witness).
     fn sized_block(count: usize, payload_len: usize) -> (Data, CryptoHash, usize) {
         let txs = (0..count)
             .map(|i| {
                 let mut tx = Transaction::new("alice", i as u64, "bob", 1, 1);
                 tx.payload = vec![7; payload_len];
+                tx.signature = "ab".repeat(64);
                 tx
             })
             .collect();
         let payload = BlockPayload::new(txs, Vec::new()).with_timestamp_ms(1);
-        let bytes = payload.to_bytes();
-        let len = bytes.len();
-        let hash = CryptoHash::new(payload.commitment_hash().unwrap());
-        (Data::new(vec![Datum::new(bytes)]), hash, len)
+        let (body, witness) = payload.to_body_and_witness().unwrap();
+        let len = body.len() + witness.len();
+        let hash = CryptoHash::new(BlockPayload::commitment_hash_of_canonical(&body));
+        (
+            Data::new(vec![Datum::new(body), Datum::new(witness)]),
+            hash,
+            len,
+        )
     }
 
     #[test]
@@ -922,29 +980,65 @@ mod tests {
         let fits = MAX_BLOCK_BYTES / (tx_payload + 1024);
         let (data, hash, len) = sized_block(fits, tx_payload);
         assert!(len <= MAX_BLOCK_BYTES, "{len}");
-        assert!(MirasetApp::decode_proposed_payload(&data, hash).is_some());
+        assert!(MirasetApp::decode_proposed_payload(&data, hash, false).is_some());
 
         let (data, hash, len) = sized_block(fits + 2, tx_payload);
         assert!(len > MAX_BLOCK_BYTES, "{len}");
         assert!(
-            MirasetApp::decode_proposed_payload(&data, hash).is_none(),
+            MirasetApp::decode_proposed_payload(&data, hash, false).is_none(),
             "a {len}-byte block is over the limit"
         );
     }
 
     #[test]
+    fn test_live_proposals_need_their_witness_and_sync_may_go_without() {
+        let (data, hash, _) = sized_block(3, 10);
+        let [body, witness] = data.vec().as_slice() else {
+            unreachable!()
+        };
+        let body_only = Data::new(vec![body.clone()]);
+        assert!(MirasetApp::decode_proposed_payload(&body_only, hash, false).is_none());
+        let synced = MirasetApp::decode_proposed_payload(&body_only, hash, true).unwrap();
+        assert!(synced.is_witness_detached());
+        assert!(synced.transactions.iter().all(|tx| tx.signature.is_empty()));
+
+        let full = MirasetApp::decode_proposed_payload(&data, hash, false).unwrap();
+        assert!(!full.is_witness_detached());
+        assert!(full.transactions.iter().all(|tx| tx.signature.len() == 128));
+
+        // A witness that does not hash to the body's root is refused, even in sync.
+        let mut other = witness.bytes().clone();
+        *other.last_mut().unwrap() ^= 1;
+        let forged = Data::new(vec![body.clone(), Datum::new(other)]);
+        assert!(MirasetApp::decode_proposed_payload(&forged, hash, true).is_none());
+        // So is a third item.
+        let extra = Data::new(vec![body.clone(), witness.clone(), witness.clone()]);
+        assert!(MirasetApp::decode_proposed_payload(&extra, hash, true).is_none());
+    }
+
+    #[test]
     fn test_empty_payload_size_matches_its_encoding() {
+        let (body, witness) = BlockPayload::default().to_body_and_witness().unwrap();
+        assert_eq!(body.len() + witness.len(), EMPTY_PAYLOAD_BYTES);
+        let mut tx = Transaction::new("alice", 0, "bob", 1, 1);
+        tx.signature = "cd".repeat(3_374);
+        let (body, witness) = BlockPayload::new(vec![tx.clone()], Vec::new())
+            .to_body_and_witness()
+            .unwrap();
         assert_eq!(
-            BlockPayload::default().to_bytes().len(),
-            EMPTY_PAYLOAD_BYTES
+            body.len() + witness.len(),
+            EMPTY_PAYLOAD_BYTES + item_bytes(tx.to_canonical_bytes(), TX_SIGNATURES).unwrap()
         );
-        let tx = Transaction::new("alice", 0, "bob", 1, 1);
-        let one = BlockPayload::new(vec![tx.clone()], Vec::new())
-            .to_bytes()
-            .len();
+        let mut receipt = ComputeReceipt::new("t", "c", "w", "co", "m", "p", 1, 1, 1);
+        receipt.signature = "01".repeat(3_374);
+        receipt.worker_signature = "02".repeat(3_374);
+        let (body, witness) = BlockPayload::new(Vec::new(), vec![receipt.clone()])
+            .to_body_and_witness()
+            .unwrap();
         assert_eq!(
-            one,
-            EMPTY_PAYLOAD_BYTES + item_bytes(tx.to_canonical_bytes()).unwrap()
+            body.len() + witness.len(),
+            EMPTY_PAYLOAD_BYTES
+                + item_bytes(receipt.to_canonical_bytes(), RECEIPT_SIGNATURES).unwrap()
         );
     }
 }

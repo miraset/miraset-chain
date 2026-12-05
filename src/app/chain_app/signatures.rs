@@ -36,13 +36,23 @@ pub(super) enum SignatureCheck {
     Inline,
     /// Transactions with these digests were verified; any other is verified inline.
     Verified(Arc<HashSet<TxDigest>>),
+    /// The block was synced without its witness (validators drop old witnesses): there is
+    /// nothing to verify, and the certificates on the block vouch for it. Never for a live
+    /// proposal (`MirasetApp::decode_proposed_payload`).
+    Detached,
 }
 
 impl SignatureCheck {
+    /// Whether signatures are absent and must not be checked (receipts included).
+    pub(super) fn is_detached(&self) -> bool {
+        matches!(self, Self::Detached)
+    }
+
     /// Whether `tx` still needs its signature checked inline.
     pub(super) fn needs_check(&self, tx: &Transaction, network: NetworkId) -> bool {
         match self {
             Self::Inline => true,
+            Self::Detached => false,
             Self::Verified(set) => tx
                 .canonical_digest(network)
                 .is_none_or(|d| !set.contains(&d)),

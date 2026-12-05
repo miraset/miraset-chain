@@ -7,7 +7,7 @@ use crate::crypto::{PqPublicKey, PqSignature, PqSigningKey};
 /// Current canonical protocol encoding version (PRD R03). v2 (2026-12-05,
 /// `docs/adr/proposal-post-quantum-signatures.md`): transaction public keys and signatures are
 /// the hybrid Ed25519 + ML-DSA-65 scheme (`crate::crypto`) and are stored as raw bytes.
-pub const PROTOCOL_ENCODING_VERSION: u8 = 2;
+pub const PROTOCOL_ENCODING_VERSION: u8 = 3;
 
 /// Domain-separation tags for cryptographic signing and commitments (PRD R03).
 /// Transaction signatures. v3 (network-binding proposal, 2026-11-29) binds the network id in
@@ -27,11 +27,15 @@ pub const DOMAIN_RECEIPT_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:SIGN:v4";
 pub const DOMAIN_RECEIPT_WORKER_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:WORKER:v4";
 pub const DOMAIN_RECEIPT_COMMIT_V1: &[u8] = b"MIRASET:RECEIPT:COMMIT:v1";
 pub const DOMAIN_BLOCK_COMMIT_V1: &[u8] = b"MIRASET:BLOCK:COMMIT:v1";
+/// Domain of a block's witness root: the hash of its signatures, which the block body commits
+/// to so the signatures can be dropped later (owner decision 2026-12-05).
+pub const DOMAIN_WITNESS_COMMIT_V1: &[u8] = b"MIRASET:WITNESS:COMMIT:v1";
 pub const DOMAIN_STATE_COMMIT_V1: &[u8] = b"MIRASET:STATE:COMMIT:v1";
 
 const TX_MAGIC: &[u8; 4] = b"MTX1";
 const RECEIPT_MAGIC: &[u8; 4] = b"MRCP";
 const BLOCK_MAGIC: &[u8; 4] = b"MBLK";
+const WITNESS_MAGIC: &[u8; 4] = b"MWIT";
 
 fn default_protocol_version() -> u8 {
     PROTOCOL_ENCODING_VERSION
@@ -261,6 +265,16 @@ impl Transaction {
 
     /// Serialize transaction into versioned canonical binary format.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        self.encode(true)
+    }
+
+    /// The canonical encoding with an empty signature: how a block body carries it, the
+    /// signature going to the block's witness (`BlockPayload`).
+    fn to_body_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        self.encode(false)
+    }
+
+    fn encode(&self, with_signature: bool) -> Result<Vec<u8>, &'static str> {
         if self.version != PROTOCOL_ENCODING_VERSION {
             return Err("unsupported transaction encoding version");
         }
@@ -277,10 +291,12 @@ impl Transaction {
             &mut buf,
             &decode_hex_field(&self.pubkey, "invalid hex in pubkey")?,
         );
-        write_length_prefixed(
-            &mut buf,
-            &decode_hex_field(&self.signature, "invalid hex in signature")?,
-        );
+        let signature = if with_signature {
+            decode_hex_field(&self.signature, "invalid hex in signature")?
+        } else {
+            Vec::new()
+        };
+        write_length_prefixed(&mut buf, &signature);
         Ok(buf)
     }
 
@@ -564,6 +580,15 @@ impl ComputeReceipt {
 
     /// Serialize compute receipt into versioned canonical binary format.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        self.encode(true)
+    }
+
+    /// The canonical encoding with both signatures empty, as a block body carries it.
+    fn to_body_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        self.encode(false)
+    }
+
+    fn encode(&self, with_signatures: bool) -> Result<Vec<u8>, &'static str> {
         if self.version != PROTOCOL_ENCODING_VERSION {
             return Err("unsupported receipt encoding version");
         }
@@ -581,15 +606,17 @@ impl ComputeReceipt {
         buf.extend_from_slice(&self.client_cost.to_be_bytes());
         buf.extend_from_slice(&self.worker_reward.to_be_bytes());
         buf.push(u8::from(self.client_confirmed));
-        write_length_prefixed(
-            &mut buf,
-            &decode_hex_field(&self.signature, "invalid hex in signature")?,
-        );
+        let (signature, worker_signature) = if with_signatures {
+            (
+                decode_hex_field(&self.signature, "invalid hex in signature")?,
+                decode_hex_field(&self.worker_signature, "invalid hex in worker signature")?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        write_length_prefixed(&mut buf, &signature);
         write_length_prefixed(&mut buf, self.coordinator.as_bytes());
-        write_length_prefixed(
-            &mut buf,
-            &decode_hex_field(&self.worker_signature, "invalid hex in worker signature")?,
-        );
+        write_length_prefixed(&mut buf, &worker_signature);
         Ok(buf)
     }
 
@@ -959,6 +986,12 @@ pub struct CommitEvent {
 }
 
 /// Consolidated block payload containing transactions, PoCC receipts, and deterministic state commitment root.
+///
+/// A block carries it as two data items (owner decision 2026-12-05): the **body**, every field
+/// with signatures left empty plus the witness root, and the **witness**, the signatures in
+/// block order. The block's data hash commits to the body only, and the body to the witness
+/// through `witness_root`, so validators can drop old witnesses and keep a verifiable chain of
+/// blocks and transactions (`docs/adr/proposal-post-quantum-signatures.md` §11).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockPayload {
     #[serde(default = "default_protocol_version")]
@@ -972,6 +1005,12 @@ pub struct BlockPayload {
     /// parent's; validators also bound how far it may run ahead of their clock.
     #[serde(default)]
     pub timestamp_ms: u64,
+    /// The witness root a decoded body carries, until its witness is attached
+    /// ([`Self::attach_witness`]); `None` for a payload whose signatures are present, which
+    /// encoding computes the root from. A payload with `Some` has no signatures: they were
+    /// pruned or not supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_witness_root: Option<[u8; 32]>,
 }
 
 impl Default for BlockPayload {
@@ -982,18 +1021,23 @@ impl Default for BlockPayload {
             compute_receipts: Vec::new(),
             state_root: [0u8; 32],
             timestamp_ms: 0,
+            detached_witness_root: None,
         }
     }
 }
 
+/// Canonical bytes of an empty witness: magic, version and a zero count.
+pub const EMPTY_WITNESS_BYTES: usize = 4 + 1 + 4;
+/// Canonical bytes of an empty body: magic, version, state root, witness root, timestamp and
+/// the two item counts.
+pub const EMPTY_BODY_BYTES: usize = 4 + 1 + 32 + 32 + 8 + 4 + 4;
+
 impl BlockPayload {
     pub fn new(transactions: Vec<Transaction>, compute_receipts: Vec<ComputeReceipt>) -> Self {
         Self {
-            version: PROTOCOL_ENCODING_VERSION,
             transactions,
             compute_receipts,
-            state_root: [0u8; 32],
-            timestamp_ms: 0,
+            ..Self::default()
         }
     }
 
@@ -1007,8 +1051,69 @@ impl BlockPayload {
         self
     }
 
-    /// Encode block payload into versioned canonical binary format.
+    /// Whether this payload's signatures are absent (decoded from a body alone).
+    #[must_use]
+    pub fn is_witness_detached(&self) -> bool {
+        self.detached_witness_root.is_some()
+    }
+
+    /// The witness: every transaction signature, then each receipt's coordinator and worker
+    /// signatures, in block order, as raw bytes.
+    pub fn to_witness_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        if self.version != PROTOCOL_ENCODING_VERSION {
+            return Err("unsupported block payload encoding version");
+        }
+        if self.is_witness_detached() {
+            return Err("block payload has no witness");
+        }
+        let count = self.transactions.len() + 2 * self.compute_receipts.len();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(WITNESS_MAGIC);
+        buf.push(self.version);
+        buf.extend_from_slice(&(count as u32).to_be_bytes());
+        for tx in &self.transactions {
+            write_length_prefixed(
+                &mut buf,
+                &decode_hex_field(&tx.signature, "invalid hex in signature")?,
+            );
+        }
+        for receipt in &self.compute_receipts {
+            for signature in [&receipt.signature, &receipt.worker_signature] {
+                write_length_prefixed(
+                    &mut buf,
+                    &decode_hex_field(signature, "invalid hex in signature")?,
+                );
+            }
+        }
+        Ok(buf)
+    }
+
+    /// Domain-separated hash of a witness's canonical bytes.
+    #[must_use]
+    pub fn witness_root_of(witness: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN_WITNESS_COMMIT_V1);
+        hasher.update(witness);
+        hasher.finalize().into()
+    }
+
+    /// Body and witness, the two data items of a block, encoding the witness once.
+    pub fn to_body_and_witness(&self) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+        let witness = self.to_witness_bytes()?;
+        let body = self.encode_body(Self::witness_root_of(&witness))?;
+        Ok((body, witness))
+    }
+
+    /// Encode the block body into versioned canonical binary format: signatures empty, the
+    /// witness root in their place.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        match self.detached_witness_root {
+            Some(root) => self.encode_body(root),
+            None => Ok(self.to_body_and_witness()?.0),
+        }
+    }
+
+    fn encode_body(&self, witness_root: [u8; 32]) -> Result<Vec<u8>, &'static str> {
         if self.version != PROTOCOL_ENCODING_VERSION {
             return Err("unsupported block payload encoding version");
         }
@@ -1016,22 +1121,22 @@ impl BlockPayload {
         buf.extend_from_slice(BLOCK_MAGIC);
         buf.push(self.version);
         buf.extend_from_slice(&self.state_root);
+        buf.extend_from_slice(&witness_root);
         buf.extend_from_slice(&self.timestamp_ms.to_be_bytes());
         buf.extend_from_slice(&(self.transactions.len() as u32).to_be_bytes());
         for tx in &self.transactions {
-            let tx_bytes = tx.to_canonical_bytes()?;
-            write_length_prefixed(&mut buf, &tx_bytes);
+            write_length_prefixed(&mut buf, &tx.to_body_bytes()?);
         }
         buf.extend_from_slice(&(self.compute_receipts.len() as u32).to_be_bytes());
         for receipt in &self.compute_receipts {
-            let r_bytes = receipt.to_canonical_bytes()?;
-            write_length_prefixed(&mut buf, &r_bytes);
+            write_length_prefixed(&mut buf, &receipt.to_body_bytes()?);
         }
         Ok(buf)
     }
 
-    /// Decode block payload from versioned canonical binary format, rejecting
-    /// unsupported versions, malformed inner entries, or trailing bytes.
+    /// Decode a block body from versioned canonical binary format, rejecting unsupported
+    /// versions, malformed inner entries, signatures in the body, or trailing bytes. The result
+    /// has no signatures until [`Self::attach_witness`].
     pub fn from_canonical_bytes(mut input: &[u8]) -> Result<Self, &'static str> {
         if input.len() < 4 || &input[..4] != BLOCK_MAGIC {
             return Err("invalid block payload canonical magic");
@@ -1041,12 +1146,12 @@ impl BlockPayload {
         if version != PROTOCOL_ENCODING_VERSION {
             return Err("unsupported block payload encoding version");
         }
-        if input.len() < 32 {
-            return Err("unexpected end of canonical input (state_root)");
-        }
-        let mut state_root = [0u8; 32];
-        state_root.copy_from_slice(&input[..32]);
-        input = &input[32..];
+        let state_root =
+            read_array32(&mut input, "unexpected end of canonical input (state_root)")?;
+        let witness_root = read_array32(
+            &mut input,
+            "unexpected end of canonical input (witness_root)",
+        )?;
         let timestamp_ms = read_u64(&mut input)?;
         let tx_count = read_u32(&mut input)? as usize;
         // Each item needs at least its length prefix, so a count the input cannot hold is
@@ -1058,7 +1163,11 @@ impl BlockPayload {
         let mut transactions = Vec::with_capacity(tx_count.min(PREALLOCATED_ITEMS));
         for _ in 0..tx_count {
             let raw_tx = read_length_prefixed_bytes(&mut input)?;
-            transactions.push(Transaction::from_canonical_bytes(&raw_tx)?);
+            let tx = Transaction::from_canonical_bytes(&raw_tx)?;
+            if !tx.signature.is_empty() {
+                return Err("signature in a block body");
+            }
+            transactions.push(tx);
         }
         let receipt_count = read_u32(&mut input)? as usize;
         if receipt_count > input.len() / LENGTH_PREFIX_BYTES {
@@ -1067,7 +1176,11 @@ impl BlockPayload {
         let mut compute_receipts = Vec::with_capacity(receipt_count.min(PREALLOCATED_ITEMS));
         for _ in 0..receipt_count {
             let raw_rcpt = read_length_prefixed_bytes(&mut input)?;
-            compute_receipts.push(ComputeReceipt::from_canonical_bytes(&raw_rcpt)?);
+            let receipt = ComputeReceipt::from_canonical_bytes(&raw_rcpt)?;
+            if !receipt.signature.is_empty() || !receipt.worker_signature.is_empty() {
+                return Err("signature in a block body");
+            }
+            compute_receipts.push(receipt);
         }
         if !input.is_empty() {
             return Err("noncanonical trailing bytes in block payload");
@@ -1078,10 +1191,52 @@ impl BlockPayload {
             compute_receipts,
             state_root,
             timestamp_ms,
+            detached_witness_root: Some(witness_root),
         })
     }
 
-    /// Domain-separated cryptographic commitment hash for this block payload.
+    /// Fill in the signatures from `witness`, which must be canonical and hash to the body's
+    /// witness root.
+    pub fn attach_witness(&mut self, mut witness: &[u8]) -> Result<(), &'static str> {
+        let Some(root) = self.detached_witness_root else {
+            return Err("block payload already has its witness");
+        };
+        if Self::witness_root_of(witness) != root {
+            return Err("witness does not match the block's witness root");
+        }
+        if witness.len() < 4 || &witness[..4] != WITNESS_MAGIC {
+            return Err("invalid witness canonical magic");
+        }
+        witness = &witness[4..];
+        if read_u8(&mut witness)? != self.version {
+            return Err("unsupported witness encoding version");
+        }
+        let count = read_u32(&mut witness)? as usize;
+        if count != self.transactions.len() + 2 * self.compute_receipts.len() {
+            return Err("witness count does not match the block's items");
+        }
+        let mut next = || read_length_prefixed_bytes(&mut witness).map(hex::encode);
+        let mut signatures = Vec::with_capacity(count.min(PREALLOCATED_ITEMS));
+        for _ in 0..count {
+            signatures.push(next()?);
+        }
+        if !witness.is_empty() {
+            return Err("noncanonical trailing bytes in witness");
+        }
+        let mut signatures = signatures.into_iter();
+        for tx in &mut self.transactions {
+            tx.signature = signatures.next().unwrap_or_default();
+        }
+        for receipt in &mut self.compute_receipts {
+            receipt.signature = signatures.next().unwrap_or_default();
+            receipt.worker_signature = signatures.next().unwrap_or_default();
+        }
+        self.detached_witness_root = None;
+        Ok(())
+    }
+
+    /// Domain-separated cryptographic commitment hash for this block payload: the hash of its
+    /// body, which commits to the witness through the witness root.
     pub fn commitment_hash(&self) -> Result<[u8; 32], &'static str> {
         Ok(Self::commitment_hash_of_canonical(
             &self.to_canonical_bytes()?,
@@ -1098,14 +1253,36 @@ impl BlockPayload {
         hasher.finalize().into()
     }
 
+    /// The canonical body (see [`Self::to_canonical_bytes`]).
     pub fn to_bytes(&self) -> Vec<u8> {
         self.to_canonical_bytes()
             .expect("canonical block payload serialization failed")
     }
 
+    /// Decode a body (see [`Self::from_canonical_bytes`]); signatures stay detached.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
         Self::from_canonical_bytes(bytes)
     }
+
+    /// Decode a block's data items: the body, and the witness when present (validators drop
+    /// it from old blocks).
+    pub fn from_data_items(body: &[u8], witness: Option<&[u8]>) -> Result<Self, &'static str> {
+        let mut payload = Self::from_canonical_bytes(body)?;
+        if let Some(witness) = witness {
+            payload.attach_witness(witness)?;
+        }
+        Ok(payload)
+    }
+}
+
+fn read_array32(input: &mut &[u8], short: &'static str) -> Result<[u8; 32], &'static str> {
+    if input.len() < 32 {
+        return Err(short);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&input[..32]);
+    *input = &input[32..];
+    Ok(out)
 }
 
 /// On-chain account state for balances and replay protection.
@@ -1604,10 +1781,19 @@ mod tests {
         );
 
         let payload = BlockPayload::new(vec![tx], vec![receipt]);
-        let bytes = payload.to_bytes();
-        let decoded = BlockPayload::from_bytes(&bytes).expect("decoding failed");
-
+        let (body, witness) = payload.to_body_and_witness().unwrap();
+        let decoded =
+            BlockPayload::from_data_items(&body, Some(&witness)).expect("decoding failed");
         assert_eq!(payload, decoded);
+        // The body alone decodes too, with the witness root it commits to and no signatures,
+        // and encodes back to the same body.
+        let detached = BlockPayload::from_bytes(&body).unwrap();
+        assert!(detached.is_witness_detached());
+        assert_eq!(detached.to_bytes(), body);
+        assert_eq!(
+            detached.commitment_hash().unwrap(),
+            payload.commitment_hash().unwrap()
+        );
     }
 
     #[test]
@@ -1693,7 +1879,7 @@ mod tests {
         assert_eq!(tx_bytes[4], PROTOCOL_ENCODING_VERSION);
         assert_eq!(
             hex::encode(&tx_bytes),
-            "4d5458310200000005616c696365000000000000000100000003626f6200000000000001f4000000000000000a000000000000000000000000"
+            "4d5458310300000005616c696365000000000000000100000003626f6200000000000001f4000000000000000a000000000000000000000000"
         );
         assert_eq!(Transaction::from_canonical_bytes(&tx_bytes).unwrap(), tx);
 
@@ -1752,15 +1938,114 @@ mod tests {
             .map(|nonce| Transaction::new("alice", nonce, "bob", 1, 1))
             .collect();
         let block = BlockPayload::new(txs, Vec::new());
-        let bytes = block.to_canonical_bytes().unwrap();
-        assert_eq!(BlockPayload::from_canonical_bytes(&bytes).unwrap(), block);
+        let (body, witness) = block.to_body_and_witness().unwrap();
+        assert_eq!(
+            BlockPayload::from_data_items(&body, Some(&witness)).unwrap(),
+            block
+        );
+    }
+
+    /// Signatures live only in the witness, and a witness only fits the body it was made for.
+    #[test]
+    fn test_block_witness_is_bound_to_its_body() {
+        let mut tx = Transaction::new("alice", 1, "bob", 5, 1);
+        tx.signature = "11".repeat(8);
+        let mut receipt = ComputeReceipt::new("t1", "c", "w", "co", "m", "p", 1, 1, 1);
+        receipt.signature = "22".repeat(8);
+        receipt.worker_signature = "33".repeat(8);
+        let block = BlockPayload::new(vec![tx.clone()], vec![receipt]);
+        let (body, witness) = block.to_body_and_witness().unwrap();
+        // The body carries no signature bytes.
+        assert!(!body.windows(8).any(|w| w == [0x11; 8]));
+
+        // Another block's witness, a tampered one, or one attached twice are refused.
+        let mut other_tx = tx.clone();
+        other_tx.signature = "44".repeat(8);
+        let (_, other) = BlockPayload::new(vec![other_tx], Vec::new())
+            .to_body_and_witness()
+            .unwrap();
+        assert_eq!(
+            BlockPayload::from_data_items(&body, Some(&other)),
+            Err("witness does not match the block's witness root")
+        );
+        let mut decoded = BlockPayload::from_bytes(&body).unwrap();
+        decoded.attach_witness(&witness).unwrap();
+        assert_eq!(
+            decoded.attach_witness(&witness),
+            Err("block payload already has its witness")
+        );
+        assert!(decoded.to_witness_bytes().is_ok());
+        assert!(
+            BlockPayload::from_bytes(&body)
+                .unwrap()
+                .to_witness_bytes()
+                .is_err()
+        );
+
+        // A body that smuggles a signature in an item is refused.
+        let mut smuggled = BlockPayload::new(vec![tx.clone()], Vec::new());
+        smuggled.detached_witness_root = Some([0; 32]);
+        let mut bytes = smuggled.to_bytes();
+        let item = tx.to_body_bytes().unwrap();
+        let full = tx.to_canonical_bytes().unwrap();
+        let at = bytes.windows(item.len()).position(|w| w == item).unwrap();
+        bytes.splice(at - 4..at + item.len(), {
+            let mut entry = (full.len() as u32).to_be_bytes().to_vec();
+            entry.extend_from_slice(&full);
+            entry
+        });
+        assert_eq!(
+            BlockPayload::from_bytes(&bytes),
+            Err("signature in a block body")
+        );
+    }
+
+    /// A witness that hashes to the body's root must still be canonical and fit its items.
+    #[test]
+    fn test_malformed_witnesses_are_refused_even_when_the_root_matches() {
+        let mut tx = Transaction::new("alice", 1, "bob", 5, 1);
+        tx.signature = "11".repeat(4);
+        let block = BlockPayload::new(vec![tx], Vec::new());
+        let (_, good) = block.to_body_and_witness().unwrap();
+        let attach = |witness: &[u8]| {
+            let mut body = block.clone();
+            body.detached_witness_root = Some(BlockPayload::witness_root_of(witness));
+            let bytes = body.to_bytes();
+            BlockPayload::from_data_items(&bytes, Some(witness))
+        };
+        assert!(attach(&good).is_ok());
+
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(
+            attach(&trailing),
+            Err("noncanonical trailing bytes in witness")
+        );
+        let mut magic = good.clone();
+        magic[0] = b'X';
+        assert_eq!(attach(&magic), Err("invalid witness canonical magic"));
+        let mut version = good.clone();
+        version[4] = PROTOCOL_ENCODING_VERSION + 1;
+        assert_eq!(
+            attach(&version),
+            Err("unsupported witness encoding version")
+        );
+        let mut count = good.clone();
+        count[5..9].copy_from_slice(&2u32.to_be_bytes());
+        assert_eq!(
+            attach(&count),
+            Err("witness count does not match the block's items")
+        );
+        let mut short = good;
+        short.pop();
+        assert!(attach(&short).is_err());
     }
 
     #[test]
     fn test_block_payload_refuses_counts_its_length_cannot_hold() {
         let mut bytes = BlockPayload::default().to_canonical_bytes().unwrap();
-        // Transaction count field: after magic, version, state root and timestamp.
-        let count_at = 4 + 1 + 32 + 8;
+        // Transaction count field: after magic, version, state root, witness root and timestamp.
+        let count_at = 4 + 1 + 32 + 32 + 8;
         bytes[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(
             BlockPayload::from_canonical_bytes(&bytes),

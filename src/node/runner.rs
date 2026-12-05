@@ -359,7 +359,8 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                                 metrics_for_event.runtime().record_block(
                                     payload.transactions.len(),
                                     payload.compute_receipts.len(),
-                                    datum.bytes().len(),
+                                    // Body and witness: the bytes the block carried.
+                                    data.vec().iter().map(|d| d.bytes().len()).sum(),
                                 );
                                 (payload.transactions.len(), payload.compute_receipts.len())
                             }

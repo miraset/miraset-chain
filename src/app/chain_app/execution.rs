@@ -94,8 +94,12 @@ impl BlockExecution {
     }
 
     /// `tx`'s sender after paying for it: protocol minimum fee, signature (unless already
-    /// verified), nonce, funds. A transaction without a key needs its sender's key registered by now, whatever the
-    /// pre-pass found, so validators and the leader apply one rule.
+    /// verified), nonce, funds. A transaction without a key needs its sender's key registered by
+    /// now, whatever the pre-pass found, so validators and the leader apply one rule.
+    ///
+    /// A block synced without its witness ([`SignatureCheck::Detached`]) has no signatures to
+    /// check and its size without them is not the size that paid the fee: the certificates on
+    /// it vouch for both. The key must still be its sender's, since `register_key` stores it.
     fn charged_sender<K: KVStore>(
         &self,
         tree: &Tree<'_, '_, K>,
@@ -105,6 +109,10 @@ impl BlockExecution {
         let registered = self.registered_key(tree, &tx.sender);
         if tx.pubkey.is_empty() && registered.is_none() {
             return None;
+        }
+        if self.signatures.is_detached() {
+            tx.signer_key(registered.as_ref()).ok()?;
+            return MirasetApp::apply_signed_transaction_to_sender(tx, sender).ok();
         }
         if !tx.pays_protocol_fee(&self.params) {
             return None;
@@ -503,9 +511,11 @@ impl BlockExecution {
         receipt: &ComputeReceipt,
     ) -> Option<()> {
         let coordinator_key = self.params.coordinator_key(&receipt.coordinator)?;
-        receipt
-            .verify_signature(self.network, &coordinator_key)
-            .ok()?;
+        if !self.signatures.is_detached() {
+            receipt
+                .verify_signature(self.network, &coordinator_key)
+                .ok()?;
+        }
 
         let t_key = MirasetApp::task_key(&receipt.task_id);
         if tree.app_state(&t_key).is_some() || self.local_tasks.contains(&receipt.task_id) {
@@ -522,9 +532,11 @@ impl BlockExecution {
             return None;
         }
         let worker_key = self.registered_key(tree, &worker.owner_address)?;
-        receipt
-            .verify_worker_signature(&worker_key, self.network)
-            .ok()?;
+        if !self.signatures.is_detached() {
+            receipt
+                .verify_worker_signature(&worker_key, self.network)
+                .ok()?;
+        }
 
         // Every settled job is paid: JobCost = output tokens × PRICE_PER_TOKEN (REWARDS §6),
         // moved from the client to the worker's owner, nothing minted or burned.

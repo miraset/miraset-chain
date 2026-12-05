@@ -32,8 +32,8 @@ impl BlockContents {
         }
     }
 
-    /// Contents of a block's data: the first datum is the payload (`MirasetApp` produces
-    /// exactly one); a block without data has none. `None` if the payload does not decode.
+    /// Contents of a block's data: the first datum is the payload body (the second, its
+    /// witness, is not needed here); a block without data has none. `None` if the payload does not decode.
     pub fn from_block_data(first_datum: Option<&[u8]>) -> Option<Self> {
         match first_datum {
             None => Some(Self::default()),

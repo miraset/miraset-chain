@@ -112,8 +112,10 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
         let data = snapshot.block_data(&hash).unwrap().expect("block data");
         let bytes = data.vec()[0].bytes();
         let payload = BlockPayload::from_bytes(bytes).expect("canonical payload");
+        // Body and witness together are what the block limit covers.
+        let block_bytes: usize = data.vec().iter().map(|d| d.bytes().len()).sum();
         if !payload.transactions.is_empty() {
-            blocks.push((payload.transactions.len(), bytes.len()));
+            blocks.push((payload.transactions.len(), block_bytes));
         }
     }
     eprintln!("blocks with work (transactions, bytes): {blocks:?}");
@@ -213,8 +215,10 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
         let data = snapshot.block_data(&hash).unwrap().expect("block data");
         let bytes = data.vec()[0].bytes();
         let payload = BlockPayload::from_bytes(bytes).expect("canonical payload");
+        // Body and witness together are what the block limit covers.
+        let block_bytes: usize = data.vec().iter().map(|d| d.bytes().len()).sum();
         if !payload.transactions.is_empty() {
-            blocks.push((height, bytes.len()));
+            blocks.push((height, block_bytes));
         }
     }
     eprintln!("blocks with work (height, bytes): {blocks:?}");

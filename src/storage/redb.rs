@@ -609,10 +609,13 @@ pub fn validate_recovery_state<K: KVStore>(
             .map_err(|e| format!("corrupt block data for committed block: {e:?}"))?
         && !data.vec().is_empty()
     {
-        if data.vec().len() != 1 {
-            return Err("corrupt committed block datum count".to_string());
-        }
-        let payload = crate::core::types::BlockPayload::from_bytes(data.vec()[0].bytes())
+        // A body and its witness, or the body alone once the witness was dropped.
+        let (body, witness) = match data.vec().as_slice() {
+            [body, witness] => (body.bytes(), Some(witness.bytes().as_slice())),
+            [body] => (body.bytes(), None),
+            _ => return Err("corrupt committed block datum count".to_string()),
+        };
+        let payload = crate::core::types::BlockPayload::from_data_items(body, witness)
             .map_err(|e| format!("corrupt committed block payload encoding: {e}"))?;
         payload
             .commitment_hash()

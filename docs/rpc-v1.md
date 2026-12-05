@@ -85,7 +85,11 @@ key needs a new signature. A receipt names its coordinator by `coordinator` (add
 `GET /v1/params` lists the coordinators' keys. The worker signs with the key registered for the
 worker's owner address, which the owner's registration transaction registers.
 
-Canonical encoding v2 (blocks, digests) stores keys and signatures as raw bytes; JSON keeps hex.
+Canonical encoding v3 (blocks, digests) stores keys and signatures as raw bytes; JSON keeps hex.
+A block carries its transactions and receipts in two parts: the body, with every signature
+left empty, and the witness, the signatures in block order. The block hash commits to the
+body, and the body to the witness through a witness root, so validators can drop the witness
+of old blocks and keep a verifiable chain of blocks and transactions.
 A transfer carries 5 359 bytes of key and signature in the canonical encoding (3 374 without
 the key), against 96 for an Ed25519 key and signature; JSON hex doubles these.
 

@@ -316,16 +316,23 @@ fn verify_block(
         }
         None => {}
     }
-    let data = block.data.vec();
-    if data.len() != 1 {
-        return Err(format!("expected one payload datum, found {}", data.len()));
-    }
+    // A body and its witness, or the body alone once the witness was dropped.
+    let (body, witness) = match block.data.vec().as_slice() {
+        [body, witness] => (body.bytes(), Some(witness.bytes().as_slice())),
+        [body] => (body.bytes(), None),
+        other => {
+            return Err(format!(
+                "expected a payload body and witness, found {} datums",
+                other.len()
+            ));
+        }
+    };
     let payload =
-        BlockPayload::from_bytes(data[0].bytes()).map_err(|e| format!("bad payload: {e}"))?;
+        BlockPayload::from_data_items(body, witness).map_err(|e| format!("bad payload: {e}"))?;
     let canonical = payload
         .to_canonical_bytes()
         .map_err(|e| format!("payload not encodable: {e}"))?;
-    if canonical.as_slice() != data[0].bytes() {
+    if canonical.as_slice() != body.as_slice() {
         return Err("payload is not canonically encoded".to_string());
     }
     let commitment = payload
@@ -446,7 +453,8 @@ mod tests {
 
     fn payload_block(height: u64, justify: PhaseCertificate, payload: &BlockPayload) -> Block {
         let hash = CryptoHash::new(payload.commitment_hash().unwrap());
-        let data = Data::new(vec![Datum::new(payload.to_bytes())]);
+        let (body, witness) = payload.to_body_and_witness().unwrap();
+        let data = Data::new(vec![Datum::new(body), Datum::new(witness)]);
         Block::new(BlockHeight::new(height), justify, hash, data)
     }
 
@@ -542,10 +550,20 @@ mod tests {
         let err = verify_block(&tampered, &tampered.hash, 0, None, CHAIN).unwrap_err();
         assert!(err.contains("data hash"), "{err}");
 
-        let mut two_datums = first();
-        two_datums.data = Data::new(vec![Datum::new(vec![1]), Datum::new(vec![2])]);
-        let err = verify_block(&two_datums, &two_datums.hash, 0, None, CHAIN).unwrap_err();
-        assert!(err.contains("one payload datum"), "{err}");
+        let mut three_datums = first();
+        three_datums.data = Data::new(vec![Datum::new(vec![1]); 3]);
+        let err = verify_block(&three_datums, &three_datums.hash, 0, None, CHAIN).unwrap_err();
+        assert!(err.contains("found 3 datums"), "{err}");
+
+        // A block whose witness was dropped still verifies; a wrong witness does not.
+        let mut pruned = first();
+        pruned.data = Data::new(vec![pruned.data.vec()[0].clone()]);
+        verify_block(&pruned, &pruned.hash, 0, None, CHAIN).unwrap();
+        let mut bad_witness = first();
+        let body = bad_witness.data.vec()[0].clone();
+        bad_witness.data = Data::new(vec![body, Datum::new(b"MWIT".to_vec())]);
+        let err = verify_block(&bad_witness, &bad_witness.hash, 0, None, CHAIN).unwrap_err();
+        assert!(err.contains("bad payload"), "{err}");
 
         let mut garbage = first();
         garbage.data = Data::new(vec![Datum::new(b"not a payload".to_vec())]);
