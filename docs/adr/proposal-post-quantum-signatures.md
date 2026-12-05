@@ -354,5 +354,5 @@ of blocks is right".
   `tests/witness_retention.rs`: pruned nodes keep committing, and a validator started later
   with an empty store syncs pruned blocks from them and reaches the same state.
 - **Not done**: the fee values (economics); certificates (QCs) are kept in full, which matters
-  once validators sign with hybrid keys; the fee, block format and retention decisions are not
-  yet recorded in the vault (ADR-0018 is Accepted and immutable, so a new ADR).
+  once validators sign with hybrid keys; the fee, block format and retention decisions are
+  recorded in vault ADR-0019, Accepted 2026-12-05 (with the 7-day default window).
