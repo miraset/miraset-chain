@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use crate::app::MirasetApp;
 use crate::app::chain_app::block_budget::BlockBudget;
 use crate::consensus::SafetyHalt;
+use crate::core::key_rotation::is_rotation;
 use crate::core::types::{
     AccountState, BlockPayload, CommitEvent, ComputeReceipt, EpochInfo, NetworkId, ProtocolParams,
     Transaction, WorkerInfo, compute_state_commitment,
@@ -271,6 +272,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         let commit_tx = commit_sender.clone();
         let kv_for_event = kv_store.clone();
         let mempool_for_event = mempool.clone();
+        let network_for_event = network_id;
         let metrics_for_event = Arc::clone(&metrics);
         let metrics_for_sync_start = Arc::clone(&metrics);
         let metrics_for_sync_end = Arc::clone(&metrics);
@@ -358,6 +360,18 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                                         &tx.sender,
                                         tx.nonce.saturating_add(1),
                                     );
+                                    if is_rotation(tx)
+                                        && let Some(raw) = snapshot.committed_app_state(
+                                            &MirasetApp::public_key_key(&tx.sender),
+                                        )
+                                        && let Ok(key) = PqPublicKey::from_bytes(&raw)
+                                    {
+                                        mempool_for_event.drop_unauthorized(
+                                            &tx.sender,
+                                            network_for_event,
+                                            &key,
+                                        );
+                                    }
                                 }
                                 for receipt in &payload.compute_receipts {
                                     mempool_for_event.remove_receipt(&receipt.task_id);
@@ -677,7 +691,13 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 self.network_id,
                 registered.as_ref(),
             )?;
-            admission::check_system_transaction(&tx, &params, self.epoch_may_close())?;
+            admission::check_system_transaction(
+                &tx,
+                &params,
+                self.epoch_may_close(),
+                self.network_id,
+                registered.as_ref(),
+            )?;
             let (sender, nonce) = (tx.sender.clone(), tx.nonce);
             let digest = tx.verified_digest(self.network_id, registered.as_ref());
             self.mempool.insert_tx(tx)?;

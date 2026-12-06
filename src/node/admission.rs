@@ -7,6 +7,7 @@
 //! accumulated over a sender's pending chain and system payloads are not interpreted here;
 //! block production re-checks everything on top of its parent and evicts what fails.
 
+use crate::core::key_rotation::{is_rotation, rotation_target};
 use crate::core::types::{
     AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams,
     Transaction, WorkerBondAction, WorkerInfo,
@@ -112,6 +113,8 @@ pub fn check_system_transaction(
     tx: &Transaction,
     params: &ProtocolParams,
     epoch_may_close: bool,
+    network: NetworkId,
+    registered: Option<&PqPublicKey>,
 ) -> Result<(), AdmissionError> {
     match tx.recipient.as_str() {
         "system:allowance" => {
@@ -166,6 +169,19 @@ pub fn check_system_transaction(
                 }
                 WorkerBondAction::Slash { .. } => Ok(()),
             }
+        }
+        _ if is_rotation(tx) => {
+            if tx.amount != 0 {
+                return Err(AdmissionError::Invalid("key rotation carries no amount"));
+            }
+            if params.is_governance(&tx.sender) || params.is_coordinator(&tx.sender) {
+                return Err(AdmissionError::Invalid(
+                    "genesis governance and coordinator addresses cannot rotate",
+                ));
+            }
+            rotation_target(tx, network, registered)
+                .map(|_| ())
+                .map_err(|_| AdmissionError::Invalid("invalid key rotation"))
         }
         _ => Ok(()),
     }
@@ -606,7 +622,7 @@ mod tests {
             .map(|p| (amount, p))
             .unwrap()
         };
-        let ok = |t: &Transaction| check_system_transaction(t, &params, true).is_ok();
+        let ok = |t: &Transaction| check_system_transaction(t, &params, true, CHAIN, None).is_ok();
 
         assert!(ok(&tx(
             &governance,
@@ -676,6 +692,47 @@ mod tests {
         ));
     }
 
+    /// `system:rotate_key` is validated at admission so invalid rotations do not wait in the
+    /// pool (vault ADR-0021).
+    #[test]
+    fn test_key_rotation_is_checked_at_admission() {
+        let owner = key(50);
+        let new = key(51);
+        let governance = key(52);
+        let params = ProtocolParams {
+            governance: vec![public_hex(&governance)],
+            ..ProtocolParams::default()
+        };
+        let rotate = |signer: &PqSigningKey,
+                      to: &PqSigningKey,
+                      nonce: u64,
+                      registered: Option<&PqPublicKey>| {
+            let mut tx = Transaction::new_rotate_key(address(signer), nonce, 1, to, CHAIN);
+            tx.sign_with(signer, CHAIN, false);
+            check_system_transaction(&tx, &params, false, CHAIN, registered)
+        };
+
+        // A normal account may rotate to a new key, with or without a registered current key.
+        assert!(rotate(&owner, &new, 0, None).is_ok());
+        assert!(rotate(&owner, &new, 0, Some(owner.public_key())).is_ok());
+
+        // Rotating to the same key, or rotating a genesis governance/coordinator address, is
+        // refused (the same rules execution enforces).
+        assert!(rotate(&owner, &owner, 0, Some(owner.public_key())).is_err());
+        assert!(rotate(&governance, &new, 0, Some(governance.public_key())).is_err());
+
+        // A rotation must carry no amount and a valid payload.
+        let mut with_amount = Transaction::new_rotate_key(address(&owner), 0, 1, &new, CHAIN);
+        with_amount.amount = 1;
+        with_amount.sign_with(&owner, CHAIN, false);
+        assert!(check_system_transaction(&with_amount, &params, false, CHAIN, None).is_err());
+
+        let mut bad_payload = Transaction::new_rotate_key(address(&owner), 0, 1, &new, CHAIN);
+        bad_payload.sign_with(&owner, CHAIN, false);
+        bad_payload.payload.push(b'!');
+        assert!(check_system_transaction(&bad_payload, &params, false, CHAIN, None).is_err());
+    }
+
     #[test]
     fn test_epoch_close_and_allowances_are_checked_at_admission() {
         let governance = key(32);
@@ -687,10 +744,10 @@ mod tests {
         let mut close = Transaction::new(address(&governance), 0, "system:epoch_manager", 0, 1);
         close.payload = 0u64.to_be_bytes().to_vec();
         assert!(
-            check_system_transaction(&close, &params, false).is_err(),
+            check_system_transaction(&close, &params, false, CHAIN, None).is_err(),
             "epoch not over"
         );
-        assert!(check_system_transaction(&close, &params, true).is_ok());
+        assert!(check_system_transaction(&close, &params, true, CHAIN, None).is_ok());
 
         let allow = |coordinator: String, amount: u64| {
             let mut tx = Transaction::new(address(&key(33)), 0, "system:allowance", amount, 1);
@@ -700,7 +757,7 @@ mod tests {
             }
             .to_bytes()
             .unwrap();
-            check_system_transaction(&tx, &params, false)
+            check_system_transaction(&tx, &params, false, CHAIN, None)
         };
         assert!(allow(address(&key(34)), 0).is_ok());
         assert!(

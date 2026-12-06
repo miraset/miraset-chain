@@ -146,8 +146,8 @@ impl MirasetApp {
         key
     }
 
-    /// State key of the public key registered for `address` (raw tagged bytes; written once, by
-    /// the first transaction that carries it).
+    /// State key of the public key registered for `address` (raw tagged bytes; written by the
+    /// first transaction that carries it, overwritten by `system:rotate_key`; vault ADR-0021).
     pub fn public_key_key(address: &str) -> Vec<u8> {
         let mut key = b"pk:".to_vec();
         key.extend_from_slice(address.as_bytes());

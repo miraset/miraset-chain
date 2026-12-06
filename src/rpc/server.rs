@@ -29,7 +29,7 @@ use super::access::{RpcAccess, guard_read, guard_submission};
 use super::event_streams::{
     EventStreams, MAX_EVENT_STREAMS, MAX_EVENT_STREAMS_PER_CLIENT, StreamSlot, guard_events,
 };
-use crate::core::types::{CommitEvent, ComputeReceipt, NetworkId, Transaction};
+use crate::core::types::{AccountState, CommitEvent, ComputeReceipt, NetworkId, Transaction};
 
 /// Largest request body accepted (a transaction or receipt is well below this); larger ones
 /// get 413.
@@ -421,6 +421,14 @@ where
     }
 }
 
+#[derive(Serialize)]
+struct AccountView {
+    #[serde(flatten)]
+    account: AccountState,
+    /// The registered public key for this address, hex if any (vault ADR-0021).
+    registered_key: Option<String>,
+}
+
 async fn get_account_handler<K, N>(
     State(state): State<RpcState<K, N>>,
     Path(address): Path<String>,
@@ -431,10 +439,14 @@ where
 {
     let meta = read_meta(&state);
     match state.node.get_account(&address) {
-        Some(account) => (
-            StatusCode::OK,
-            Json(ApiResponse::ok(account).with_meta(meta)),
-        ),
+        Some(account) => {
+            let registered_key = state.node.registered_key(&address).map(|key| key.to_hex());
+            let view = AccountView {
+                account,
+                registered_key,
+            };
+            (StatusCode::OK, Json(ApiResponse::ok(view).with_meta(meta)))
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(ApiResponse::err("Account not found in committed state").with_meta(meta)),

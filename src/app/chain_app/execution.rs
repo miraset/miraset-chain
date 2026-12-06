@@ -7,6 +7,7 @@
 
 use super::MirasetApp;
 use super::signatures::SignatureCheck;
+use crate::core::key_rotation::{is_rotation, rotation_target};
 use crate::core::types::{
     AccountState, AllowanceAction, ComputeReceipt, EpochInfo, EpochRewardConfig, EpochStatus,
     MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction, WorkerBondAction, WorkerInfo,
@@ -243,6 +244,24 @@ impl BlockExecution {
         Some(())
     }
 
+    /// `system:rotate_key`: replace the registered key for `tx.sender`. The sender's current
+    /// key already authorized the transaction; the new key proved possession in the payload.
+    /// Genesis governance and coordinator addresses cannot rotate (vault ADR-0021 item 5).
+    fn apply_rotation<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        tx: &Transaction,
+    ) -> Option<()> {
+        if self.params.is_governance(&tx.sender) || self.params.is_coordinator(&tx.sender) {
+            return None;
+        }
+        let current = self.registered_key(tree, &tx.sender);
+        let new_key = rotation_target(tx, self.network, current.as_ref()).ok()?;
+        self.local_keys
+            .insert(tx.sender.clone(), std::sync::Arc::new(new_key));
+        Some(())
+    }
+
     fn take_worker<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, id: &str) -> Option<WorkerInfo> {
         self.local_workers
             .remove(id)
@@ -275,6 +294,7 @@ impl BlockExecution {
                 self.apply_worker_action(tree, tx, action)
             }
             "system:epoch_manager" => self.apply_epoch_rollover(tree, tx),
+            _ if is_rotation(tx) => self.apply_rotation(tree, tx),
             _ => None,
         }
     }
@@ -666,7 +686,7 @@ pub(super) fn is_system_call(tx: &Transaction) -> bool {
     match tx.recipient.as_str() {
         "system:allowance" => true,
         "system:worker_registry" | "system:epoch_manager" => !tx.payload.is_empty(),
-        _ => false,
+        _ => is_rotation(tx),
     }
 }
 

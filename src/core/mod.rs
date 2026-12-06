@@ -1,3 +1,4 @@
+pub mod key_rotation;
 pub mod network;
 pub mod types;
 

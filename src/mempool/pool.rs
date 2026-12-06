@@ -17,6 +17,7 @@
 //!
 //! Inserts, removals and expiry are logarithmic or amortised constant; nothing is re-sorted.
 
+use crate::core::NetworkId;
 use crate::core::types::{ComputeReceipt, Transaction};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -495,6 +496,34 @@ impl Mempool {
         lock(&self.txs).remove_below(sender, min_pending_nonce);
     }
 
+    /// Drop a sender's pending transactions that `registered` does not authorize.
+    ///
+    /// Used after a key rotation commits (vault ADR-0021): the new registered key invalidates
+    /// any pending transaction signed with the old one. The first unauthorized nonce and every
+    /// later one are removed, since later transactions wait on it.
+    pub fn drop_unauthorized(
+        &self,
+        sender: &str,
+        network: NetworkId,
+        registered: &crate::crypto::PqPublicKey,
+    ) {
+        let mut pool = lock(&self.txs);
+        let first_bad = pool.chains.get(sender).and_then(|chain| {
+            chain
+                .values()
+                .find(|pending| {
+                    pending
+                        .item
+                        .verify_signature(network, Some(registered))
+                        .is_err()
+                })
+                .map(|pending| pending.item.nonce)
+        });
+        if let Some(nonce) = first_bad {
+            pool.remove_from(sender, nonce);
+        }
+    }
+
     /// Remove `(sender, nonce)` and the sender's later nonces, which would wait on it forever.
     pub fn remove_tx(&self, sender: &str, nonce: u64) {
         lock(&self.txs).remove_from(sender, nonce);
@@ -805,5 +834,43 @@ mod tests {
             pool.insert_receipt(receipt("t4", "alice")),
             Err(InsertError::SenderLimit)
         );
+    }
+
+    /// After a rotation, pending transactions signed with the old key are dropped, and so are
+    /// the later nonces that depended on them (vault ADR-0021).
+    #[test]
+    fn test_drop_unauthorized_after_key_rotation() {
+        let net = NetworkId::from_bytes([0x15; 32]);
+        let old = crate::crypto::PqSigningKey::from_seed(&[40; 32]);
+        let new = crate::crypto::PqSigningKey::from_seed(&[41; 32]);
+        let addr = old.address();
+        let signed_by = |key: &crate::crypto::PqSigningKey, nonce: u64| {
+            let mut tx = Transaction::new(addr.clone(), nonce, "bob", 1, 1);
+            // Sign for `addr` (the old address) even when `key` is the new rotated key.
+            tx.signature = key.sign(&tx.canonical_sign_bytes(net)).to_hex();
+            tx
+        };
+        let pool = Mempool::new();
+        pool.insert_tx(signed_by(&old, 0)).unwrap();
+        pool.insert_tx(signed_by(&old, 1)).unwrap();
+        pool.insert_tx(signed_by(&new, 2)).unwrap();
+        pool.drop_unauthorized(&addr, net, new.public_key());
+        assert!(!pool.contains_tx(&addr, 0));
+        assert!(!pool.contains_tx(&addr, 1));
+        assert!(
+            !pool.contains_tx(&addr, 2),
+            "later nonces go with the first bad one"
+        );
+        assert_eq!(pool.tx_count(), 0);
+
+        // If the first transaction already uses the new key, only the old-key tail is dropped.
+        let pool = Mempool::new();
+        pool.insert_tx(signed_by(&new, 0)).unwrap();
+        pool.insert_tx(signed_by(&old, 1)).unwrap();
+        pool.insert_tx(signed_by(&old, 2)).unwrap();
+        pool.drop_unauthorized(&addr, net, new.public_key());
+        assert!(pool.contains_tx(&addr, 0));
+        assert!(!pool.contains_tx(&addr, 1));
+        assert!(!pool.contains_tx(&addr, 2));
     }
 }

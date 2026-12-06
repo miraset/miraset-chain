@@ -578,11 +578,11 @@ unnumbered; Q8 vault ADR-0019 and ADR-0020.
 | 4 | First green run of `.github/workflows/ci.yml` on GitHub, including `audit` and `fuzz`; CI required for merges | open | owner (repository settings) |
 | 5 | `fee_base` and `fee_per_byte` values in the production genesis | open | economics (vault) |
 | 6 | 8.5.3 re-measurement with hybrid validators and pruning (throughput, disk per day, bandwidth, n = 5 and a simulated larger n), S6 | open, deferred by the owner | engineering |
-| 7 | `RotateKey` (§15.4) | design proposed, needs owner approval | owner, then engineering |
+| 7 | `RotateKey` (§15.4) | done (vault ADR-0021, `src/core/key_rotation.rs`) | — |
 | 8 | Independent review of the hybrid module and patches #23–#27 (part of the TODO 8.5.2 consensus review scope) | open | owner |
 | 9 | Regenerated genesis and keys for every network (formats changed in §10–§13) | per network, at launch | operators |
 
-### 15.4 Key rotation and future algorithm changes (proposed, not implemented)
+### 15.4 Key rotation and future algorithm changes (implemented, vault ADR-0021)
 
 An address is the hash of the key it was created with, and the chain holds one key per address.
 Without rotation, moving an account to another algorithm, or away from a compromised key, means
