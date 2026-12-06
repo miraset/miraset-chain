@@ -21,6 +21,7 @@ fn response(heights: &[u64]) -> BlockSyncResponse {
             })
             .collect(),
         highest_pc: PhaseCertificate::genesis_pc(),
+        proof: Vec::new(),
     }
 }
 

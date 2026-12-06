@@ -80,8 +80,12 @@ use rand::seq::IteratorRandom;
 
 use crate::{
     app::{App, ValidateBlockRequest, ValidateBlockResponse},
-    block_sync::messages::{
-        AdvertiseBlock, AdvertisePC, BlockSyncAdvertiseMessage, BlockSyncRequest, BlockSyncResponse,
+    block_sync::{
+        certificate_proof::{certified_blocks, pruned_block_is_certified},
+        messages::{
+            AdvertiseBlock, AdvertisePC, BlockSyncAdvertiseMessage, BlockSyncRequest,
+            BlockSyncResponse,
+        },
     },
     block_tree::{
         accessors::internal::{BlockTreeError, BlockTreeSingleton},
@@ -500,6 +504,10 @@ impl<N: Network> BlockSyncClient<N> {
             ) {
                 Ok(response) => {
                     let response_last_height = response.blocks.last().map(|block| block.height);
+                    // MIRASET PATCH #26 (vault ADR-0020): blocks whose parent certificate was
+                    // pruned are authentic only through the response's hash chain.
+                    let certified =
+                        certified_blocks(&response.blocks, &response.proof, block_tree)?;
                     let new_blocks: Vec<Block> = response
                         .blocks
                         .into_iter()
@@ -589,12 +597,21 @@ impl<N: Network> BlockSyncClient<N> {
                     // and timeout then oscillated and the timeout never grew).
                     self.request_limit.on_response();
                     for block in new_blocks {
-                        let correct = block.is_correct(block_tree)?;
+                        let pruned = block.justify.signatures.is_pruned();
+                        let correct = if pruned {
+                            pruned_block_is_certified(&block, &certified)
+                        } else {
+                            block.is_correct(block_tree)?
+                        };
+                        // MIRASET PATCH #26: a pruned block the server sent without a proof is
+                        // not proven wrong either (an honest server may hold no kept certificate
+                        // within reach); only a proof that fails shows a dishonest server.
+                        let unproven = pruned && !correct && response.proof.is_empty();
                         if !correct || !safe_block(&block, block_tree, self.config.chain_id)? {
                             // A block whose justify we do not hold is not correct either; only a
                             // certificate that fails to verify proves the server wrong.
-                            let unknown_justify =
-                                !correct && !block_tree.contains(&block.justify.block);
+                            let unknown_justify = !correct
+                                && (unproven || !block_tree.contains(&block.justify.block));
                             if from_tip && blocks_synced == 0 && (correct || unknown_justify) {
                                 // The server's chain does not extend the block of our highest
                                 // PC: retry from the committed height, without blacklisting.
@@ -611,7 +628,7 @@ impl<N: Network> BlockSyncClient<N> {
                             let progressed = blocks_synced > 0
                                 || committed_height(block_tree)?
                                     > init_highest_committed_block_height;
-                            let end = if correct {
+                            let end = if correct || unproven {
                                 SessionEnd::UnsafeBlock
                             } else {
                                 SessionEnd::IncorrectBlock
@@ -631,6 +648,8 @@ impl<N: Network> BlockSyncClient<N> {
                                     block_tree.contains(&block.justify.block),
                                     block_tree.locked_pc()?.view,
                                 )
+                            } else if unproven {
+                                format!("pruned block at height {} without a proof", block.height)
                             } else {
                                 format!("incorrect block at height {}", block.height)
                             };

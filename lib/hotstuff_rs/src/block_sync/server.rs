@@ -129,9 +129,17 @@ impl<N: Network + 'static, K: KVStore> BlockSyncServer<N, K> {
                     self.config.response_byte_limit,
                 );
                 let highest_pc_res = bt_snapshot.highest_pc();
+                // MIRASET PATCH #26: prove blocks whose certificate signatures were pruned.
+                let proof_res = match &blocks_res {
+                    Ok(blocks) => match blocks.last() {
+                        Some(last) => bt_snapshot.certificate_proof(last),
+                        None => Ok(Vec::new()),
+                    },
+                    Err(_) => Ok(Vec::new()),
+                };
 
-                match (blocks_res, highest_pc_res) {
-                    (Ok(blocks), Ok(highest_pc)) => {
+                match (blocks_res, highest_pc_res, proof_res) {
+                    (Ok(blocks), Ok(highest_pc), Ok(proof)) => {
                         // MIRASET PATCH #18: every response, to correlate with the client's
                         // `EndSync` lines (8.5.3 finding 37). Logging only.
                         log::info!(
@@ -153,6 +161,7 @@ impl<N: Network + 'static, K: KVStore> BlockSyncServer<N, K> {
                             BlockSyncResponse {
                                 blocks: blocks.clone(),
                                 highest_pc: highest_pc.clone(),
+                                proof,
                             },
                         );
 
@@ -164,15 +173,17 @@ impl<N: Network + 'static, K: KVStore> BlockSyncServer<N, K> {
                         })
                         .publish(&self.event_publisher)
                     }
-                    (blocks_res, highest_pc_res) => {
+                    (blocks_res, highest_pc_res, proof_res) => {
                         // MIRASET PATCH #18: a request left unanswered is logged (upstream: silent).
                         log::warn!(
                             target: "hotstuff_rs::block_sync",
-                            "SyncRequestUnanswered, {}, from height {}: blocks {:?}, highest PC {:?}",
+                            "SyncRequestUnanswered, {}, from height {}: blocks {:?}, highest PC {:?}, \
+                             proof {:?}",
                             crate::block_sync::client::key_prefix(&origin),
                             start_height,
                             blocks_res.err(),
                             highest_pc_res.err(),
+                            proof_res.err(),
                         );
                         // Otherwise, do not send a response.
                     }

@@ -4,7 +4,7 @@ use crate::{
     hotstuff::types::PhaseCertificate,
     pacemaker::types::TimeoutCertificate,
     types::{
-        block::Block,
+        block::{Block, BlockHeader, CERTIFICATE_CHECKPOINT_INTERVAL},
         data_types::{BlockHeight, ChildrenList, CryptoHash, Data, DataLen, Datum, ViewNumber},
         update_sets::AppStateUpdates,
         validator_set::{ValidatorSet, ValidatorSetState, ValidatorSetUpdatesStatus},
@@ -38,6 +38,44 @@ impl<S: KVGet> BlockTreeSnapshot<S> {
     }
 
     /* ↓↓↓ Used for syncing ↓↓↓ */
+
+    /// MIRASET PATCH #26 (vault ADR-0020): the proof for a sync response whose last block is
+    /// `last`. Empty unless `last`'s parent certificate was pruned; otherwise the headers of the
+    /// committed blocks after it, up to and including the first whose parent certificate kept its
+    /// signatures. Empty as well when no such block is found within
+    /// [`CERTIFICATE_CHECKPOINT_INTERVAL`] headers (the client then refuses the pruned blocks).
+    pub(crate) fn certificate_proof(
+        &self,
+        last: &Block,
+    ) -> Result<Vec<BlockHeader>, BlockTreeError> {
+        if !last.justify.signatures.is_pruned() {
+            return Ok(Vec::new());
+        }
+        let mut proof = Vec::new();
+        let mut height = last.height;
+        while (proof.len() as u64) < CERTIFICATE_CHECKPOINT_INTERVAL {
+            height += 1;
+            let Some(hash) = self.0.block_at_height(height)? else {
+                break;
+            };
+            let block = self
+                .0
+                .block(&hash)?
+                .ok_or(BlockTreeError::BlockExpectedButNotFound { block: hash })?;
+            let header = BlockHeader::of(&block);
+            let kept = !header.justify.signatures.is_pruned();
+            proof.push(header);
+            if kept {
+                return Ok(proof);
+            }
+        }
+        log::warn!(
+            "no kept certificate within {} blocks after height {}; sending pruned blocks without a proof",
+            CERTIFICATE_CHECKPOINT_INTERVAL,
+            last.height.int()
+        );
+        Ok(Vec::new())
+    }
 
     /// Get a chain of blocks starting from the specified tail block and going towards the newest block,
     /// up until the limit.

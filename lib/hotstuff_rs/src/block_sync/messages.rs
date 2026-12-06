@@ -57,8 +57,13 @@ impl BlockSyncMessage {
     pub fn block_sync_response(
         blocks: Vec<Block>,
         highest_pc: PhaseCertificate,
+        proof: Vec<BlockHeader>,
     ) -> BlockSyncMessage {
-        BlockSyncMessage::BlockSyncResponse(BlockSyncResponse { blocks, highest_pc })
+        BlockSyncMessage::BlockSyncResponse(BlockSyncResponse {
+            blocks,
+            highest_pc,
+            proof,
+        })
     }
 }
 
@@ -81,6 +86,12 @@ pub struct BlockSyncRequest {
 pub struct BlockSyncResponse {
     pub blocks: Vec<Block>,
     pub highest_pc: PhaseCertificate,
+    /// MIRASET PATCH #26 (vault ADR-0020): when the last block's parent certificate was pruned,
+    /// the headers of the committed blocks after it, in height order, up to and including the
+    /// first one whose parent certificate kept its signatures (at most
+    /// [`CERTIFICATE_CHECKPOINT_INTERVAL`](crate::types::block::CERTIFICATE_CHECKPOINT_INTERVAL)).
+    /// Empty otherwise.
+    pub proof: Vec<BlockHeader>,
 }
 
 /// Messages periodically broadcasted by the sync server to update clients about their availability,

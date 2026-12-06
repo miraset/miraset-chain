@@ -4,4 +4,7 @@ pub mod messages;
 
 pub(crate) mod client;
 
+/// MIRASET PATCH #26: proofs for blocks whose certificate signatures were pruned.
+pub(crate) mod certificate_proof;
+
 pub(crate) mod server;

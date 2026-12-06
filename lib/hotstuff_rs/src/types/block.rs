@@ -103,6 +103,55 @@ impl Block {
     }
 }
 
+/// MIRASET PATCH #26 (vault ADR-0020): a validator keeps the certificate signatures of every
+/// block at a height `h` with `h % CERTIFICATE_CHECKPOINT_INTERVAL == 1`, that is the certificate
+/// of every 256th block, so a header chain proving older blocks is at most this long.
+pub const CERTIFICATE_CHECKPOINT_INTERVAL: u64 = 256;
+
+/// MIRASET PATCH #26: whether a block at `height` keeps its parent certificate's signatures.
+/// Blocks justified by the genesis PC are never pruned either
+/// ([`prune_certificate_signatures`](crate::block_tree::pruning::prune_certificate_signatures)).
+pub const fn keeps_certificate(height: BlockHeight) -> bool {
+    height.int() % CERTIFICATE_CHECKPOINT_INTERVAL == 1
+}
+
+impl Block {
+    /// MIRASET PATCH #26: whether `hash` is the hash of this block's other fields.
+    pub fn has_correct_hash(&self) -> bool {
+        self.hash == Block::hash(self.height, &self.justify, &self.data_hash)
+    }
+}
+
+/// MIRASET PATCH #26: a block without its data, as block sync proofs carry it.
+#[derive(Clone, BorshSerialize, BorshDeserialize)]
+pub struct BlockHeader {
+    /// The block's height.
+    pub height: BlockHeight,
+    /// The block's hash as claimed: check it with [`has_correct_hash`](Self::has_correct_hash).
+    pub hash: CryptoHash,
+    /// The block's parent certificate, pruned or not.
+    pub justify: PhaseCertificate,
+    /// The app's hash over the block's data, which the header leaves out.
+    pub data_hash: CryptoHash,
+}
+
+impl BlockHeader {
+    /// The header of `block`.
+    pub fn of(block: &Block) -> Self {
+        Self {
+            height: block.height,
+            hash: block.hash,
+            justify: block.justify.clone(),
+            data_hash: block.data_hash,
+        }
+    }
+
+    /// Whether `hash` is the hash of the header's other fields.
+    pub fn has_correct_hash(&self) -> bool {
+        self.hash == Block::hash(self.height, &self.justify, &self.data_hash)
+    }
+}
+
 #[cfg(test)]
 #[path = "certificate_pruning_tests.rs"]
 mod certificate_pruning_tests;

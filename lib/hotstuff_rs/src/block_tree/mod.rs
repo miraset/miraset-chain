@@ -63,3 +63,6 @@ pub mod invariants;
 pub mod variables;
 
 pub mod pluggables;
+
+/// MIRASET PATCH #26: dropping committed blocks' certificate signatures.
+pub mod pruning;

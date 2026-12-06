@@ -121,6 +121,7 @@ fn large_message() -> Message {
     Message::from(BlockSyncResponse {
         blocks: vec![block],
         highest_pc: PhaseCertificate::genesis_pc(),
+        proof: Vec::new(),
     })
 }
 
