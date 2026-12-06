@@ -49,30 +49,39 @@ impl SignatureCheck {
     }
 
     /// Whether `tx` still needs its signature checked inline.
-    pub(super) fn needs_check(&self, tx: &Transaction, network: NetworkId) -> bool {
+    /// `registered` is the sender's key at this point of execution: a key that changed since
+    /// the pre-pass (vault ADR-0021) gives another identity, so the check runs again.
+    pub(super) fn needs_check(
+        &self,
+        tx: &Transaction,
+        network: NetworkId,
+        registered: Option<&PqPublicKey>,
+    ) -> bool {
         match self {
             Self::Inline => true,
             Self::Detached => false,
             Self::Verified(set) => tx
-                .canonical_digest(network)
+                .verified_digest(network, registered)
                 .is_none_or(|d| !set.contains(&d)),
         }
     }
 }
 
-/// Keys the chain holds for the senders of transactions that do not carry their own key
-/// (`docs/adr/proposal-post-quantum-signatures.md` P2). Read once, before the parallel pass.
+/// Keys the chain holds for the senders of transactions (`docs/adr/proposal-post-quantum-signatures.md`
+/// P2). A registered key is the only key that authorizes its address, carried or not (vault
+/// ADR-0021). Read once, before the parallel pass.
 pub(super) type RegisteredKeys = HashMap<String, PqPublicKey>;
 
-/// The registered keys of the senders in `txs` that do not carry a key, read from `tree`.
+/// The registered keys of the senders in `txs`, read from `tree` once per sender.
 pub(super) fn registered_keys<K: KVStore>(
     tree: &AppBlockTreeView<'_, K>,
     txs: &[Transaction],
 ) -> RegisteredKeys {
-    txs.iter()
-        .filter(|tx| tx.pubkey.is_empty())
-        .filter_map(|tx| {
-            MirasetApp::read_public_key(tree, &tx.sender).map(|key| (tx.sender.clone(), key))
+    let senders: HashSet<&str> = txs.iter().map(|tx| tx.sender.as_str()).collect();
+    senders
+        .into_iter()
+        .filter_map(|sender| {
+            MirasetApp::read_public_key(tree, sender).map(|key| (sender.to_string(), key))
         })
         .collect()
 }
@@ -134,7 +143,7 @@ fn verify_uncached(
     network: NetworkId,
     keys: &RegisteredKeys,
 ) -> (Arc<HashSet<TxDigest>>, bool) {
-    let digests = parallel_map(txs, |tx| tx.canonical_digest(network));
+    let digests = parallel_map(txs, |tx| tx.verified_digest(network, keys.get(&tx.sender)));
     let cached = cache.contains_each(&digests);
     let mut verified: HashSet<TxDigest> = digests
         .iter()
@@ -292,7 +301,7 @@ mod tests {
     fn test_cached_transactions_are_not_verified_again_but_forgeries_still_fail() {
         let cache = SignatureCache::default();
         let good = signed(5, 0);
-        cache.record_verified(&good, CHAIN);
+        cache.record_verified(&good, CHAIN, None);
         let mut forged = signed(5, 1);
         forged.amount += 1;
         assert!(all_valid(&cache, std::slice::from_ref(&good), CHAIN));
@@ -321,8 +330,8 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert!(!all_valid(&cache, &txs, OTHER_NETWORK));
         let check = SignatureCheck::Verified(pending(&cache, &txs, CHAIN));
-        assert!(!check.needs_check(&txs[0], CHAIN));
-        assert!(check.needs_check(&txs[0], OTHER_NETWORK));
+        assert!(!check.needs_check(&txs[0], CHAIN, None));
+        assert!(check.needs_check(&txs[0], OTHER_NETWORK, None));
     }
 
     #[test]
@@ -330,7 +339,7 @@ mod tests {
         let cache = SignatureCache::default();
         let good = signed(4, 0);
         let admitted = signed(4, 2);
-        cache.record_verified(&admitted, CHAIN); // as RPC admission does
+        cache.record_verified(&admitted, CHAIN, None); // as RPC admission does
         let mut forged = signed(4, 1);
         forged.amount += 1;
         let set = pending(
@@ -339,10 +348,10 @@ mod tests {
             CHAIN,
         );
         let check = SignatureCheck::Verified(set);
-        assert!(!check.needs_check(&good, CHAIN));
-        assert!(!check.needs_check(&admitted, CHAIN));
+        assert!(!check.needs_check(&good, CHAIN, None));
+        assert!(!check.needs_check(&admitted, CHAIN, None));
         assert!(
-            check.needs_check(&forged, CHAIN),
+            check.needs_check(&forged, CHAIN, None),
             "a bad signature is never exempted"
         );
         assert_eq!(
@@ -364,10 +373,21 @@ mod tests {
         let txs = [first.clone(), second.clone()];
         let set = verified_block(&cache, &txs, CHAIN, &RegisteredKeys::new())
             .expect("an unresolved key does not fail the block");
-        assert!(set.contains(&first.canonical_digest(CHAIN).unwrap()));
-        assert!(!set.contains(&second.canonical_digest(CHAIN).unwrap()));
+        assert!(set.contains(&first.verified_digest(CHAIN, None).unwrap()));
+        assert!(
+            set.contains(
+                &first
+                    .verified_digest(CHAIN, Some(key.public_key()))
+                    .unwrap()
+            )
+        );
+        assert_eq!(second.verified_digest(CHAIN, None), None);
         let check = SignatureCheck::Verified(set);
-        assert!(check.needs_check(&second, CHAIN));
+        assert!(check.needs_check(&second, CHAIN, Some(key.public_key())));
+        assert!(
+            !check.needs_check(&first, CHAIN, Some(key.public_key())),
+            "registering the carried key keeps the first transaction verified"
+        );
         assert_eq!(cache.len(), 1, "only the checked signature is cached");
     }
 
@@ -381,14 +401,41 @@ mod tests {
         let good = signed_by(&key, 1, false);
         let set = verified_block(&cache, std::slice::from_ref(&good), CHAIN, &keys)
             .expect("valid signature");
-        assert!(set.contains(&good.canonical_digest(CHAIN).unwrap()));
+        assert!(set.contains(&good.verified_digest(CHAIN, Some(key.public_key())).unwrap()));
         let mut forged = signed_by(&key, 2, false);
         forged.amount += 1;
         assert!(verified_block(&cache, &[forged], CHAIN, &keys).is_none());
-        // A registered key for another address does not stand in for the sender's.
+        // A registered key that did not sign does not verify it, even though it is the one
+        // that authorizes the address (vault ADR-0021).
         let other = PqSigningKey::from_seed(&[11; 32]);
         let wrong: RegisteredKeys = [(key.address(), other.public_key().clone())].into();
         let later = signed_by(&key, 3, false);
         assert!(verified_block(&SignatureCache::default(), &[later], CHAIN, &wrong).is_none());
+    }
+
+    /// After a rotation (vault ADR-0021) the original key authorizes nothing: what it signed,
+    /// carried or keyless, cached or not, fails the block; the new key signs for the address.
+    #[test]
+    fn test_a_rotated_away_key_is_not_vouched_for_by_the_cache() {
+        let cache = SignatureCache::default();
+        let old = PqSigningKey::from_seed(&[12; 32]);
+        let new = PqSigningKey::from_seed(&[13; 32]);
+        let carried = signed_by(&old, 0, true);
+        let keyless = signed_by(&old, 1, false);
+        let both = [carried.clone(), keyless.clone()];
+        let before: RegisteredKeys = [(old.address(), old.public_key().clone())].into();
+        assert!(verified_block(&cache, &both, CHAIN, &before).is_some());
+        assert_eq!(cache.len(), 2);
+
+        let after: RegisteredKeys = [(old.address(), new.public_key().clone())].into();
+        assert!(verified_block(&cache, std::slice::from_ref(&carried), CHAIN, &after).is_none());
+        assert!(verified_block(&cache, std::slice::from_ref(&keyless), CHAIN, &after).is_none());
+        let check = SignatureCheck::Verified(verified_pending(&cache, &both, CHAIN, &before));
+        assert!(check.needs_check(&carried, CHAIN, Some(new.public_key())));
+        assert!(check.needs_check(&keyless, CHAIN, Some(new.public_key())));
+
+        let mut by_new = Transaction::new(old.address(), 2, "bob", 1, 1);
+        by_new.signature = new.sign(&by_new.canonical_sign_bytes(CHAIN)).to_hex();
+        assert!(verified_block(&cache, std::slice::from_ref(&by_new), CHAIN, &after).is_some());
     }
 }

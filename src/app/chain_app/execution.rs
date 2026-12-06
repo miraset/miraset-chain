@@ -128,7 +128,10 @@ impl BlockExecution {
         if !tx.pays_protocol_fee(&self.params) {
             return None;
         }
-        if self.signatures.needs_check(tx, self.network) {
+        if self
+            .signatures
+            .needs_check(tx, self.network, registered.as_ref())
+        {
             tx.verify_signature(self.network, registered.as_ref())
                 .ok()?;
         }

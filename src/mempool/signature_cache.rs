@@ -3,8 +3,11 @@
 //!
 //! A transaction used to be verified up to three times on one node: at RPC admission, in the
 //! leader's pre-pass when it built a block, and again when the node validated that block. The
-//! cache records each transaction whose signature verified, keyed by the SHA-256 of its
-//! canonical bytes (signature included), so later checks on the same node skip it.
+//! cache records each transaction whose signature verified, keyed by
+//! `Transaction::verified_digest`: the SHA-256 of its canonical bytes (signature included)
+//! bound to the key it was verified against, so later checks on the same node skip it. The key
+//! is part of the entry because a rotation (vault ADR-0021) changes which key authorizes an
+//! address: an entry for the old key is never a hit once the new key is registered.
 //!
 //! Only verified transactions are ever recorded, and the key covers every byte the signature
 //! check reads, so a cache hit can only skip a check that would pass: block validity does not
@@ -20,7 +23,8 @@ use crate::crypto::PqPublicKey;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Identity of a transaction including its signature: SHA-256 of its canonical bytes.
+/// Identity of a verified signature: `Transaction::verified_digest` or
+/// `ComputeReceipt::verified_digest`.
 pub type TxDigest = [u8; 32];
 
 /// Entries kept: several times the mempool (20 000 transactions) plus the blocks in flight.
@@ -58,9 +62,15 @@ impl SignatureCache {
         }
     }
 
-    /// Record `tx`, whose signature the caller has just verified for `network`.
-    pub fn record_verified(&self, tx: &Transaction, network: NetworkId) {
-        if let Some(digest) = tx.canonical_digest(network) {
+    /// Record `tx`, whose signature the caller has just verified for `network` with
+    /// `registered` as its sender's registered key.
+    pub fn record_verified(
+        &self,
+        tx: &Transaction,
+        network: NetworkId,
+        registered: Option<&PqPublicKey>,
+    ) {
+        if let Some(digest) = tx.verified_digest(network, registered) {
             self.insert_verified([digest]);
         }
     }
@@ -137,36 +147,47 @@ mod tests {
         Transaction::new("alice", nonce, "bob", 1, 1)
     }
 
+    fn key(seed: u8) -> PqPublicKey {
+        crate::crypto::PqSigningKey::from_seed(&[seed; 32])
+            .public_key()
+            .clone()
+    }
+
+    /// `tx`'s identity as verified against the registered key `key(7)`.
+    fn digest(tx: &Transaction) -> Option<TxDigest> {
+        tx.verified_digest(NET, Some(&key(7)))
+    }
+
     #[test]
     fn test_recorded_transactions_hit_and_others_miss() {
         let cache = SignatureCache::default();
-        cache.record_verified(&tx(0), NET);
-        let digests = [
-            tx(0).canonical_digest(NET),
-            tx(1).canonical_digest(NET),
-            None,
-        ];
+        cache.record_verified(&tx(0), NET, Some(&key(7)));
+        let digests = [digest(&tx(0)), digest(&tx(1)), None];
         assert_eq!(cache.contains_each(&digests), [true, false, false]);
+        // The same transaction checked against another key (a rotation, vault ADR-0021), or
+        // with no key at all, is not a hit.
+        assert_eq!(
+            cache.contains_each(&[tx(0).verified_digest(NET, Some(&key(8)))]),
+            [false]
+        );
+        assert_eq!(tx(0).verified_digest(NET, None), None);
         // A changed copy of a recorded transaction is another digest.
         let mut changed = tx(0);
         changed.amount += 1;
-        assert_eq!(
-            cache.contains_each(&[changed.canonical_digest(NET)]),
-            [false]
-        );
+        assert_eq!(cache.contains_each(&[digest(&changed)]), [false]);
     }
 
     #[test]
     fn test_oldest_entries_leave_first_at_capacity() {
         let cache = SignatureCache::with_capacity(2);
         for nonce in 0..3 {
-            cache.record_verified(&tx(nonce), NET);
+            cache.record_verified(&tx(nonce), NET, Some(&key(7)));
         }
         assert_eq!(cache.len(), 2);
-        let digests: Vec<_> = (0..3).map(|n| tx(n).canonical_digest(NET)).collect();
+        let digests: Vec<_> = (0..3).map(|n| digest(&tx(n))).collect();
         assert_eq!(cache.contains_each(&digests), [false, true, true]);
         // Re-recording an entry does not duplicate it in the eviction order.
-        cache.record_verified(&tx(2), NET);
+        cache.record_verified(&tx(2), NET, Some(&key(7)));
         assert_eq!(cache.len(), 2);
     }
 

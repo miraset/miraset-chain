@@ -29,6 +29,9 @@ pub const DOMAIN_RECEIPT_COMMIT_V1: &[u8] = b"MIRASET:RECEIPT:COMMIT:v1";
 /// Domain of a receipt's entry in the per-node verified-signature cache
 /// (`ComputeReceipt::verified_digest`). Never signed and never stored in a block.
 pub const DOMAIN_RECEIPT_VERIFIED_V1: &[u8] = b"MIRASET:RECEIPT:VERIFIED:v1";
+/// Domain of a transaction's verified-signature identity (`Transaction::verified_digest`):
+/// node-local, never part of consensus.
+pub const DOMAIN_TX_VERIFIED_V1: &[u8] = b"MIRASET:TX:VERIFIED:v1";
 pub const DOMAIN_BLOCK_COMMIT_V1: &[u8] = b"MIRASET:BLOCK:COMMIT:v1";
 /// Domain of a block's witness root: the hash of its signatures, which the block body commits
 /// to so the signatures can be dropped later (owner decision 2026-12-05).
@@ -402,9 +405,32 @@ impl Transaction {
         })
     }
 
-    /// The key that authorizes this transaction: the one it carries, which must hash to
-    /// `sender`, or else `registered`, the key the chain holds for `sender` (callers pass the
-    /// registered key whenever they have one).
+    /// Identity of this transaction's verified signature for the per-node cache
+    /// (`mempool::SignatureCache`): its [`Self::canonical_digest`] bound to the key that
+    /// authorizes it, `registered` if the sender has one, else the carried key. A rotation
+    /// (vault ADR-0021) changes the registered key, so a signature verified against the old key
+    /// is never a hit under the new one. A carried key and the same key once registered give the
+    /// same identity. `None` without a canonical encoding or any key: never cached.
+    pub fn verified_digest(
+        &self,
+        network: NetworkId,
+        registered: Option<&PqPublicKey>,
+    ) -> Option<[u8; 32]> {
+        let digest = self.canonical_digest(network)?;
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN_TX_VERIFIED_V1);
+        hasher.update(digest);
+        match registered {
+            Some(key) => hasher.update(key.as_bytes()),
+            None if self.pubkey.is_empty() => return None,
+            None => hasher.update(hex::decode(&self.pubkey).ok()?),
+        }
+        Some(hasher.finalize().into())
+    }
+
+    /// The key that authorizes this transaction (see [`signer_key`]): `registered`, the key
+    /// the chain holds for `sender`, if any, else the carried key, which must hash to `sender`.
+    /// Callers pass the registered key whenever there is one.
     pub fn signer_key(
         &self,
         registered: Option<&PqPublicKey>,
@@ -435,20 +461,26 @@ impl Transaction {
     }
 }
 
-/// The key that authorizes a signer named by `address`: `carried` (hex, which must hash to
-/// `address`) if present, else `registered` (which must also hash to `address`).
+/// The key that authorizes a signer named by `address` (vault ADR-0021):
+/// - if a key is `registered` for the address, it is the only one; a `carried` key (hex) must
+///   be that key. A rotation may have registered a key that no longer hashes to the address,
+///   and the original key, which still does, then authorizes nothing;
+/// - otherwise the `carried` key, which must hash to `address` (first use).
 pub fn signer_key(
     address: &str,
     carried: &str,
     registered: Option<&PqPublicKey>,
 ) -> Result<PqPublicKey, &'static str> {
-    let key = if carried.is_empty() {
-        registered
-            .cloned()
-            .ok_or("signer has no registered public key; include pubkey")?
-    } else {
-        PqPublicKey::from_hex(carried).map_err(|_| "invalid public key")?
-    };
+    if let Some(key) = registered {
+        if !carried.is_empty() && carried != key.to_hex() {
+            return Err("carried public key is not the sender's registered key");
+        }
+        return Ok(key.clone());
+    }
+    if carried.is_empty() {
+        return Err("signer has no registered public key; include pubkey");
+    }
+    let key = PqPublicKey::from_hex(carried).map_err(|_| "invalid public key")?;
     if key.address() != address {
         return Err("signer address is not the address of its public key");
     }
@@ -1765,11 +1797,55 @@ mod tests {
         assert!(tx.pubkey.is_empty());
         assert!(tx.verify_signature(NET, None).is_err());
         assert!(tx.verify_signature(NET, Some(key.public_key())).is_ok());
-        // A registered key of another address is refused even though it would verify nothing.
+        // The registered key authorizes the address, but it did not sign this.
         assert!(
             tx.verify_signature(NET, Some(self::key(14).public_key()))
                 .is_err()
         );
+    }
+
+    /// Once a key is registered it is the only one that authorizes the address (vault
+    /// ADR-0021): after a rotation the original key, though it still hashes to the address,
+    /// is refused carried or not, and the new key signs for the address it does not hash to.
+    #[test]
+    fn test_the_registered_key_is_the_only_authorizer() {
+        let original = key(19);
+        let rotated = key(20);
+        let mut carried = Transaction::new("placeholder", 1, "bob", 100, 5);
+        carried.sign_with(&original, NET, true);
+        let mut keyless = Transaction::new("placeholder", 1, "bob", 100, 5);
+        keyless.sign_with(&original, NET, false);
+        for tx in [&carried, &keyless] {
+            assert!(
+                tx.verify_signature(NET, Some(original.public_key()))
+                    .is_ok()
+            );
+            assert!(
+                tx.verify_signature(NET, Some(rotated.public_key()))
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            carried.signer_key(Some(rotated.public_key())),
+            Err("carried public key is not the sender's registered key")
+        );
+
+        let mut by_new = Transaction::new(original.address(), 2, "bob", 100, 5);
+        by_new.signature = rotated.sign(&by_new.canonical_sign_bytes(NET)).to_hex();
+        assert!(
+            by_new
+                .verify_signature(NET, Some(rotated.public_key()))
+                .is_ok()
+        );
+        // Carrying the new key is fine once it is registered; never as a first use.
+        by_new.pubkey = rotated.public_key().to_hex();
+        by_new.signature = rotated.sign(&by_new.canonical_sign_bytes(NET)).to_hex();
+        assert!(
+            by_new
+                .verify_signature(NET, Some(rotated.public_key()))
+                .is_ok()
+        );
+        assert!(by_new.verify_signature(NET, None).is_err());
     }
 
     /// A carried key must hash to the sender; the registered key cannot override it.

@@ -368,7 +368,10 @@ fn test_admission_records_signatures_only_for_pooled_transactions() {
     let ok = transfer(net, &gina, 0, "bob", 10);
     node.submit_transaction(ok.clone()).expect("admitted");
     assert_eq!(
-        cache.contains_each(&[ok.canonical_digest(net), unfunded.canonical_digest(net)]),
+        cache.contains_each(&[
+            ok.verified_digest(net, None),
+            unfunded.verified_digest(net, None)
+        ]),
         [true, false]
     );
 }

@@ -679,12 +679,13 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             )?;
             admission::check_system_transaction(&tx, &params, self.epoch_may_close())?;
             let (sender, nonce) = (tx.sender.clone(), tx.nonce);
-            let digest = tx.canonical_digest(self.network_id);
+            let digest = tx.verified_digest(self.network_id, registered.as_ref());
             self.mempool.insert_tx(tx)?;
             // Its signature verified above and it is now pooled: block production and
             // validation on this node skip it (`mempool::signature_cache`). Recorded only once
             // pooled, so refused submissions cannot churn the cache. `digest` was taken for
-            // `self.network_id`, the id the signature was verified for: keep the two the same.
+            // `self.network_id` and `registered`, the id and key the signature was verified
+            // for: keep them the same.
             self.mempool.signature_cache().insert_verified(digest);
             // A block may have committed this nonce between the check and the insert, after the
             // commit hook pruned the pool; do not leave a stale transaction behind.
