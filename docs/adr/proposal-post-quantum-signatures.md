@@ -507,6 +507,17 @@ by the owner. No consensus rule, encoding or storage format changes in this step
   the cheap state checks of `apply_receipt`; every failure still refuses the receipt before
   anything changes, so the order does not change which receipts apply.
 
+**First CI run (2026-12-06).** The audit found `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620:
+the AVX-512 backend, which 4.x selects on nightly builds on AVX-512 CPUs, can compute a wrong
+scalar multiplication; for Ed25519 a valid signature could look invalid, so nodes could
+disagree), `snow` 0.10.0 (RUSTSEC-2026-0626), `rand` 0.7.3 in `hotstuff_rs` (unsound), a yanked
+`pin-project-lite` and the unmaintained `proc-macro-error2`. Fixed by `ed25519-dalek` 3 with
+`curve25519-dalek` 5.1.0 (patch #28; no source change, identical keys and signatures per the
+known-answer tests), `snow` 0.10.3, `rand` 0.8.6 and a lock update. `proc-macro-error2` has no
+fix; it is a build-time proc-macro of `libcrux-ml-dsa`'s dependencies, so `.cargo/audit.toml`
+ignores that one advisory with its reason. The lint job failed on a newer stable that deprecated
+`fetch_update`; `rust-toolchain.toml` now pins 1.100.1 for local builds and CI alike.
+
 Tests added: `src/mempool/signature_cache.rs` (a receipt is verified once per key pair; swapped
 keys, another network or a changed field are checked again and fail),
 `lib/hotstuff_rs/src/types/hybrid_signature_kat_tests.rs`. Lint: OK. Long suites and the fuzz

@@ -15,10 +15,11 @@ categories = ["cryptography::cryptocurrencies", "concurrency"]
 [dependencies]
 base64 = "0.21"
 borsh = "0.10"
-ed25519-dalek = { version = "2.0.0", features = ["rand_core"] }
-fern = "0.6"
+ed25519-dalek = "3.0.0"
+# MIRASET PATCH #28: `fern` removed, unused (rustc 1.100 `unused dependency`).
 log = "0.4"
-rand = "0.7"
+# MIRASET PATCH #28: rand 0.8.6 (0.7.3 is unsound, RUSTSEC-2026-0097, no 0.7 fix).
+rand = "0.8.6"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 sha2 = "0.10"
 # MIRASET PATCH #23: the hybrid Ed25519 + ML-DSA-65 scheme (`types::hybrid_signature`). Exact

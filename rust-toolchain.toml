@@ -1,0 +1,6 @@
+# One toolchain for local builds and CI, so `scripts/lint.sh` sees the same lints everywhere
+# (a newer stable on CI deprecated `fetch_update` and failed the gate). Bump deliberately.
+# The fuzz job runs `cargo +nightly`, which overrides this file.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

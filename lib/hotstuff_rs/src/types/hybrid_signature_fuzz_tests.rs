@@ -22,15 +22,15 @@ fn rng(seed: u64) -> rand::rngs::StdRng {
 /// nearby length.
 fn mutate(rng: &mut impl Rng, valid: &[u8]) -> Vec<u8> {
     let mut bytes = valid.to_vec();
-    match rng.gen_range(0, 4) {
+    match rng.gen_range(0..4) {
         0 => {
-            let i = rng.gen_range(0, bytes.len());
-            bytes[i] ^= 1 << rng.gen_range(0, 8);
+            let i = rng.gen_range(0..bytes.len());
+            bytes[i] ^= 1 << rng.gen_range(0..8);
         }
-        1 => bytes.truncate(rng.gen_range(0, valid.len())),
-        2 => bytes.extend((0..rng.gen_range(1, 8)).map(|_| rng.gen::<u8>())),
+        1 => bytes.truncate(rng.gen_range(0..valid.len())),
+        2 => bytes.extend((0..rng.gen_range(1..8)).map(|_| rng.gen::<u8>())),
         _ => {
-            let len = rng.gen_range(0, valid.len() + 8);
+            let len = rng.gen_range(0..valid.len() + 8);
             bytes = (0..len).map(|_| rng.gen()).collect();
         }
     }
@@ -93,8 +93,8 @@ fn no_mutation_of_a_valid_signature_verifies() {
         // Keep the Ed25519 half (the validator identity) and change the ML-DSA half: the
         // signature must not verify under the spliced key.
         let mut key = signer.public_key().as_bytes().to_vec();
-        let i = rng.gen_range(1 + ED25519_PUBLIC_BYTES, PUBLIC_KEY_BYTES);
-        key[i] ^= 1 << rng.gen_range(0, 8);
+        let i = rng.gen_range(1 + ED25519_PUBLIC_BYTES..PUBLIC_KEY_BYTES);
+        key[i] ^= 1 << rng.gen_range(0..8);
         let spliced = PqPublicKey::from_bytes(&key).expect("only the ML-DSA half changed");
         assert_eq!(spliced.validator_id(), signer.public_key().validator_id());
         assert!(spliced.verify(&message, &valid).is_err());

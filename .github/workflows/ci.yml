@@ -71,7 +71,14 @@ jobs:
       - name: cargo-audit
         run: cargo install cargo-audit --locked
       # Every lock file that ships code: the node, the vendored consensus crate (the ML-DSA
-      # backend and its differential oracle live there) and the fuzz crates.
+      # backend and its differential oracle live there) and the fuzz crates. The vendored
+      # crate's own `.gitignore` keeps its lock files out of git, so they are resolved here
+      # (latest compatible versions, as a fresh build of that crate would get). Ignored
+      # advisories, each with its reason: `.cargo/audit.toml`.
+      - name: resolve vendored lock files
+        run: |
+          cargo generate-lockfile --manifest-path lib/hotstuff_rs/Cargo.toml
+          cargo generate-lockfile --manifest-path lib/hotstuff_rs/fuzz/Cargo.toml
       - name: audit
         run: |
           for lock in Cargo.lock lib/hotstuff_rs/Cargo.lock fuzz/Cargo.lock lib/hotstuff_rs/fuzz/Cargo.lock; do

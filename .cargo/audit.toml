@@ -1,0 +1,10 @@
+# cargo-audit configuration (CI job `audit`, `.github/workflows/ci.yml`). Every ignored
+# advisory names why it does not reach the node, and when to drop the exception.
+[advisories]
+ignore = [
+    # proc-macro-error2 2.0.1 is unmaintained; no fixed version exists. Build-time only: a
+    # proc-macro of hax-lib-macros, pulled in by libcrux-ml-dsa =0.0.12 (exact pin, post-quantum
+    # proposal P6). None of its code runs in the node. Drop the exception when libcrux leaves
+    # it. Reviewed 2026-12-06.
+    "RUSTSEC-2026-0173",
+]
