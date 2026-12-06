@@ -61,8 +61,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/hotstuff_rs
       # One test at a time per binary: the cluster tests start 4–5 validators each, and two of
-      # them side by side on a 4-core runner miss their deadlines (`large_block_sync`, first
-      # run 2026-12-06), though each passes alone.
+      # them side by side share a 4-core runner.
       - name: miraset-chain
         run: cargo test --all-targets -- --test-threads=1
 

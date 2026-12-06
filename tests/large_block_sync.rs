@@ -21,10 +21,17 @@ use std::time::{Duration, Instant};
 const VALIDATORS: usize = 5;
 const LATE: usize = 4;
 const SENDERS: u8 = 25;
-const PER_SENDER: u64 = 200;
-/// 5 000 transfers × ≈ 4.3 KB ≈ 21 MB of blocks: three blocks, more than one frame.
-const TX_PAYLOAD: usize = 4 * 1024;
+const PER_SENDER: u64 = 32;
+/// 800 transfers × ≈ 30 KB (24 KiB payload, hybrid key and signature) ≈ 24 MB of blocks: three
+/// or more 8 MiB blocks, more than one 16 MiB frame. Few large transfers rather than many small
+/// ones: the test is about bytes, and each hybrid signature costs CPU on every node (with
+/// 5 000 transfers of ≈ 9.4 KB the backlog alone took over 120 s on a 4-core CI runner). The
+/// transfer still fits the 64 KiB RPC body limit as JSON.
+const TX_PAYLOAD: usize = 24 * 1024;
 const BALANCE: u64 = 1_000_000;
+/// Detects a hang, not slowness: locally on 4 cores the backlog commits in ≈ 35 s and the late
+/// validator catches up in ≈ 3 s; shared CI runners are about twice as slow.
+const HANG_DEADLINE: Duration = Duration::from_secs(240);
 const TRANSPORT_NETWORK: NetworkId = NetworkId::from_bytes([0u8; 32]);
 
 type TcpNode = MirasetNode<RedbKVStore, TcpNetwork>;
@@ -131,7 +138,7 @@ fn late_validator_syncs(lanes: u8) {
     }
     let total = u64::from(SENDERS) * PER_SENDER;
     let bob = |node: &TcpNode| node.get_account("bob").map_or(0, |a| a.balance);
-    wait_until(Duration::from_secs(120), "backlog committed", || {
+    wait_until(HANG_DEADLINE, "backlog committed", || {
         bob(&running[0].0) == total
     });
     let target = running[0].0.highest_committed_height().expect("height");
@@ -145,7 +152,7 @@ fn late_validator_syncs(lanes: u8) {
         lanes,
     );
     running.push(late);
-    wait_until(Duration::from_secs(120), "late validator caught up", || {
+    wait_until(HANG_DEADLINE, "late validator caught up", || {
         running[LATE].0.highest_committed_height().unwrap_or(0) >= target
     });
     assert_eq!(bob(&running[LATE].0), total);
