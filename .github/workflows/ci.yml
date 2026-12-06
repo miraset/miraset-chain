@@ -1,0 +1,120 @@
+# Repository CI (post-quantum proposal P6, §14): the lint gate, the test suites, a RustSec
+# audit that blocks on advisories (ML-DSA crates included), and a coverage-guided fuzzing smoke
+# run. A scheduled run fuzzes longer and re-audits, since advisories arrive without commits.
+name: ci
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            lib/hotstuff_rs
+      - run: scripts/lint.sh
+      - name: fuzz crates (fmt, clippy)
+        run: |
+          for crate in fuzz lib/hotstuff_rs/fuzz; do
+            cargo fmt --manifest-path "$crate/Cargo.toml" --check
+            cargo clippy --manifest-path "$crate/Cargo.toml" --all-targets -- -D warnings
+          done
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            lib/hotstuff_rs
+      # Includes the ML-DSA-65 ACVP and Wycheproof vectors, the libcrux / RustCrypto
+      # differential checks and the seeded mutation fuzzing (patches #23, #25).
+      - name: hotstuff_rs
+        run: cargo test --manifest-path lib/hotstuff_rs/Cargo.toml --lib --tests
+        env:
+          CARGO_TARGET_DIR: target/hotstuff_rs
+      - name: miraset-chain
+        run: cargo test --all-targets
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo-audit
+        run: cargo install cargo-audit --locked
+      # Every lock file that ships code: the node, the vendored consensus crate (the ML-DSA
+      # backend and its differential oracle live there) and the fuzz crates.
+      - name: audit
+        run: |
+          for lock in Cargo.lock lib/hotstuff_rs/Cargo.lock fuzz/Cargo.lock lib/hotstuff_rs/fuzz/Cargo.lock; do
+            echo "::group::$lock"
+            cargo audit --deny warnings --file "$lock"
+            echo "::endgroup::"
+          done
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: corpus cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            fuzz/corpus
+            lib/hotstuff_rs/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      # 60 s per target on pushes and pull requests, 10 min on the nightly schedule.
+      - name: run
+        run: |
+          seconds=60
+          if [ "${{ github.event_name }}" = "schedule" ]; then seconds=600; fi
+          run_targets() {
+            (cd "$1" && for target in $(cargo +nightly fuzz list); do
+              echo "::group::$1 $target"
+              cargo +nightly fuzz run "$target" -- -max_total_time="$seconds" -rss_limit_mb=4096
+              echo "::endgroup::"
+            done)
+          }
+          run_targets lib/hotstuff_rs
+          run_targets .
+      - name: crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: |
+            fuzz/artifacts
+            lib/hotstuff_rs/fuzz/artifacts

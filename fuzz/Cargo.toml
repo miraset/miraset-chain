@@ -1,0 +1,43 @@
+# Coverage-guided fuzzing of miraset-chain's canonical decoders (post-quantum proposal P6, §14).
+# Needs nightly and cargo-fuzz: `cargo +nightly fuzz run <target>` from the repository root. Its
+# own workspace, so the node build and `scripts/lint.sh` never pull in libFuzzer. The hybrid
+# scheme and the consensus messages are fuzzed in `lib/hotstuff_rs/fuzz`.
+[package]
+name = "miraset-chain-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+miraset-chain = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "canonical_transaction"
+path = "fuzz_targets/canonical_transaction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "canonical_receipt"
+path = "fuzz_targets/canonical_receipt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_payload"
+path = "fuzz_targets/block_payload.rs"
+test = false
+doc = false
+bench = false

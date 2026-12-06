@@ -1,0 +1,44 @@
+# MIRASET PATCH #27: coverage-guided fuzzing of the decoders and the hybrid verifier
+# (miraset-chain `docs/adr/proposal-post-quantum-signatures.md` P6, §14). Needs nightly and
+# cargo-fuzz: `cargo +nightly fuzz run <target>` from `lib/hotstuff_rs`. Its own workspace, so
+# the library build and `scripts/lint.sh` never pull in libFuzzer.
+[package]
+name = "hotstuff_rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+borsh = "0.10"
+hotstuff_rs = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "pq_decode"
+path = "fuzz_targets/pq_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pq_verify"
+path = "fuzz_targets/pq_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "consensus_message"
+path = "fuzz_targets/consensus_message.rs"
+test = false
+doc = false
+bench = false

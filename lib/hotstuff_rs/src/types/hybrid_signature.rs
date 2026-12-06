@@ -393,3 +393,8 @@ mod vector_tests;
 #[cfg(test)]
 #[path = "hybrid_signature_fuzz_tests.rs"]
 mod fuzz_tests;
+
+// MIRASET PATCH #27: known-answer vectors for the hybrid construction.
+#[cfg(test)]
+#[path = "hybrid_signature_kat_tests.rs"]
+mod kat_tests;
