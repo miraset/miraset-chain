@@ -6,6 +6,11 @@
 > algorithms needs a new protocol ADR that amends 0008, and an engineering ADR
 > for the wire and storage format. Compiled 2026-12-03 on `research/arch-risks`.
 > Crate versions are as published on crates.io on that date.
+>
+> Outcome (2026-12-06): vault ADR-0018, ADR-0019 and ADR-0020 amended 0008 and
+> were implemented; the engineering record and its final state are
+> `docs/adr/proposal-post-quantum-signatures.md` (§15). This survey is kept as
+> the research it cites (§R.n) and is not updated further.
 
 ## 1. Summary
 

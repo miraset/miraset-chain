@@ -1,10 +1,12 @@
 # Proposal: Crypto-agile signatures and a hybrid post-quantum scheme (Ed25519 + ML-DSA-65)
 
-**Status**: Proposed 2026-12-03. App layer approved and implemented (§9, §10); protocol decision
-Accepted as vault ADR-0018 on 2026-12-05, which also fixes the validator plan (hybrid before
-production, no BLS12-381) and SHA-256. Per-byte fees and pruning (P7, §8) are still open.
-Not a numbered ADR; see `docs/adr/README.md`. If the owner numbers it, the next free number is
-ADR-0005.
+**Status**: Approved and implemented, 2026-12-06 (§15). The protocol decisions are vault
+ADR-0018 (hybrid signatures, validators before production, SHA-256), ADR-0019 (per-byte fee,
+witness split, 7-day retention) and ADR-0020 (certificate signature retention), all Accepted.
+Every engineering item of this proposal is implemented (§10–§14); what remains before
+production is listed in §15.3 (fee values, the 8.5.3 re-measurement, the first green CI run,
+`RotateKey`, independent review). Not a numbered ADR; see `docs/adr/README.md`. If the owner
+numbers it, the next free number is ADR-0005.
 **Date**: 2026-12-03
 **Author**: @daochild (researched with Claude)
 **Scope**: the signature and key formats of miraset-chain (transactions, receipts, protocol
@@ -319,7 +321,7 @@ Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (sc
   5); implemented in §12.
 - Per-byte signature fees and signature retention (P7): decided and implemented, §11.
 - Review findings left at LOW: `ProtocolParams` re-parses its listed keys on every lookup, and
-  receipt signatures are verified serially without a cache.
+  receipt signatures are verified serially without a cache. Both fixed 2026-12-06, §14.
 
 ## 11. Fees and signature retention (owner decisions 2026-12-05)
 
@@ -389,8 +391,8 @@ delegated to Engineering by the owner:
   Ed25519 key cannot attest. Block-sync servers are checked against the committed set or its
   pending inserts.
 - **Sizes.** A signature is 3 374 bytes instead of 64. The handshake message bound grows from
-  1 KiB to 8 KiB. A certificate of five votes is about 17 KB; certificates are not pruned
-  (ADR-0019, open).
+  1 KiB to 8 KiB. A certificate of five votes is about 17 KB; certificates were not pruned
+  then (ADR-0019, open; pruned since §13).
 - **Keys and CLI.** A validator key file still holds a 32-byte seed; it now derives a hybrid
   key, so `pubkey`, genesis `validators[].pubkey` and `--validator-pubkey` take the 3 970-hex
   hybrid key, and the remote signer serves it. Hybrid ML-DSA signing is hedged, so re-signing
@@ -421,7 +423,7 @@ Vectors and fuzzing (`hotstuff_rs` patch #25, P6):
 - Not covered:
   - external-μ signing cases;
   - HashML-DSA;
-  - coverage-guided `cargo fuzz` (needs nightly and a CI job).
+  - coverage-guided `cargo fuzz` (needs nightly and a CI job): set up 2026-12-06, §14.
 
 Not done: re-measuring throughput and storage (8.5.3) with hybrid validators. Certificate
 pruning: §13.
@@ -459,3 +461,161 @@ substituted blocks, a block claiming a certified hash, the verification cap, ser
 pruning helper), `certificate_pruning_update_tests.rs` (commits without locking),
 `src/node/witness_pruning.rs` and `tests/witness_retention.rs` (a validator started later syncs
 blocks with pruned certificates through proofs and reaches the same state).
+
+## 14. Verification tooling and the review findings (2026-12-06)
+
+The owner asked for the remaining engineering recommendations to be implemented; tests are run
+by the owner. No consensus rule, encoding or storage format changes in this step.
+
+- **Coverage-guided fuzzing (P6).** Two `cargo fuzz` crates, each its own workspace so the
+  node build and `scripts/lint.sh` never pull in libFuzzer:
+  - `lib/hotstuff_rs/fuzz` (patch #27): `pq_decode` (key and signature decoding: canonical
+    length and tag only, lowercase hex only, round trip), `pq_verify` (against one fixed key,
+    message and signature, any other message, signature or key must be refused: a pass is a
+    forgery or a second encoding of one signature) and `consensus_message` (Borsh decoding of
+    every peer message, block and block header never panics).
+  - `fuzz/`: `canonical_transaction` and `canonical_receipt` (whatever decodes re-encodes to
+    the same bytes, so one item has one digest) and `block_payload` (body and witness: the
+    target writes the witness's root into the body so the fuzzer gets past the hash check;
+    decoded payloads re-encode to the same body and witness, a body alone to the same body).
+- **Hybrid known-answer vectors** (risk table, §4). `lib/hotstuff_rs/test_vectors/
+  hybrid_ed25519_mldsa65.txt`: 5 vectors (seed, message, key, address, signature) that fix the
+  HKDF seed split, the tagged encodings, the address and the `0x02 ‖ message` binding with the
+  ML-DSA context. The test also checks each half with the component library directly, and that
+  neither half alone nor the untagged message verifies. They are the reference for wallets and
+  SDKs that implement the scheme.
+- **CI** (`.github/workflows/ci.yml`; the repository had none). Jobs: `lint` (`scripts/lint.sh`,
+  plus rustfmt and clippy for the fuzz crates), `test` (the `hotstuff_rs` suite with the ACVP,
+  Wycheproof and differential tests, then `cargo test --all-targets`), `audit` (`cargo audit
+  --deny warnings` over all four lock files, so a RustSec advisory against `libcrux-ml-dsa`,
+  `ml-dsa` or any other dependency fails the build, as P6 requires) and `fuzz` (nightly, every
+  target 60 s per push and pull request, 10 min on the nightly schedule, corpus cached, crash
+  artifacts uploaded). The nightly schedule re-runs the audit, because advisories arrive
+  without commits.
+- **`ProtocolParams` keys** (review finding, LOW). Coordinator and governance lookups no longer
+  decode and hash every listed key per call: parsed keys and their addresses are memoized per
+  process by their hex string (at most 64 entries; parsing is a pure function of the string, so
+  a cached answer is the parse result).
+- **Receipt signatures** (review finding, LOW). A receipt's two hybrid signatures were verified
+  at admission and again in each block execution on the node. They now share the node's
+  verified-signature cache (`mempool::SignatureCache::verify_receipt`), keyed by
+  `ComputeReceipt::verified_digest`: SHA-256 of `MIRASET:RECEIPT:VERIFIED:v1`, the network id,
+  the coordinator and worker keys checked against, and the canonical receipt with both
+  signatures. Every input of both checks is in the key, so a hit only stands for a check that
+  would pass; block validity does not change. Admission records a receipt once it is pooled;
+  execution (leader and validators) consults and fills the cache. Verification now runs after
+  the cheap state checks of `apply_receipt`; every failure still refuses the receipt before
+  anything changes, so the order does not change which receipts apply.
+
+Tests added: `src/mempool/signature_cache.rs` (a receipt is verified once per key pair; swapped
+keys, another network or a changed field are checked again and fail),
+`lib/hotstuff_rs/src/types/hybrid_signature_kat_tests.rs`. Lint: OK. Long suites and the fuzz
+targets were not run in this step.
+
+## 15. Completion of the transition
+
+### 15.1 Where each part of the decision ended
+
+| Item | Outcome | Where |
+|---|---|---|
+| P1 tagged keys and signatures | Implemented for one tag, `2` = Ed25519 + ML-DSA-65. Unknown tags and wrong lengths are refused before copying. The algorithm is bound by the tag inside the signed message (`tag ‖ message`), not by a separate byte after the network id. Tags `1` (Ed25519 alone), `3` (ML-DSA-65 alone) and `4` (ML-DSA-44) stay reserved and are refused. | §10, patch #23 |
+| P2 hash addresses, register once | Implemented. `RotateKey` deferred (§9); design in §15.4. | §10 |
+| P3 HotStuff identity and signatures | Implemented with one deviation: a validator is identified by the Ed25519 half of its hybrid key, not by `H(PublicKey)`, so maps, leader order and messages kept their type. Signatures are always checked against the full hybrid key from the validator set. QCs are signature sets. | §12, patch #24 |
+| P4 hybrid scheme | Implemented: AND verification, HKDF seed split, hedged ML-DSA, context `MIRASET:PQ:v1`. | §10 |
+| P5.1 validators, P5.2 transport attestation | Implemented (release gate of ADR-0018 item 5). | §12 |
+| P5.3–P5.5 governance, coordinators, receipts, accounts | Implemented, hybrid only. | §10 |
+| P6 library discipline | `libcrux-ml-dsa =0.0.12`, portable path called by name on every node; RustCrypto `ml-dsa =0.1.2` as differential oracle; ACVP, Wycheproof and hybrid KAT vectors; seeded mutation and coverage-guided fuzzing; `cargo audit` gate in CI. Per-byte fee: mechanism implemented, values pending (§15.3). | §10, §11, §12, §14 |
+| P7 transport key exchange | Deferred to a separate proposal (§15.5). | — |
+| Storage growth (§4) | Witness and certificate signatures are dropped past the 7-day window; checkpoints every 256 blocks; archive nodes keep everything. | §11, §13 |
+
+Owner questions of §8: Q1 superseded (the owner went to the hybrid scheme directly, so Phase 1
+did not ship as Ed25519-only); Q2 yes, as ADR-0018's release gate; Q3 ML-DSA-65; Q4 vault
+ADR-0018, BLS12-381 dropped; Q5 not raised, so `libcrux-ml-dsa` stays (if FIPS 140-3 becomes a
+requirement, `aws-lc-rs` replaces it behind the same module); Q6 moot before mainnet; Q7 still
+unnumbered; Q8 vault ADR-0019 and ADR-0020.
+
+### 15.2 Security after the transition
+
+- **A quantum attacker** who can solve discrete logarithms recovers every Ed25519 secret from
+  its public key. That forges nothing: every signature also needs its ML-DSA-65 half (AND
+  verification). Account keys, validator keys, governance and coordinator keys and receipts are
+  all hybrid, so no Ed25519-only authorization remains anywhere in the chain, and no emergency
+  migration is needed when such a computer appears.
+- **A break or bug in ML-DSA-65** (or in `libcrux-ml-dsa`) falls back to Ed25519: secure against
+  classical attackers, not against quantum ones. The response is §15.4 (a new tag and key
+  rotation), not a hotfix of the verifier on a running chain.
+- **Divergence between nodes** (one accepts a signature another refuses) is the consensus risk
+  specific to young PQ code. Mitigations in place: one pinned version, one portable code path,
+  the differential oracle, independent vectors and fuzzing in CI.
+- **Residual, transport.** The Noise handshake still uses X25519. A quantum attacker could
+  recover a validator's static X25519 secret from its public static key, replay its (public)
+  hybrid attestation and pose as it at the transport level. That gives eclipse or
+  denial-of-service, not forgery: every consensus message carries its own hybrid signature.
+  Recorded traffic becomes readable, but it is mostly published in blocks anyway. P7 closes
+  this.
+- **Residual, history.** Past the retention window old signatures are gone; blocks are tied to
+  certificates through hash roots and checkpoints (§13). A node syncing from scratch trusts the
+  validator set it holds, as for any certificate.
+
+### 15.3 Release gate before production
+
+| # | Item | State | Owner |
+|---|---|---|---|
+| 1 | App layer, validators and transport attestation on the hybrid scheme | done (§10, §12) | — |
+| 2 | Per-byte fee mechanism; witness and certificate retention | done (§11, §13) | — |
+| 3 | Vectors, differential tests, fuzz targets, CI workflow with audit | done (§12, §14) | — |
+| 4 | First green run of `.github/workflows/ci.yml` on GitHub, including `audit` and `fuzz`; CI required for merges | open | owner (repository settings) |
+| 5 | `fee_base` and `fee_per_byte` values in the production genesis | open | economics (vault) |
+| 6 | 8.5.3 re-measurement with hybrid validators and pruning (throughput, disk per day, bandwidth, n = 5 and a simulated larger n), S6 | open, deferred by the owner | engineering |
+| 7 | `RotateKey` (§15.4) | design proposed, needs owner approval | owner, then engineering |
+| 8 | Independent review of the hybrid module and patches #23–#27 (part of the TODO 8.5.2 consensus review scope) | open | owner |
+| 9 | Regenerated genesis and keys for every network (formats changed in §10–§13) | per network, at launch | operators |
+
+### 15.4 Key rotation and future algorithm changes (proposed, not implemented)
+
+An address is the hash of the key it was created with, and the chain holds one key per address.
+Without rotation, moving an account to another algorithm, or away from a compromised key, means
+moving its funds to a new address. That is acceptable before mainnet (§9) but not after: it is
+the only response to a break of ML-DSA (§15.2), and custody threat K5 stays open for accounts.
+
+**`RotateKey`** (recommended before mainnet):
+- A system transaction `system:rotate_key` from the account, carrying `new_pubkey` and
+  `new_key_signature`. It is authorized by the account's current key (its normal transaction
+  signature), and the new key proves possession by signing
+  `MIRASET:ROTATE:v1 ‖ network_id ‖ address ‖ nonce ‖ new_pubkey`.
+- Execution overwrites `pk:<address>` with the new key. The address does not change. Write-once
+  becomes write-by-rotation; pruning protection stays.
+- **Rule change required first**: today a key, carried or registered, must hash to the sender
+  (`core::types::signer_key`). After a rotation the registered key no longer hashes to the
+  address, and the old key still does, so the old key would still authorize transactions that
+  carry it. With rotation, the rule becomes: if a key is registered for the sender, it is the
+  only key that authorizes, and a carried key must equal it; if none is registered, the carried
+  key must hash to the sender (first use).
+- The per-byte fee applies; rotations are rare and carry two keys and two signatures.
+- Validators are out of scope: their keys come from genesis and the set is static (vault
+  ADR-0016). A validator key change is a new genesis, or a validator-set update once those
+  exist; then block sync proofs (§13) must also be checked against historical sets.
+
+**Adding an algorithm** (for example tag `3`, ML-DSA-65 alone, or an FN-DSA tag once FIPS 206
+is final) is a consensus rule change, so a coordinated upgrade:
+1. Implement the scheme behind the same module, with its own vectors, a differential oracle
+   and fuzz targets, the same discipline as P6.
+2. Ship verification dormant; activate it at a height or protocol version fixed in advance.
+3. Accounts move with `RotateKey`; governance and coordinator keys through a parameter change
+   (today a new genesis).
+4. Only if a component is broken, refuse the old tag after a published cutoff. Keeping the
+   hybrid costs 64 bytes per signature and 32 per key over ML-DSA alone, so there is no size
+   reason to drop it.
+
+### 15.5 Out of scope, recorded for later
+
+- **Transport KEM (P7).** A hybrid key exchange for the validator transport (PQNoise hybrid XX
+  or a `libcrux-psq` pre-shared key mixed into `snow`) and `X25519MLKEM768` for RPC behind TLS.
+  Separate proposal; priority low (§15.2).
+- **External-μ and HashML-DSA.** Not used by the chain; their vectors are not run.
+- **Validator-set changes.** Sync proofs and the transport trust the current or genesis set;
+  both need historical sets before set updates are enabled.
+- **Signature aggregation.** None is production-ready for lattice schemes; certificates stay
+  signature sets. Revisit if certificate size limits the validator count (about 17 KB at n = 5,
+  226–340 KB at n = 100, from a quorum to every vote, with hybrid signatures; pruned past the
+  retention window).
