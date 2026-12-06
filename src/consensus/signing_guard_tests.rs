@@ -1,8 +1,9 @@
 //! T1 (`docs/adr/proposal-vote-safety-state.md` §5): signing guard rules.
 
 use super::*;
-use borsh::BorshDeserialize;
+use crate::crypto::PqSigningKey;
 use hotstuff_rs::types::data_types::{ChainID, CryptoHash, SignatureBytes, ViewNumber};
+use std::sync::OnceLock;
 use tempfile::TempDir;
 
 const CHAIN: u64 = 1337;
@@ -21,8 +22,16 @@ pub(crate) fn vote(chain: u64, view: u64, block: u8, phase: Phase) -> PhaseVote 
         view: ViewNumber::new(view),
         block: CryptoHash::new([block; 32]),
         phase,
-        signature: SignatureBytes::try_from_slice(&[9u8; 64]).expect("64-byte signature"),
+        signature: placeholder_signature(),
     }
+}
+
+/// The guard never checks signatures; any well-formed one will do (signed once per process).
+fn placeholder_signature() -> SignatureBytes {
+    static SIGNATURE: OnceLock<SignatureBytes> = OnceLock::new();
+    SIGNATURE
+        .get_or_init(|| SignatureBytes::new(PqSigningKey::from_seed(&[9u8; 32]).sign(b"vote")))
+        .clone()
 }
 
 fn open(dir: &TempDir, mode: OpenMode) -> Result<SigningGuard, SigningGuardError> {
@@ -202,7 +211,7 @@ fn test_guard_errors_contain_no_key_material() {
     .to_string();
     let validator_hex = hex::encode([1u8; 32]);
     let other_hex = hex::encode([7u8; 32]);
-    let signature_hex = hex::encode([9u8; 64]);
+    let signature_hex = hex::encode(placeholder_signature().bytes());
     for err in [wrong_chain, mismatch] {
         for secret_like in [&validator_hex, &other_hex, &signature_hex] {
             assert!(!err.contains(secret_like.as_str()), "{err}");

@@ -2,15 +2,16 @@
 
 use super::*;
 use crate::consensus::signing_guard::{GuardIdentity, OpenMode};
-use ed25519_dalek::{SigningKey, Verifier};
+use crate::crypto::PqSigningKey;
 use hotstuff_rs::hotstuff::types::Phase;
+use hotstuff_rs::types::crypto_primitives::verify_validator_signature;
 use hotstuff_rs::types::data_types::{BlockHeight, ChainID, CryptoHash, ViewNumber};
 use tempfile::TempDir;
 
 const CHAIN: u64 = 1337;
 
-fn key() -> SigningKey {
-    SigningKey::from_bytes(&[21u8; 32])
+fn key() -> PqSigningKey {
+    PqSigningKey::from_seed(&[21u8; 32])
 }
 
 fn guard(dir: &TempDir, validator: [u8; 32]) -> SigningGuard {
@@ -27,7 +28,11 @@ fn guard(dir: &TempDir, validator: [u8; 32]) -> SigningGuard {
 }
 
 fn signer(dir: &TempDir) -> Arc<GuardedSigner> {
-    GuardedSigner::new(key(), guard(dir, key().verifying_key().to_bytes())).unwrap()
+    GuardedSigner::new(
+        key(),
+        guard(dir, key().public_key().validator_id().to_bytes()),
+    )
+    .unwrap()
 }
 
 fn phase_vote(chain: u64, view: u64, block: u8) -> SignRequest {
@@ -50,13 +55,11 @@ fn test_fresh_vote_is_signed_with_the_validator_key() {
     let dir = TempDir::new().unwrap();
     let request = phase_vote(CHAIN, 4, 0xaa);
     let signature = signer(&dir).sign(&request).unwrap();
-    let signature = ed25519_dalek::Signature::from_bytes(&signature.bytes());
-    assert!(
-        key()
-            .verifying_key()
-            .verify(&request.signing_bytes(), &signature)
-            .is_ok()
-    );
+    assert!(verify_validator_signature(
+        key().public_key(),
+        &request.signing_bytes(),
+        &signature
+    ));
 }
 
 #[test]
@@ -150,13 +153,11 @@ fn test_transport_identity_is_signed_outside_the_vote_guard() {
         not_after: 1_800_000_000,
     };
     let signature = signer.sign(&attestation).unwrap();
-    let signature = ed25519_dalek::Signature::from_bytes(&signature.bytes());
-    assert!(
-        key()
-            .verifying_key()
-            .verify(&attestation.signing_bytes(), &signature)
-            .is_ok()
-    );
+    assert!(verify_validator_signature(
+        key().public_key(),
+        &attestation.signing_bytes(),
+        &signature
+    ));
     assert_eq!(
         signer.last_signed_view().unwrap(),
         Some(7),
@@ -173,21 +174,28 @@ fn test_transport_identity_is_signed_outside_the_vote_guard() {
     ));
 }
 
-/// The attestation's domain prefix differs from every other domain the validator key could sign
-/// under (transactions, receipts), so no variable-length payload can collide with it.
+/// The validator and attestation domain prefixes differ from every other domain the same hybrid
+/// key could sign under (transactions, receipts), so no variable-length payload can collide.
 #[test]
 fn test_transport_identity_domain_differs_from_payload_domains() {
     use crate::core::types::{
         DOMAIN_RECEIPT_SIGN_V4, DOMAIN_RECEIPT_WORKER_SIGN_V4, DOMAIN_TX_SIGN_V4,
     };
-    use hotstuff_rs::types::signer::TRANSPORT_IDENTITY_DOMAIN;
+    use hotstuff_rs::types::crypto_primitives::VALIDATOR_SIGNING_DOMAIN;
+    use hotstuff_rs::types::signer::{ADVERTISE_BLOCK_DOMAIN, TRANSPORT_IDENTITY_DOMAIN};
     for domain in [
         DOMAIN_TX_SIGN_V4,
         DOMAIN_RECEIPT_SIGN_V4,
         DOMAIN_RECEIPT_WORKER_SIGN_V4,
     ] {
-        assert!(!domain.starts_with(TRANSPORT_IDENTITY_DOMAIN));
-        assert!(!TRANSPORT_IDENTITY_DOMAIN.starts_with(domain));
+        for consensus in [
+            TRANSPORT_IDENTITY_DOMAIN,
+            VALIDATOR_SIGNING_DOMAIN,
+            ADVERTISE_BLOCK_DOMAIN,
+        ] {
+            assert!(!domain.starts_with(consensus));
+            assert!(!consensus.starts_with(domain));
+        }
     }
     // Nor is any payload domain a prefix of another (the network id follows at a fixed offset).
     let domains = [

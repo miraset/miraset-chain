@@ -1,4 +1,5 @@
 use super::witness_pruning::WitnessPruner;
+use crate::crypto::PqPublicKey;
 use hotstuff_rs::block_tree::accessors::public::BlockTreeCamera;
 use hotstuff_rs::block_tree::pluggables::KVStore;
 use hotstuff_rs::events::{
@@ -9,7 +10,7 @@ use hotstuff_rs::networking::network::Network;
 use hotstuff_rs::replica::{Replica, ReplicaSpec};
 use hotstuff_rs::types::data_types::{BlockHeight, CryptoHash, Power};
 use hotstuff_rs::types::update_sets::AppStateUpdates;
-use hotstuff_rs::types::validator_set::{ValidatorSet, ValidatorSetState, VerifyingKey};
+use hotstuff_rs::types::validator_set::{ValidatorSet, ValidatorSetState};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -128,7 +129,7 @@ fn check_epoch_length_matches_genesis<K: KVStore>(
 pub fn init_genesis_with_chain_id<K: KVStore>(
     kv_store: K,
     chain_id: u64,
-    validators: &[(VerifyingKey, u64)],
+    validators: &[(PqPublicKey, u64)],
     initial_accounts: &[(&str, u64)],
 ) {
     init_genesis_with_params(
@@ -148,7 +149,7 @@ pub const UNSALTED_GENESIS: [u8; 32] = [0; 32];
 pub fn network_id_for(
     chain_id: u64,
     salt: &[u8; 32],
-    validators: &[(VerifyingKey, u64)],
+    validators: &[(PqPublicKey, u64)],
     initial_accounts: &[(&str, u64)],
     params: &ProtocolParams,
 ) -> NetworkId {
@@ -165,7 +166,7 @@ pub fn network_id_for(
 pub fn init_genesis_with_params<K: KVStore>(
     kv_store: K,
     chain_id: u64,
-    validators: &[(VerifyingKey, u64)],
+    validators: &[(PqPublicKey, u64)],
     initial_accounts: &[(&str, u64)],
     params: &ProtocolParams,
 ) {
@@ -185,7 +186,7 @@ pub fn init_genesis_salted<K: KVStore>(
     mut kv_store: K,
     chain_id: u64,
     salt: &[u8; 32],
-    validators: &[(VerifyingKey, u64)],
+    validators: &[(PqPublicKey, u64)],
     initial_accounts: &[(&str, u64)],
     params: &ProtocolParams,
 ) {
@@ -224,7 +225,7 @@ pub fn init_genesis_salted<K: KVStore>(
 /// Initialize genesis block tree storage with default devnet chain ID (1337).
 pub fn init_genesis<K: KVStore>(
     kv_store: K,
-    validators: &[(VerifyingKey, u64)],
+    validators: &[(PqPublicKey, u64)],
     initial_accounts: &[(&str, u64)],
 ) {
     init_genesis_with_chain_id(kv_store, 1337, validators, initial_accounts);
@@ -234,7 +235,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
     /// Initialize genesis block tree storage with the given validators and initial accounts.
     pub fn init_genesis(
         kv_store: K,
-        validators: &[(VerifyingKey, u64)],
+        validators: &[(PqPublicKey, u64)],
         initial_accounts: &[(&str, u64)],
     ) {
         init_genesis(kv_store, validators, initial_accounts);

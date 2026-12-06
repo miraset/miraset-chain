@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::core::NetworkId;
+use crate::crypto::PqSigningKey;
 use crate::network::TcpNetwork;
 use borsh::BorshSerialize;
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::block_sync::messages::{BlockSyncMessage, BlockSyncRequest, BlockSyncResponse};
 use hotstuff_rs::hotstuff::types::PhaseCertificate;
 use hotstuff_rs::networking::network::Network;
@@ -26,12 +26,19 @@ const SOCKET_SLACK_FRAMES: usize = 32;
 const FLOOD_FRAMES: usize = 300;
 const WAIT: Duration = Duration::from_secs(10);
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+fn key(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
 fn identity(seed: u8) -> Arc<TransportIdentity> {
-    TransportIdentity::for_key(key(seed), CHAIN, NETWORK).unwrap()
+    let keys = [RECEIVER, PEER, OUTSIDER]
+        .iter()
+        .map(|s| {
+            let public = key(*s).public_key().clone();
+            (public.validator_id(), public)
+        })
+        .collect();
+    TransportIdentity::for_key(key(seed), CHAIN, NETWORK, keys).unwrap()
 }
 
 fn free_addr() -> SocketAddr {
@@ -44,7 +51,7 @@ fn free_addr() -> SocketAddr {
 fn address_book(seeds: &[u8]) -> HashMap<VerifyingKey, String> {
     seeds
         .iter()
-        .map(|s| (key(*s).verifying_key(), free_addr().to_string()))
+        .map(|s| (key(*s).public_key().validator_id(), free_addr().to_string()))
         .collect()
 }
 
@@ -52,8 +59,11 @@ fn address_book(seeds: &[u8]) -> HashMap<VerifyingKey, String> {
 fn receiver() -> (TcpNetwork, crate::network::NetworkRuntime, SocketAddr) {
     let addr = free_addr();
     let peers = HashMap::from([
-        (key(RECEIVER).verifying_key(), addr.to_string()),
-        (key(PEER).verifying_key(), free_addr().to_string()),
+        (key(RECEIVER).public_key().validator_id(), addr.to_string()),
+        (
+            key(PEER).public_key().validator_id(),
+            free_addr().to_string(),
+        ),
     ]);
     let (net, runtime) = TcpNetwork::bind_with_hosts(identity(RECEIVER), addr, peers).unwrap();
     thread::sleep(Duration::from_millis(100));
@@ -72,7 +82,7 @@ fn dial_lane(seed: u8, addr: SocketAddr, lane: u8) -> io::Result<(TcpStream, Ses
     let session = identity(seed).initiate(
         &mut stream,
         &peers,
-        &key(RECEIVER).verifying_key(),
+        &key(RECEIVER).public_key().validator_id(),
         Instant::now() + Duration::from_secs(2),
         lane,
     )?;
@@ -126,7 +136,7 @@ fn receive_marker(net: &mut TcpNetwork, height: u64) -> usize {
             {
                 assert_eq!(
                     origin,
-                    key(PEER).verifying_key(),
+                    key(PEER).public_key().validator_id(),
                     "origin is the proven key"
                 );
                 return others;
@@ -187,7 +197,7 @@ fn test_non_validator_is_refused_in_the_handshake() {
         .initiate(
             &mut stream,
             &peers,
-            &key(RECEIVER).verifying_key(),
+            &key(RECEIVER).public_key().validator_id(),
             Instant::now() + Duration::from_secs(2),
             0,
         )
@@ -320,7 +330,7 @@ fn test_sustained_flood_from_one_host_does_not_lock_out_another() {
         .initiate(
             &mut stream,
             &peers,
-            &key(RECEIVER).verifying_key(),
+            &key(RECEIVER).public_key().validator_id(),
             Instant::now() + Duration::from_secs(2),
             0,
         )

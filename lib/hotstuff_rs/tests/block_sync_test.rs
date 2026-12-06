@@ -1,9 +1,7 @@
 use std::{thread, time::Duration};
 
-use rand_core::OsRng;
-
 use hotstuff_rs::types::{
-    crypto_primitives::SigningKey, data_types::Power, update_sets::ValidatorSetUpdates,
+    data_types::Power, hybrid_signature::PqSigningKey, update_sets::ValidatorSetUpdates,
 };
 
 mod common;
@@ -24,11 +22,10 @@ fn block_sync_test() {
     // 1. Initialize test components.
 
     // 1.1. Generate signing keys for 4 replicas.
-    let mut csprg = OsRng {};
-    let mut keypairs: Vec<SigningKey> = (0..4).map(|_| SigningKey::generate(&mut csprg)).collect();
+    let mut keypairs: Vec<PqSigningKey> = (0..4).map(|_| PqSigningKey::generate()).collect();
 
     // 1.2. Create a mock network connecting the 4 replicas.
-    let mut network_stubs = mock_network(keypairs.iter().map(|kp| kp.verifying_key()));
+    let mut network_stubs = mock_network(keypairs.iter().map(|kp| kp.public_key().validator_id()));
 
     // 1.3. Split off the last keypair and network stub (these will be used to create the lagging replica later
     // on in the test).
@@ -41,9 +38,9 @@ fn block_sync_test() {
     // 1.4. Initialize the validator set of the cluster to contain 4 replicas.
     let init_vs_updates = {
         let mut vs_updates = ValidatorSetUpdates::new();
-        vs_updates.insert(keypairs[0].verifying_key(), Power::new(1));
-        vs_updates.insert(keypairs[1].verifying_key(), Power::new(1));
-        vs_updates.insert(keypairs[2].verifying_key(), Power::new(1));
+        vs_updates.insert(keypairs[0].public_key().clone(), Power::new(1));
+        vs_updates.insert(keypairs[1].public_key().clone(), Power::new(1));
+        vs_updates.insert(keypairs[2].public_key().clone(), Power::new(1));
         vs_updates
     };
 

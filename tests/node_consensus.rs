@@ -1,4 +1,3 @@
-use ed25519_dalek::SigningKey;
 use miraset_chain::crypto::PqSigningKey;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,8 +45,8 @@ fn start_single(
     pocc: &mut Pocc,
     extra: &[(&str, u64)],
 ) -> MirasetNode<MemKVStore, ChannelNetwork> {
-    let keypair = SigningKey::from_bytes(&[seed; 32]);
-    let vk = keypair.verifying_key();
+    let keypair = PqSigningKey::from_seed(&[seed; 32]);
+    let vk = keypair.public_key().validator_id();
     let kv_store = MemKVStore::new();
     let parties = pocc.genesis_accounts();
     let mut accounts: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
@@ -55,7 +54,7 @@ fn start_single(
     init_genesis_with_params(
         kv_store.clone(),
         TEST_CHAIN_ID,
-        &[(vk, 100)],
+        &[(keypair.public_key().clone(), 100)],
         &accounts,
         &pocc.params(),
     );
@@ -152,12 +151,12 @@ fn test_single_node_genesis_and_query() {
 fn test_three_validator_cluster_consensus() {
     let mut pocc = Pocc::new("cluster_worker", 203);
     let hub = ChannelNetworkHub::new();
-    let keypairs: Vec<SigningKey> = (1..=3)
-        .map(|i| SigningKey::from_bytes(&[i as u8; 32]))
+    let keypairs: Vec<PqSigningKey> = (1..=3)
+        .map(|i| PqSigningKey::from_seed(&[i as u8; 32]))
         .collect();
     let validators: Vec<_> = keypairs
         .iter()
-        .map(|kp| (kp.verifying_key(), 100))
+        .map(|kp| (kp.public_key().clone(), 100))
         .collect();
 
     let alice_key = PqSigningKey::from_seed(&[4u8; 32]);
@@ -177,7 +176,7 @@ fn test_three_validator_cluster_consensus() {
                 &accounts,
                 &pocc.params(),
             );
-            let net = ChannelNetwork::new(kp.verifying_key(), hub.clone());
+            let net = ChannelNetwork::new(kp.public_key().validator_id(), hub.clone());
             MirasetNode::start(NodeConfig::devnet(kp), kv, net, Mempool::new())
         })
         .collect();
@@ -421,11 +420,18 @@ fn test_four_validator_fault_bound_and_partition_healing() {
     // guarantee 6 consecutive honest leader slots regardless of VerifyingKey sort order.
     let hub = ChannelNetworkHub::new();
 
-    let keypairs: Vec<SigningKey> = (21..=24)
-        .map(|i| SigningKey::from_bytes(&[i as u8; 32]))
+    let keypairs: Vec<PqSigningKey> = (21..=24)
+        .map(|i| PqSigningKey::from_seed(&[i as u8; 32]))
         .collect();
-    let vks: Vec<_> = keypairs.iter().map(|kp| kp.verifying_key()).collect();
-    let validators = vec![(vks[0], 3), (vks[1], 3), (vks[2], 3), (vks[3], 1)];
+    let vks: Vec<_> = keypairs
+        .iter()
+        .map(|kp| kp.public_key().validator_id())
+        .collect();
+    let validators: Vec<_> = keypairs
+        .iter()
+        .zip([3, 3, 3, 1])
+        .map(|(kp, power)| (kp.public_key().clone(), power))
+        .collect();
 
     let alice_key = PqSigningKey::from_seed(&[25u8; 32]);
     let alice_addr = alice_key.address();
@@ -436,7 +442,7 @@ fn test_four_validator_fault_bound_and_partition_healing() {
 
     let mut nodes = Vec::new();
     for kp in keypairs {
-        let vk = kp.verifying_key();
+        let vk = kp.public_key().validator_id();
         let kv = MemKVStore::new();
         init_genesis(kv.clone(), &validators, &initial_accounts);
         let net = ChannelNetwork::new(vk, hub.clone());

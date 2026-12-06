@@ -239,9 +239,11 @@ impl<N: Network> Pacemaker<N> {
 
         // 2. Check whether the `TimeoutVote` is cryptographically correct and the current view is an Epoch-Change
         //    View.
-        if timeout_vote.is_correct(origin)
-            && is_epoch_change_view(&timeout_vote.view, self.config.epoch_length)
-        {
+        // MIRASET PATCH #24: verify against the sender's hybrid key in the validator set.
+        let correct = validator_set_state
+            .validator_key(origin)
+            .is_some_and(|key| timeout_vote.is_correct(key));
+        if correct && is_epoch_change_view(&timeout_vote.view, self.config.epoch_length) {
             let fallback_tc = match &timeout_vote.highest_tc {
                 Some(tc) if tc.is_correct(block_tree)? => Some(tc.clone()),
                 _ => None,
@@ -753,24 +755,19 @@ fn epoch(view: ViewNumber, epoch_length: EpochLength) -> u64 {
 /// Tests if the number of times each validator is selected as a leader is proportional to its power.
 #[test]
 fn select_leader_fairness_test() {
+    use crate::types::hybrid_signature::{PqPublicKey, PqSigningKey};
     use crate::types::{data_types::Power, update_sets::ValidatorSetUpdates};
-    use ed25519_dalek::{SigningKey, VerifyingKey};
-    use rand_core::OsRng;
 
-    let mut csprg = OsRng {};
     let n = 20;
-    let keypairs: Vec<SigningKey> = (0..n).map(|_| SigningKey::generate(&mut csprg)).collect();
-    let public_keys: Vec<VerifyingKey> = keypairs
-        .iter()
-        .map(|keypair| keypair.verifying_key())
+    let public_keys: Vec<PqPublicKey> = (0..n)
+        .map(|_| PqSigningKey::generate().public_key().clone())
         .collect();
 
     let mut validator_set = ValidatorSet::new();
     let mut validator_set_updates = ValidatorSetUpdates::new();
-    public_keys
-        .iter()
-        .zip(0..n)
-        .for_each(|(validator, power)| validator_set_updates.insert(*validator, Power::new(power)));
+    public_keys.iter().zip(0..n).for_each(|(validator, power)| {
+        validator_set_updates.insert(validator.clone(), Power::new(power))
+    });
     validator_set.apply_updates(&validator_set_updates);
 
     let total_power = validator_set.total_power().int() as u64;

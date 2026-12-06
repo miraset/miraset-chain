@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use borsh::BorshDeserialize;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use crate::crypto::{PqPublicKey, PqSignature};
+use hotstuff_rs::types::crypto_primitives::verify_validator_signature;
 use hotstuff_rs::types::data_types::SignatureBytes;
 use hotstuff_rs::types::signer::{SignError, SignRequest, ValidatorSigner};
 use hyper_util::rt::TokioIo;
@@ -31,15 +31,13 @@ use super::proto::validator_signer_client::ValidatorSignerClient;
 /// Deadline for one signing round trip (local socket; views are ~1s).
 pub const SIGN_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const SIGNATURE_BYTES: usize = 64;
-const PUBLIC_KEY_BYTES: usize = 32;
 
 /// What the node expects of the signer it connects to.
 #[derive(Clone, Debug)]
 pub struct RemoteSignerExpectation {
     pub chain_id: u64,
-    /// When set, the signer must serve exactly this validator key.
-    pub validator: Option<[u8; PUBLIC_KEY_BYTES]>,
+    /// When set, the signer must serve exactly this hybrid validator key.
+    pub validator: Option<PqPublicKey>,
 }
 
 struct Connection {
@@ -61,7 +59,7 @@ impl Drop for Connection {
 
 pub struct RemoteSigner {
     socket: PathBuf,
-    public_key: VerifyingKey,
+    public_key: PqPublicKey,
     connection: Mutex<Connection>,
 }
 
@@ -128,51 +126,47 @@ impl RemoteSigner {
 fn check_identity(
     identity: &proto::GetPublicKeyResponse,
     expect: &RemoteSignerExpectation,
-) -> Result<VerifyingKey, String> {
+) -> Result<PqPublicKey, String> {
     if identity.chain_id != expect.chain_id {
         return Err(format!(
             "signer is bound to chain {}, node runs chain {}",
             identity.chain_id, expect.chain_id
         ));
     }
-    let bytes: [u8; PUBLIC_KEY_BYTES] = identity
-        .public_key
-        .as_slice()
-        .try_into()
-        .map_err(|_| "signer returned a malformed public key".to_string())?;
-    if let Some(pinned) = expect.validator
-        && pinned != bytes
+    let key = PqPublicKey::from_bytes(&identity.public_key)
+        .map_err(|e| format!("signer returned an invalid public key: {e}"))?;
+    if let Some(pinned) = &expect.validator
+        && *pinned != key
     {
         return Err(format!(
             "signer serves validator {}, expected {}",
-            hex::encode(bytes),
-            hex::encode(pinned)
+            hex::encode(key.validator_id().to_bytes()),
+            hex::encode(pinned.validator_id().to_bytes())
         ));
     }
-    VerifyingKey::from_bytes(&bytes).map_err(|_| "signer returned an invalid public key".into())
+    Ok(key)
 }
 
 /// Accept a returned signature only if it verifies for `request` under `public_key`.
 pub fn verified_signature(
-    public_key: &VerifyingKey,
+    public_key: &PqPublicKey,
     request: &SignRequest,
     raw: &[u8],
 ) -> Result<SignatureBytes, SignError> {
-    let bytes: [u8; SIGNATURE_BYTES] = raw
-        .try_into()
+    let signature = PqSignature::from_bytes(raw)
+        .map(SignatureBytes::new)
         .map_err(|_| SignError::Failed("signer returned a malformed signature".into()))?;
-    public_key
-        .verify(&request.signing_bytes(), &Signature::from_bytes(&bytes))
-        .map_err(|_| {
-            SignError::Failed("signer returned a signature that does not verify".into())
-        })?;
-    SignatureBytes::try_from_slice(&bytes)
-        .map_err(|_| SignError::Failed("cannot decode signature".into()))
+    if !verify_validator_signature(public_key, &request.signing_bytes(), &signature) {
+        return Err(SignError::Failed(
+            "signer returned a signature that does not verify".into(),
+        ));
+    }
+    Ok(signature)
 }
 
 impl ValidatorSigner for RemoteSigner {
-    fn public_key(&self) -> VerifyingKey {
-        self.public_key
+    fn public_key(&self) -> PqPublicKey {
+        self.public_key.clone()
     }
 
     fn sign(&self, request: &SignRequest) -> Result<SignatureBytes, SignError> {
@@ -191,19 +185,20 @@ impl ValidatorSigner for RemoteSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use crate::crypto::PqSigningKey;
+    use hotstuff_rs::types::crypto_primitives::validator_signing_message;
     use hotstuff_rs::types::data_types::{ChainID, ViewNumber};
 
-    fn identity(chain_id: u64, key: &SigningKey) -> proto::GetPublicKeyResponse {
+    fn identity(chain_id: u64, key: &PqSigningKey) -> proto::GetPublicKeyResponse {
         proto::GetPublicKeyResponse {
-            public_key: key.verifying_key().to_bytes().to_vec(),
+            public_key: key.public_key().as_bytes().to_vec(),
             chain_id,
         }
     }
 
     #[test]
     fn test_identity_checks_chain_pin_and_key_shape() {
-        let key = SigningKey::from_bytes(&[5u8; 32]);
+        let key = PqSigningKey::from_seed(&[5u8; 32]);
         let expect = RemoteSignerExpectation {
             chain_id: 7,
             validator: None,
@@ -213,7 +208,7 @@ mod tests {
 
         let pinned = RemoteSignerExpectation {
             chain_id: 7,
-            validator: Some([9u8; 32]),
+            validator: Some(PqSigningKey::from_seed(&[9u8; 32]).public_key().clone()),
         };
         assert!(check_identity(&identity(7, &key), &pinned).is_err());
 
@@ -226,19 +221,23 @@ mod tests {
 
     #[test]
     fn test_only_signatures_that_verify_are_accepted() {
-        let key = SigningKey::from_bytes(&[5u8; 32]);
-        let other = SigningKey::from_bytes(&[6u8; 32]);
+        let key = PqSigningKey::from_seed(&[5u8; 32]);
+        let other = PqSigningKey::from_seed(&[6u8; 32]);
         let request = SignRequest::TimeoutVote {
             chain_id: ChainID::new(7),
             view: ViewNumber::new(3),
         };
-        let good = key.sign(&request.signing_bytes()).to_bytes();
-        let wrong_key = other.sign(&request.signing_bytes()).to_bytes();
+        let message = validator_signing_message(&request.signing_bytes());
+        let good = key.sign(&message).as_bytes().to_vec();
+        let wrong_key = other.sign(&message).as_bytes().to_vec();
+        // Signed without the validator domain: must not verify as a validator signature.
+        let undomained = key.sign(&request.signing_bytes()).as_bytes().to_vec();
+        let short = &good[..good.len() - 1];
 
-        assert!(verified_signature(&key.verifying_key(), &request, &good).is_ok());
-        for bad in [&wrong_key[..], &good[..63], &[0u8; 64][..]] {
+        assert!(verified_signature(key.public_key(), &request, &good).is_ok());
+        for bad in [&wrong_key[..], &undomained[..], short, &[0u8; 64][..]] {
             assert!(matches!(
-                verified_signature(&key.verifying_key(), &request, bad),
+                verified_signature(key.public_key(), &request, bad),
                 Err(SignError::Failed(_))
             ));
         }

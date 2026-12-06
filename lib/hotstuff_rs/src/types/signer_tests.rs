@@ -1,16 +1,16 @@
-//! MIRASET PATCH #9 tests: signing bytes and signatures are identical to upstream.
+//! MIRASET PATCH #9 tests: signing bytes are identical to upstream. MIRASET PATCH #24: the
+//! signatures are hybrid, over the validator domain and those bytes.
 
 use super::*;
 use crate::hotstuff::messages::PhaseVote;
 use crate::pacemaker::messages::PacemakerMessage;
-use crate::types::crypto_primitives::Keypair;
-use ed25519_dalek::Verifier;
+use crate::types::crypto_primitives::{verify_validator_signature, Keypair};
 use std::sync::Arc;
 
 const CHAIN: ChainID = ChainID::new(1337);
 
-fn key() -> SigningKey {
-    SigningKey::from_bytes(&[3u8; 32])
+fn key() -> PqSigningKey {
+    PqSigningKey::from_seed(&[3u8; 32])
 }
 
 fn requests() -> Vec<(SignRequest, Vec<u8>)> {
@@ -41,9 +41,33 @@ fn requests() -> Vec<(SignRequest, Vec<u8>)> {
                 chain_id: CHAIN,
                 highest_committed_block_height: height,
             },
-            (CHAIN, height).try_to_vec().unwrap(),
+            [
+                ADVERTISE_BLOCK_DOMAIN,
+                &(CHAIN, height).try_to_vec().unwrap(),
+            ]
+            .concat(),
         ),
     ]
+}
+
+/// A block advertisement never signs the bytes of a timeout vote with the same numbers.
+#[test]
+fn test_advertisement_and_timeout_vote_bytes_differ() {
+    let advertise = SignRequest::AdvertiseBlock {
+        chain_id: CHAIN,
+        highest_committed_block_height: BlockHeight::new(42),
+    };
+    let timeout = SignRequest::TimeoutVote {
+        chain_id: CHAIN,
+        view: ViewNumber::new(42),
+    };
+    let advertised = LocalKeySigner::new(key()).sign(&advertise).unwrap();
+    assert_ne!(advertise.signing_bytes(), timeout.signing_bytes());
+    assert!(!verify_validator_signature(
+        key().public_key(),
+        &timeout.signing_bytes(),
+        &advertised
+    ));
 }
 
 #[test]
@@ -54,22 +78,28 @@ fn test_signing_bytes_match_upstream_encodings() {
 }
 
 #[test]
-fn test_local_signer_signatures_equal_upstream_raw_signatures() {
+fn test_local_signer_signs_upstream_bytes_under_the_validator_domain() {
     let signer = LocalKeySigner::new(key());
     for (request, upstream) in requests() {
         let ours = signer.sign(&request).unwrap();
-        let theirs = key().sign(&upstream).to_bytes();
-        assert_eq!(ours.bytes(), theirs);
-        let signature = ed25519_dalek::Signature::from_bytes(&ours.bytes());
-        assert!(signer.public_key().verify(&upstream, &signature).is_ok());
+        assert!(verify_validator_signature(
+            &signer.public_key(),
+            &upstream,
+            &ours
+        ));
+        // Not valid as a signature over the bare bytes (an account-style message).
+        assert!(signer
+            .public_key()
+            .verify(&upstream, ours.signature())
+            .is_err());
     }
 }
 
 struct Refusing;
 
 impl ValidatorSigner for Refusing {
-    fn public_key(&self) -> VerifyingKey {
-        key().verifying_key()
+    fn public_key(&self) -> PqPublicKey {
+        key().public_key().clone()
     }
     fn sign(&self, _: &SignRequest) -> Result<SignatureBytes, SignError> {
         Err(SignError::Refused("test".into()))
@@ -106,7 +136,6 @@ fn test_phase_vote_built_through_signer_verifies() {
         ViewNumber::new(3),
     )
     .unwrap();
-    let signature = ed25519_dalek::Signature::from_bytes(&vote.signature.bytes());
     let bytes = (
         CHAIN,
         ViewNumber::new(5),
@@ -115,10 +144,15 @@ fn test_phase_vote_built_through_signer_verifies() {
     )
         .try_to_vec()
         .unwrap();
-    assert!(key().verifying_key().verify(&bytes, &signature).is_ok());
+    assert!(verify_validator_signature(
+        key().public_key(),
+        &bytes,
+        &vote.signature
+    ));
 }
 
-/// MIRASET PATCH #11: the lock context is not signed, so votes stay byte-identical to upstream.
+/// MIRASET PATCH #11: the lock context is not signed. (Hedged ML-DSA: two signatures of one
+/// request differ, so compare signing bytes and check each signature.)
 #[test]
 fn test_phase_vote_lock_context_is_not_signed() {
     let request = |justify_view, locked_view| SignRequest::PhaseVote {
@@ -131,10 +165,12 @@ fn test_phase_vote_lock_context_is_not_signed() {
     };
     assert_eq!(request(8, 7).signing_bytes(), request(0, 0).signing_bytes());
     let signer = LocalKeySigner::new(key());
-    assert_eq!(
-        signer.sign(&request(8, 7)).unwrap().bytes(),
-        signer.sign(&request(1, 0)).unwrap().bytes()
-    );
+    let signature = signer.sign(&request(8, 7)).unwrap();
+    assert!(verify_validator_signature(
+        &signer.public_key(),
+        &request(1, 0).signing_bytes(),
+        &signature
+    ));
 }
 
 /// TODO 8.4.1: the transport attestation has a fixed golden encoding, and its length differs from

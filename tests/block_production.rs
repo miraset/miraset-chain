@@ -2,7 +2,6 @@
 //! b, PRD R04): each candidate is kept if it applies on top of those kept before it, and a full
 //! mempool no longer makes a leader miss its views.
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::{NetworkId, Transaction};
 use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::{InsertError, Mempool};
@@ -30,8 +29,8 @@ const FULL_BLOCK_TXS: u64 = 100;
 /// well under a second of work per block.
 const FULL_MEMPOOL_DEADLINE: Duration = Duration::from_secs(20);
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+fn key(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
 fn address(key: &PqSigningKey) -> String {
@@ -66,7 +65,7 @@ fn network(accounts: &[(&str, u64)]) -> NetworkId {
     network_id_for(
         TEST_CHAIN_ID,
         &UNSALTED_GENESIS,
-        &[(key(40).verifying_key(), 1)],
+        &[(key(40).public_key().clone(), 1)],
         &genesis_accounts(&parties, accounts),
         &pocc.params(),
     )
@@ -82,12 +81,18 @@ fn pocc_for(accounts: &[(&str, u64)]) -> Pocc {
 
 fn start(accounts: &[(&str, u64)], mempool: Mempool) -> MirasetNode<MemKVStore, ChannelNetwork> {
     let validator = key(40);
-    let vk = validator.verifying_key();
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
     let all = genesis_accounts(&parties, accounts);
-    init_genesis_with_params(kv.clone(), TEST_CHAIN_ID, &[(vk, 1)], &all, &pocc.params());
+    init_genesis_with_params(
+        kv.clone(),
+        TEST_CHAIN_ID,
+        &[(validator.public_key().clone(), 1)],
+        &all,
+        &pocc.params(),
+    );
     let config = NodeConfig {
         max_view_time: VIEW_TIME,
         ..NodeConfig::devnet(validator)

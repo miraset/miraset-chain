@@ -620,8 +620,14 @@ impl<N: Network> HotStuff<N> {
         })
         .publish(&self.event_publisher);
 
-        // 1. Collect the vote if correct.
-        if phase_vote.is_correct(signer) {
+        // 1. Collect the vote if correct. MIRASET PATCH #24: verified against the sender's hybrid
+        //    key in the validator set; a sender in neither set has no key, and its vote is dropped
+        //    (upstream's collectors dropped it later).
+        let correct = block_tree
+            .validator_set_state()?
+            .validator_key(signer)
+            .is_some_and(|key| phase_vote.is_correct(key));
+        if correct {
             if let Some(new_pc) = self.phase_vote_collectors.collect(signer, phase_vote) {
                 Event::CollectPC(CollectPCEvent {
                     timestamp: SystemTime::now(),

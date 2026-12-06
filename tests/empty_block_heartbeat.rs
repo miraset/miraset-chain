@@ -2,7 +2,6 @@
 //! by about one empty block per `empty_block_interval`, and a transaction submitted to an idle
 //! chain still commits without waiting for the heartbeat.
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::Transaction;
 use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
@@ -27,8 +26,8 @@ const IDLE_TX_DEADLINE: Duration = Duration::from_millis(700);
 /// second of margin, below the extra heartbeat waits review H1 would add.
 const CRASHED_TX_DEADLINE: Duration = Duration::from_millis(5_000);
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+fn key(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
 fn address(key: &PqSigningKey) -> String {
@@ -42,13 +41,19 @@ fn account(seed: u8) -> PqSigningKey {
 
 fn start(interval: Duration, accounts: &[(&str, u64)]) -> MirasetNode<MemKVStore, ChannelNetwork> {
     let validator = key(60);
-    let vk = validator.verifying_key();
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
     let mut all: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     all.extend_from_slice(accounts);
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &all, &pocc.params());
+    init_genesis_with_params(
+        kv.clone(),
+        1337,
+        &[(validator.public_key().clone(), 1)],
+        &all,
+        &pocc.params(),
+    );
     let config = NodeConfig {
         max_view_time: VIEW_TIME,
         empty_block_interval: interval,
@@ -135,8 +140,8 @@ fn test_transfers_commit_promptly_with_a_crashed_validator() {
     const TRANSFERS: u64 = 5;
     let senders: Vec<PqSigningKey> = (0..TRANSFERS as u8).map(|i| account(80 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
-    let keys: Vec<SigningKey> = (0..VALIDATORS).map(|i| key(70 + i)).collect();
-    let validators: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 1)).collect();
+    let keys: Vec<PqSigningKey> = (0..VALIDATORS).map(|i| key(70 + i)).collect();
+    let validators: Vec<_> = keys.iter().map(|k| (k.public_key().clone(), 1)).collect();
     let hub = ChannelNetworkHub::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
@@ -152,7 +157,7 @@ fn test_transfers_commit_promptly_with_a_crashed_validator() {
                 max_view_time: VIEW_TIME,
                 ..NodeConfig::devnet(k.clone())
             };
-            let network = ChannelNetwork::new(k.verifying_key(), hub.clone());
+            let network = ChannelNetwork::new(k.public_key().validator_id(), hub.clone());
             MirasetNode::start(config, kv, network, Mempool::new())
         })
         .collect();
@@ -190,13 +195,19 @@ fn test_min_block_interval_limits_blocks_even_with_work() {
     let senders: Vec<PqSigningKey> = (0..SENDERS).map(|i| account(100 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let validator = key(60);
-    let vk = validator.verifying_key();
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
     let mut accounts: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     accounts.extend(addrs.iter().map(|a| (a.as_str(), 1_000)));
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &accounts, &pocc.params());
+    init_genesis_with_params(
+        kv.clone(),
+        1337,
+        &[(validator.public_key().clone(), 1)],
+        &accounts,
+        &pocc.params(),
+    );
     let config = NodeConfig {
         max_view_time: VIEW_TIME,
         min_block_interval: LIMIT,

@@ -1,11 +1,10 @@
 //! A validator signer *failure* (not a refusal) halts the node visibly (key custody D1, vendored
 //! patch #9). Own test binary: the consensus panic hook is process-wide.
 
-use ed25519_dalek::SigningKey;
-use hotstuff_rs::types::crypto_primitives::VerifyingKey;
 use hotstuff_rs::types::data_types::SignatureBytes;
 use hotstuff_rs::types::signer::{LocalKeySigner, SignError, SignRequest, ValidatorSigner};
 use miraset_chain::consensus::SafetyHalt;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
@@ -19,7 +18,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 struct FailingSigner(LocalKeySigner);
 
 impl ValidatorSigner for FailingSigner {
-    fn public_key(&self) -> VerifyingKey {
+    fn public_key(&self) -> miraset_chain::crypto::PqPublicKey {
         self.0.public_key()
     }
 
@@ -33,10 +32,14 @@ impl ValidatorSigner for FailingSigner {
 
 #[test]
 fn test_signer_failure_halts_the_node() {
-    let keypair = SigningKey::from_bytes(&[62u8; 32]);
-    let vk = keypair.verifying_key();
+    let keypair = PqSigningKey::from_seed(&[62u8; 32]);
+    let vk = keypair.public_key().validator_id();
     let store = MemKVStore::new();
-    init_genesis(store.clone(), &[(vk, 100)], &[("alice", 1_000)]);
+    init_genesis(
+        store.clone(),
+        &[(keypair.public_key().clone(), 100)],
+        &[("alice", 1_000)],
+    );
 
     let halt = SafetyHalt::new();
     halt.install_consensus_panic_hook();

@@ -132,7 +132,10 @@ fn test_e2e_validator_rejects_a_signer_for_another_key() {
     let signer = v.start_signer(&["--init-signing-guard"]);
     wait_for_socket(&v, &signer);
     let socket = v.signer_socket();
-    let wrong = "11".repeat(32);
+    // A well-formed hybrid key that is not the signer's.
+    let wrong = miraset_chain::crypto::PqSigningKey::from_seed(&[0x11; 32])
+        .public_key()
+        .to_hex();
     let mut node = v.start_remote(&socket, &["--validator-pubkey", &wrong]);
     let status = node
         .wait_exit(STARTUP_TIMEOUT)

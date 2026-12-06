@@ -1,10 +1,8 @@
 use std::{thread, time::Duration};
 
-use rand_core::OsRng;
-
 use hotstuff_rs::types::{
-    crypto_primitives::SigningKey,
     data_types::{Power, ViewNumber},
+    hybrid_signature::PqSigningKey,
     update_sets::ValidatorSetUpdates,
 };
 
@@ -27,9 +25,8 @@ fn pacemaker_initial_view_sync_test() {
     // 1. Initialize test components.
 
     // 1.1. Create signing keys for 2 replicas.
-    let mut csprg = OsRng {};
-    let keypair_1 = SigningKey::generate(&mut csprg);
-    let keypair_2 = SigningKey::generate(&mut csprg);
+    let keypair_1 = PqSigningKey::generate();
+    let keypair_2 = PqSigningKey::generate();
 
     // 1.2. Initialize the app state of the number app to the number 0.
     let init_as = NumberApp::initial_app_state();
@@ -37,16 +34,21 @@ fn pacemaker_initial_view_sync_test() {
     // 1.3. Initialize the validator set
     let init_vs_updates = {
         let mut vs_updates = ValidatorSetUpdates::new();
-        vs_updates.insert(keypair_1.verifying_key(), Power::new(1));
-        vs_updates.insert(keypair_2.verifying_key(), Power::new(1));
+        vs_updates.insert(keypair_1.public_key().clone(), Power::new(1));
+        vs_updates.insert(keypair_2.public_key().clone(), Power::new(1));
         vs_updates
     };
 
     // 1.4. Create a test network connecting the two replicas. We store each network stub in separate
     // variables so that we can start the replicas separately later on.
     let (network_stub_1, network_stub_2) = {
-        let mut network_stubs =
-            mock_network([keypair_1.verifying_key(), keypair_2.verifying_key()].into_iter());
+        let mut network_stubs = mock_network(
+            [
+                keypair_1.public_key().validator_id(),
+                keypair_2.public_key().validator_id(),
+            ]
+            .into_iter(),
+        );
         (network_stubs.remove(0), network_stubs.remove(0))
     };
 

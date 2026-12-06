@@ -16,7 +16,6 @@
 //! In-process restarts drop the replica (threads joined). Killing a real process is covered by
 //! the end-to-end tests in `tests/e2e_validator.rs`.
 
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::hotstuff::messages::HotStuffMessage;
 use hotstuff_rs::hotstuff::types::Phase;
 use hotstuff_rs::networking::messages::{Message, ProgressMessage};
@@ -29,9 +28,9 @@ use miraset_chain::consensus::{
 };
 use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
-use miraset_chain::crypto::PqSigningKey;
+use miraset_chain::crypto::{PqPublicKey, PqSigningKey};
 use miraset_chain::mempool::Mempool;
-use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
+use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity, validator_key_map};
 use miraset_chain::node::{MirasetNode, NodeConfig, genesis_state_commitment, init_genesis};
 use miraset_chain::storage::RedbKVStore;
 use std::collections::{HashMap, HashSet};
@@ -117,11 +116,11 @@ struct RunningNode {
 }
 
 struct Cluster {
-    keys: Vec<SigningKey>,
+    keys: Vec<PqSigningKey>,
     addrs: Vec<SocketAddr>,
     db_paths: Vec<PathBuf>,
     guard_paths: Vec<PathBuf>,
-    validator_set: Vec<(VerifyingKey, u64)>,
+    validator_set: Vec<(PqPublicKey, u64)>,
     accounts: Vec<(String, u64)>,
     nodes: Vec<Option<RunningNode>>,
     halts: Vec<SafetyHalt>,
@@ -160,10 +159,10 @@ fn retry_open<T, E: std::fmt::Display>(what: &Path, mut open: impl FnMut() -> Re
 impl Cluster {
     fn new(alice_addr: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        let keys: Vec<SigningKey> = (0..VALIDATORS)
-            .map(|i| SigningKey::from_bytes(&[80 + i as u8; 32]))
+        let keys: Vec<PqSigningKey> = (0..VALIDATORS)
+            .map(|i| PqSigningKey::from_seed(&[80 + i as u8; 32]))
             .collect();
-        let validator_set = keys.iter().map(|k| (k.verifying_key(), 100)).collect();
+        let validator_set = keys.iter().map(|k| (k.public_key().clone(), 100)).collect();
         let mut cluster = Self {
             addrs: (0..VALIDATORS).map(|_| free_addr()).collect(),
             db_paths: (0..VALIDATORS)
@@ -201,7 +200,7 @@ impl Cluster {
 
     fn start(&mut self, i: usize) {
         let key = self.keys[i].clone();
-        let vk = key.verifying_key();
+        let vk = key.public_key().validator_id();
         let identity = GuardIdentity {
             chain_id: CHAIN_ID,
             validator: vk.to_bytes(),
@@ -220,7 +219,7 @@ impl Cluster {
             .keys
             .iter()
             .zip(&self.addrs)
-            .map(|(k, a)| (k.verifying_key(), a.to_string()))
+            .map(|(k, a)| (k.public_key().validator_id(), a.to_string()))
             .collect();
         // A just-stopped replica may still be releasing its listener.
         let addr = self.addrs[i];
@@ -228,6 +227,7 @@ impl Cluster {
             self.keys[i].clone(),
             CHAIN_ID,
             NetworkId::from_bytes([0u8; 32]),
+            validator_key_map(self.keys.iter().map(PqSigningKey::public_key)),
         )
         .expect("transport identity");
         let (tcp, runtime) = retry_open(Path::new(&addr.to_string()), || {

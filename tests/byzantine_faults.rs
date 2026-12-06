@@ -20,7 +20,6 @@
 //! review (8.5.2) or a measured benchmark. The scenarios run one at a time (`SERIAL`), so their
 //! timing does not depend on each other's CPU load.
 
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::hotstuff::messages::HotStuffMessage;
 use hotstuff_rs::hotstuff::types::Phase;
 use hotstuff_rs::networking::messages::{Message, ProgressMessage};
@@ -140,7 +139,7 @@ type Node = MirasetNode<MemKVStore, Tap>;
 
 struct Cluster {
     hub: ChannelNetworkHub,
-    keys: Vec<SigningKey>,
+    keys: Vec<PqSigningKey>,
     /// Replica `i < VALIDATORS` runs validator `i`; any further replica is a clone.
     nodes: Vec<Node>,
     log: OutboxLog,
@@ -150,10 +149,10 @@ struct Cluster {
 impl Cluster {
     /// Start one replica per validator plus one clone for each entry of `cloned`.
     fn start(seed: u8, cloned: &[usize], tune: impl Fn(&mut NodeConfig)) -> Self {
-        let keys: Vec<SigningKey> = (0..VALIDATORS as u8)
-            .map(|i| SigningKey::from_bytes(&[seed + i; 32]))
+        let keys: Vec<PqSigningKey> = (0..VALIDATORS as u8)
+            .map(|i| PqSigningKey::from_seed(&[seed + i; 32]))
             .collect();
-        let validators: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 1)).collect();
+        let validators: Vec<_> = keys.iter().map(|k| (k.public_key().clone(), 1)).collect();
         let alice = PqSigningKey::from_seed(&[seed + VALIDATORS as u8; 32]);
         let alice_addr = address(&alice);
         let accounts = [(alice_addr.as_str(), INITIAL_BALANCE)];
@@ -170,9 +169,9 @@ impl Cluster {
                 init_genesis(kv.clone(), &validators, &accounts);
                 let network = Tap {
                     inner: if replica < VALIDATORS {
-                        ChannelNetwork::new(key.verifying_key(), hub.clone())
+                        ChannelNetwork::new(key.public_key().validator_id(), hub.clone())
                     } else {
-                        ChannelNetwork::new_clone(key.verifying_key(), hub.clone())
+                        ChannelNetwork::new_clone(key.public_key().validator_id(), hub.clone())
                     },
                     replica,
                     log: Arc::clone(&log),
@@ -195,7 +194,7 @@ impl Cluster {
     }
 
     fn vk(&self, validator: usize) -> VerifyingKey {
-        self.keys[validator].verifying_key()
+        self.keys[validator].public_key().validator_id()
     }
 
     fn height(&self, replica: usize) -> u64 {
@@ -224,7 +223,7 @@ impl Cluster {
     fn assert_validator_set_unchanged(&self, replicas: &[usize]) {
         let mut genesis = ValidatorSet::new();
         for key in &self.keys {
-            genesis.put(&key.verifying_key(), Power::new(1));
+            genesis.put(&key.public_key().clone(), Power::new(1));
         }
         for &replica in replicas {
             let snapshot = self.nodes[replica].block_tree_camera().snapshot();

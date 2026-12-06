@@ -8,5 +8,5 @@ mod outbound;
 pub mod tcp;
 
 pub use channel::{ChannelNetwork, ChannelNetworkHub};
-pub use noise::{Rejection, TransportIdentity, TransportRejections};
+pub use noise::{Rejection, TransportIdentity, TransportRejections, validator_key_map};
 pub use tcp::{NetworkRuntime, TcpNetwork};

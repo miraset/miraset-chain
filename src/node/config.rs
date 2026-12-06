@@ -1,4 +1,4 @@
-use ed25519_dalek::SigningKey;
+use crate::crypto::PqSigningKey;
 use hotstuff_rs::replica::Configuration;
 use hotstuff_rs::types::data_types::{BufferSize, ChainID, EpochLength};
 use hotstuff_rs::types::signer::{LocalKeySigner, ValidatorSigner};
@@ -45,7 +45,7 @@ pub const DEFAULT_EPOCH_LENGTH: u32 = crate::core::types::DEFAULT_CONSENSUS_EPOC
 /// superseding settlement decision is explicitly accepted.
 #[derive(Clone)]
 pub struct NodeConfig {
-    /// Validator signing authority (key custody D1). The node holds no `SigningKey` itself.
+    /// Validator signing authority (key custody D1). The node holds no `PqSigningKey` itself.
     pub signer: Arc<dyn ValidatorSigner>,
     pub chain_id: u64,
     /// Must be `true` while ADR-0016 remains Proposed; prevents implicit production activation.
@@ -98,7 +98,7 @@ impl std::fmt::Debug for NodeConfig {
         f.debug_struct("NodeConfig")
             .field(
                 "validator",
-                &hex::encode(self.signer.public_key().to_bytes()),
+                &hex::encode(self.signer.public_key().validator_id().to_bytes()),
             )
             .field("chain_id", &self.chain_id)
             .field("experimental_mode", &self.experimental_mode)
@@ -111,7 +111,7 @@ impl std::fmt::Debug for NodeConfig {
 
 impl NodeConfig {
     /// Devnet configuration with an unguarded in-process signer (tests and the in-memory demo).
-    pub fn devnet(signing_key: SigningKey) -> Self {
+    pub fn devnet(signing_key: PqSigningKey) -> Self {
         Self::devnet_with_signer(Arc::new(LocalKeySigner::new(signing_key)))
     }
 
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn test_node_config_enforces_experimental_boundary() {
-        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let key = PqSigningKey::from_seed(&[1u8; 32]);
         let mut cfg = NodeConfig::devnet(key);
         assert!(cfg.validate().is_ok());
 
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn test_node_config_rejects_zero_block_sync_limit() {
-        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let key = PqSigningKey::from_seed(&[1u8; 32]);
         let base = NodeConfig::devnet(key);
         let zero = NodeConfig {
             block_sync_request_limit: 0,
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn test_sync_trigger_waits_at_least_three_view_times() {
-        let base = NodeConfig::devnet(SigningKey::from_bytes(&[1u8; 32]));
+        let base = NodeConfig::devnet(PqSigningKey::from_seed(&[1u8; 32]));
         assert_eq!(base.max_view_time, Duration::from_secs(2));
         assert_eq!(
             base.effective_block_sync_trigger_timeout(),
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn test_empty_block_interval_never_exceeds_half_the_view_time() {
-        let base = NodeConfig::devnet(SigningKey::from_bytes(&[1u8; 32]));
+        let base = NodeConfig::devnet(PqSigningKey::from_seed(&[1u8; 32]));
         assert_eq!(
             base.effective_empty_block_interval(),
             DEFAULT_EMPTY_BLOCK_INTERVAL
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn test_node_config_bounds_max_view_time() {
-        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let key = PqSigningKey::from_seed(&[1u8; 32]);
         let base = NodeConfig::devnet(key);
 
         for invalid in [Duration::ZERO, Duration::from_millis(99)] {
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn test_node_config_rejects_readiness_window_shorter_than_a_view() {
-        let base = NodeConfig::devnet(SigningKey::from_bytes(&[1u8; 32]));
+        let base = NodeConfig::devnet(PqSigningKey::from_seed(&[1u8; 32]));
         let too_short = NodeConfig {
             ready_max_commit_age: base.max_view_time - Duration::from_millis(1),
             ..base.clone()

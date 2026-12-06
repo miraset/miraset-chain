@@ -2,25 +2,39 @@
 
 use super::*;
 use crate::core::NetworkId;
-use ed25519_dalek::SigningKey;
+use crate::crypto::PqSigningKey;
 use std::net::TcpListener;
 use std::thread;
 
 const CHAIN: u64 = 1337;
 const NETWORK: NetworkId = NetworkId::from_bytes([4u8; 32]);
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+fn key(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
+}
+
+/// The genesis validator keys every test identity trusts (seed 9 is listed in genesis but is
+/// not in most address books).
+const GENESIS_SEEDS: [u8; 4] = [1, 2, 3, 9];
+
+fn validator_keys(seeds: &[u8]) -> HashMap<VerifyingKey, PqPublicKey> {
+    seeds
+        .iter()
+        .map(|s| {
+            let public = key(*s).public_key().clone();
+            (public.validator_id(), public)
+        })
+        .collect()
 }
 
 fn identity(seed: u8, network: NetworkId) -> Arc<TransportIdentity> {
-    TransportIdentity::for_key(key(seed), CHAIN, network).unwrap()
+    TransportIdentity::for_key(key(seed), CHAIN, network, validator_keys(&GENESIS_SEEDS)).unwrap()
 }
 
 fn peers(seeds: &[u8]) -> HashMap<VerifyingKey, String> {
     seeds
         .iter()
-        .map(|s| (key(*s).verifying_key(), String::new()))
+        .map(|s| (key(*s).public_key().validator_id(), String::new()))
         .collect()
 }
 
@@ -138,7 +152,7 @@ fn test_unknown_or_unexpected_validator_is_refused() {
     let (initiated, _, _s1, _s2) = handshake(
         a,
         peers(&[1, 2]),
-        key(2).verifying_key(),
+        key(2).public_key().validator_id(),
         outsider,
         peers(&[1, 2, 9]),
     );
@@ -149,7 +163,7 @@ fn test_unknown_or_unexpected_validator_is_refused() {
     let (initiated, _, _s1, _s2) = handshake(
         a,
         peers(&[1, 2, 3]),
-        key(2).verifying_key(),
+        key(2).public_key().validator_id(),
         c,
         peers(&[1, 2, 3]),
     );
@@ -167,7 +181,7 @@ fn test_unknown_or_unexpected_validator_is_refused() {
     assert_eq!(reason(&responded), Some(Rejection::UnknownValidator));
 }
 
-fn payload_for(signer: &SigningKey, chain: u64, static_key: [u8; 32], not_after: u64) -> Vec<u8> {
+fn payload_for(signer: &PqSigningKey, chain: u64, static_key: [u8; 32], not_after: u64) -> Vec<u8> {
     let signature = LocalKeySigner::new(signer.clone())
         .sign(&SignRequest::TransportIdentity {
             chain_id: ChainID::new(chain),
@@ -175,9 +189,9 @@ fn payload_for(signer: &SigningKey, chain: u64, static_key: [u8; 32], not_after:
             not_after,
         })
         .unwrap();
-    let mut payload = signer.verifying_key().to_bytes().to_vec();
+    let mut payload = signer.public_key().validator_id().to_bytes().to_vec();
     payload.extend_from_slice(&not_after.to_be_bytes());
-    payload.extend_from_slice(&signature.bytes());
+    payload.extend_from_slice(signature.bytes());
     payload
 }
 
@@ -185,12 +199,17 @@ fn payload_for(signer: &SigningKey, chain: u64, static_key: [u8; 32], not_after:
 fn test_attestation_checks() {
     let now = 1_800_000_000;
     let validators = peers(&[1, 2]);
+    let keys = validator_keys(&GENESIS_SEEDS);
     let static_key = [7u8; 32];
     let check = |payload: &[u8], static_key: &[u8; 32]| {
-        verify_attestation(payload, static_key, CHAIN, &validators, now).map_err(|Refused(r)| r)
+        verify_attestation(payload, static_key, CHAIN, &validators, &keys, now)
+            .map_err(|Refused(r)| r)
     };
     let fresh = payload_for(&key(1), CHAIN, static_key, now + 300);
-    assert_eq!(check(&fresh, &static_key).unwrap(), key(1).verifying_key());
+    assert_eq!(
+        check(&fresh, &static_key).unwrap(),
+        key(1).public_key().validator_id()
+    );
 
     let lifetime = ATTESTATION_LIFETIME.as_secs();
     let tolerance = CLOCK_TOLERANCE.as_secs();
@@ -228,6 +247,35 @@ fn test_attestation_checks() {
     );
 }
 
+/// The attestation is checked against the hybrid key genesis lists for the named identity, so
+/// both halves must match: a payload naming validator 1 verifies only under validator 1's full
+/// genesis key, and a peer in the address book without a genesis key is unknown.
+#[test]
+fn test_attestation_uses_the_genesis_hybrid_key() {
+    let now = 1_800_000_000;
+    let static_key = [7u8; 32];
+    let validators = peers(&[1, 2]);
+    let fresh = payload_for(&key(1), CHAIN, static_key, now + 300);
+
+    // Genesis lists another hybrid key under validator 1's identity.
+    let mut swapped = validator_keys(&[1, 2]);
+    swapped.insert(
+        key(1).public_key().validator_id(),
+        key(2).public_key().clone(),
+    );
+    assert!(matches!(
+        verify_attestation(&fresh, &static_key, CHAIN, &validators, &swapped, now),
+        Err(Refused(Rejection::BadAttestation))
+    ));
+
+    // In the address book but not in genesis.
+    let only_two = validator_keys(&[2]);
+    assert!(matches!(
+        verify_attestation(&fresh, &static_key, CHAIN, &validators, &only_two, now),
+        Err(Refused(Rejection::UnknownValidator))
+    ));
+}
+
 #[test]
 fn test_rejection_labels_are_fixed() {
     let labels: Vec<_> = Rejection::ALL.iter().map(|r| r.as_str()).collect();
@@ -259,7 +307,7 @@ struct SlowSigner {
 }
 
 impl ValidatorSigner for SlowSigner {
-    fn public_key(&self) -> VerifyingKey {
+    fn public_key(&self) -> PqPublicKey {
         self.inner.public_key()
     }
     fn sign(
@@ -288,7 +336,8 @@ fn test_reattestation_runs_in_the_background_with_backoff() {
         delay: Duration::from_millis(500),
         fail: AtomicBool::new(false),
     });
-    let identity = TransportIdentity::new(signer.clone(), CHAIN, NETWORK).unwrap();
+    let identity =
+        TransportIdentity::new(signer.clone(), CHAIN, NETWORK, validator_keys(&[1])).unwrap();
     let soon = unix_now() + 10;
     identity.expire_soon(soon);
 

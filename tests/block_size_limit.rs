@@ -2,7 +2,6 @@
 //! of payload instead of 100 transactions and 20 receipts. A backlog larger than one block
 //! fills the first block close to the limit, never over it, and the rest follows.
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::app::chain_app::block_budget::{
     BLOCK_BUDGET_RECOVERY_BYTES, MIN_BLOCK_BUDGET_BYTES,
 };
@@ -28,8 +27,8 @@ const PER_SENDER: u64 = 100;
 /// Transaction payload; 2 000 such transfers (≈ 8.2 MB) are more than one block holds.
 const TX_PAYLOAD: usize = 4 * 1024;
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+fn key(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
 fn address(key: &PqSigningKey) -> String {
@@ -46,7 +45,7 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
     let senders: Vec<PqSigningKey> = (0..SENDERS).map(|i| account(120 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let validator = key(119);
-    let vk = validator.verifying_key();
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
@@ -55,7 +54,7 @@ fn test_a_large_backlog_fills_blocks_up_to_max_block_bytes() {
     init_genesis_with_params(
         kv.clone(),
         TEST_CHAIN_ID,
-        &[(vk, 1)],
+        &[(validator.public_key().clone(), 1)],
         &accounts,
         &pocc.params(),
     );
@@ -144,7 +143,7 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
     let senders: Vec<PqSigningKey> = (0..SENDERS).map(|i| account(150 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let validator = key(149);
-    let vk = validator.verifying_key();
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
@@ -153,7 +152,7 @@ fn test_a_shrunk_budget_bounds_proposed_blocks_until_commits_restore_it() {
     init_genesis_with_params(
         kv.clone(),
         TEST_CHAIN_ID,
-        &[(vk, 1)],
+        &[(validator.public_key().clone(), 1)],
         &accounts,
         &pocc.params(),
     );
@@ -248,7 +247,7 @@ fn test_an_item_larger_than_the_shrunk_budget_still_commits() {
     let sender = account(180);
     let addr = address(&sender);
     let validator = key(179);
-    let vk = validator.verifying_key();
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let pocc = Pocc::default();
     let parties = pocc.genesis_accounts();
@@ -257,7 +256,7 @@ fn test_an_item_larger_than_the_shrunk_budget_still_commits() {
     init_genesis_with_params(
         kv.clone(),
         TEST_CHAIN_ID,
-        &[(vk, 1)],
+        &[(validator.public_key().clone(), 1)],
         &accounts,
         &pocc.params(),
     );

@@ -116,7 +116,7 @@
 
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
 
-use ed25519_dalek::SigningKey;
+use crate::types::hybrid_signature::PqSigningKey;
 use typed_builder::TypedBuilder;
 
 use crate::{
@@ -146,7 +146,7 @@ use crate::{
 use std::sync::mpsc::{self, Sender};
 
 /// Stores the user-defined parameters required to start the replica, that is:
-/// 1. The replica's [keypair](ed25519_dalek::SigningKey).
+/// 1. The replica's [keypair](PqSigningKey) (MIRASET PATCH #24: a hybrid key).
 /// 2. The [chain ID](crate::types::data_types::ChainID) of the target blockchain.
 /// 3. The sync request limit, which determines how many blocks should the replica request from its peer
 ///    when syncing.
@@ -210,7 +210,7 @@ pub struct Configuration {
             doc = "Set the replica's keypair, used to sign messages. Required unless `.signer(...)` is set."
         )
     )]
-    pub me: Option<SigningKey>,
+    pub me: Option<PqSigningKey>,
     #[builder(
         default,
         setter(

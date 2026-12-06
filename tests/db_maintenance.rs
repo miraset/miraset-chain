@@ -1,12 +1,12 @@
 //! Offline database maintenance on a real committed chain (TODO 8.4.5): inspect, verify,
 //! compact and backup refuse a database in use, never overwrite, and keep committed history.
 
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::block_tree::accessors::public::BlockTreeCamera;
 use hotstuff_rs::block_tree::pluggables::{KVStore, WriteBatch};
 use hotstuff_rs::block_tree::variables;
 use hotstuff_rs::types::data_types::BlockHeight;
 use miraset_chain::core::types::{BlockPayload, NetworkId, ProtocolParams};
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{
@@ -29,10 +29,15 @@ const ACCOUNTS: [(&str, u64); 1] = [("alice", 1_000)];
 /// has since stopped.
 fn committed_chain(dir: &Path) -> PathBuf {
     let path = dir.join("chain.redb");
-    let key = SigningKey::from_bytes(&[33u8; 32]);
-    let vk = key.verifying_key();
+    let key = PqSigningKey::from_seed(&[33u8; 32]);
+    let vk = key.public_key().validator_id();
     let store = RedbKVStore::open(&path).expect("open chain db");
-    init_genesis_with_chain_id(store.clone(), CHAIN_ID, &[(vk, 1)], &ACCOUNTS);
+    init_genesis_with_chain_id(
+        store.clone(),
+        CHAIN_ID,
+        &[(key.public_key().clone(), 1)],
+        &ACCOUNTS,
+    );
     let mut config = NodeConfig::devnet(key);
     config.chain_id = CHAIN_ID;
     config.max_view_time = Duration::from_millis(200);
@@ -52,7 +57,7 @@ fn committed_chain(dir: &Path) -> PathBuf {
 }
 
 fn expected() -> ExpectedChain {
-    let validator = SigningKey::from_bytes(&[33u8; 32]).verifying_key();
+    let validator = PqSigningKey::from_seed(&[33u8; 32]).public_key().clone();
     ExpectedChain {
         chain_id: CHAIN_ID,
         network_id: network_id_for(

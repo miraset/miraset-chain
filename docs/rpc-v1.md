@@ -47,8 +47,8 @@ Signatures bind a 32-byte network id, not the numeric `chain_id` (network-bindin
 ```
 network_id           = SHA-256("MIRASET:NETWORK:v1" ‖ chain_id (u64 BE) ‖ genesis_salt (32)
                                ‖ validator_set_digest (32) ‖ genesis_state_commitment (32))
-validator_set_digest = SHA-256("MIRASET:VALIDATORS:v1" ‖ count (u32 BE)
-                               ‖ per validator, sorted by key: pubkey (32) ‖ power (u64 BE))
+validator_set_digest = SHA-256("MIRASET:VALIDATORS:v2" ‖ count (u32 BE)
+                               ‖ per validator, sorted by key: hybrid pubkey (1985) ‖ power (u64 BE))
 ```
 
 `genesis_state_commitment` is the state commitment of the genesis accounts, protocol parameters
@@ -61,7 +61,9 @@ talks to: a hostile node could report the id of another network where the same k
 
 Since 2026-12-05 (post-quantum proposal, `docs/adr/proposal-post-quantum-signatures.md`)
 transactions and receipts carry a hybrid **Ed25519 + ML-DSA-65** signature. Both halves must
-verify; consensus (votes, validator keys, transport) stays Ed25519. All hex is lowercase;
+verify. Since 2026-12-06 validators use the same scheme for votes, timeouts, block
+advertisements and transport attestations, signing `MIRASET:VALIDATOR:v1 ‖ message`; a
+validator is identified by the Ed25519 half of its key. All hex is lowercase;
 uppercase is refused.
 
 | Item | Format |

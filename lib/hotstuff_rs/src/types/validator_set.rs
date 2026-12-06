@@ -11,7 +11,8 @@ use std::{collections::HashMap, slice};
 
 use super::{
     data_types::{BlockHeight, Power, TotalPower},
-    update_sets::{ValidatorSetUpdates, ValidatorSetUpdatesBytes, VerifyingKeyBytes},
+    hybrid_signature::PqPublicKey,
+    update_sets::{ValidatorSetUpdates, ValidatorSetUpdatesBytes},
 };
 
 pub use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
@@ -33,6 +34,8 @@ pub struct ValidatorSet {
     // The verifying keys of validators are included here in ascending order.
     validators: Vec<VerifyingKey>,
     powers: HashMap<VerifyingKey, Power>,
+    // MIRASET PATCH #24: each validator's hybrid key, by identity (its Ed25519 component).
+    keys: HashMap<VerifyingKey, PqPublicKey>,
 }
 
 impl Default for ValidatorSet {
@@ -48,6 +51,7 @@ impl ValidatorSet {
         Self {
             validators: Vec::new(),
             powers: HashMap::new(),
+            keys: HashMap::new(),
         }
     }
 
@@ -55,7 +59,11 @@ impl ValidatorSet {
     /// preserves the [ordering of validators](Self#order-of-validators).
     ///
     /// If `validator` already exists in the validator set, this function updates its power instead.
-    pub fn put(&mut self, validator: &VerifyingKey, power: Power) {
+    ///
+    /// MIRASET PATCH #24: a validator is its hybrid key; its identity is the key's Ed25519
+    /// component. Putting a different key with the same identity replaces the stored key.
+    pub fn put(&mut self, key: &PqPublicKey, power: Power) {
+        let validator = &key.validator_id();
         if !self.contains(validator) {
             let validator_bytes = validator.to_bytes();
             let insert_pos = self
@@ -66,6 +74,12 @@ impl ValidatorSet {
         }
 
         self.powers.insert(*validator, power);
+        self.keys.insert(*validator, key.clone());
+    }
+
+    /// MIRASET PATCH #24: the hybrid key of `validator`, if it is in the set.
+    pub fn key(&self, validator: &VerifyingKey) -> Option<&PqPublicKey> {
+        self.keys.get(validator)
     }
 
     /// Remove `validator` from the validator set, if it actually is in the validator set.
@@ -80,6 +94,7 @@ impl ValidatorSet {
             .binary_search_by(|v| v.to_bytes().cmp(&validator_bytes))
         {
             self.validators.remove(pos);
+            self.keys.remove(validator);
             self.powers.remove_entry(validator)
         } else {
             None
@@ -88,13 +103,23 @@ impl ValidatorSet {
 
     /// Apply validator set `updates` to the validator set. This entails calling `put` for all of the
     /// validators inserted, and calling `remove` for all of the validators deleted.
+    ///
+    /// MIRASET PATCH #24: inserts apply in key-byte order, so the result never depends on hash-map
+    /// iteration order (decoded updates hold at most one key per identity, see
+    /// `ValidatorSetUpdates::try_from`). A delete removes a validator only if it names the stored
+    /// hybrid key, not merely its Ed25519 identity.
     pub fn apply_updates(&mut self, updates: &ValidatorSetUpdates) {
-        for (peer, new_power) in updates.inserts() {
+        let mut inserts: Vec<(&PqPublicKey, &Power)> = updates.inserts().collect();
+        inserts.sort_unstable_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+        for (peer, new_power) in inserts {
             self.put(peer, *new_power);
         }
 
         for peer in updates.deletes() {
-            self.remove(peer);
+            let identity = peer.validator_id();
+            if self.keys.get(&identity) == Some(peer) {
+                self.remove(&identity);
+            }
         }
     }
 
@@ -182,62 +207,40 @@ impl ValidatorSet {
 /// `BorshDeserialize` on `ValidatorSet`, since the latter type internally contains
 /// [`ed25519_dalek::VerifyingKey`], which does not implement the Borsh traits.
 ///
-/// This type is internally exactly like `ValidatorSet`, but replaces `VerifyingKey` with
-/// `VerifyingKeyBytes`, and so is straightforward to serialize and deserialize. However, this also means
-/// that instances of this type are not guaranteed to contain "valid" Ed25519 verifying keys, and
-/// therefore conversion from this type into `ValidatorSet` using `TryFrom` is fallible.
+/// MIRASET PATCH #24: each validator is stored as its tagged hybrid key (whose Ed25519 component
+/// is its identity) and its power, in ascending order of identity. Conversion back parses every
+/// key and fails on any invalid one (upstream skipped invalid keys).
 #[derive(Clone, BorshSerialize, BorshDeserialize)]
 pub(crate) struct ValidatorSetBytes {
-    // The verifying keys of validators are included here in ascending order.
-    validators: Vec<VerifyingKeyBytes>,
-    powers: HashMap<VerifyingKeyBytes, Power>,
+    validators: Vec<(Vec<u8>, Power)>,
 }
 
 impl TryFrom<ValidatorSetBytes> for ValidatorSet {
     type Error = ed25519_dalek::SignatureError;
 
     fn try_from(value: ValidatorSetBytes) -> Result<Self, Self::Error> {
-        let new_validators = value
-            .validators
-            .iter()
-            .flat_map(|pk_bytes| VerifyingKey::from_bytes(pk_bytes))
-            .collect();
-
-        let mut new_powers = <HashMap<VerifyingKey, Power>>::new();
-        let convert_and_insert = |(k, v): (&[u8; 32], &Power)| -> Result<(), Error> {
-            let pk = VerifyingKey::from_bytes(k)?;
-            new_powers.insert(pk, *v);
-            Ok(())
-        };
-        let _ = value
-            .powers
-            .keys()
-            .zip(value.powers.values())
-            .try_for_each(convert_and_insert);
-
-        let new_validator_set = Self {
-            validators: new_validators,
-            powers: new_powers,
-        };
-        Ok(new_validator_set)
+        let mut validator_set = ValidatorSet::new();
+        for (key, power) in &value.validators {
+            let key = PqPublicKey::from_bytes(key).map_err(|_| Error::new())?;
+            validator_set.put(&key, *power);
+        }
+        Ok(validator_set)
     }
 }
 
 impl Into<ValidatorSetBytes> for &ValidatorSet {
     fn into(self) -> ValidatorSetBytes {
-        let new_validators = self.validators.iter().map(|pk| pk.to_bytes()).collect();
-
-        let mut new_powers = <HashMap<VerifyingKeyBytes, Power>>::new();
-        self.powers
-            .keys()
-            .zip(self.powers.values())
-            .for_each(|(k, v)| match new_powers.insert(k.to_bytes(), *v) {
-                _ => (),
-            }); // Safety: Insert should always return None
-
         ValidatorSetBytes {
-            validators: new_validators,
-            powers: new_powers,
+            validators: self
+                .validators
+                .iter()
+                .map(|validator| {
+                    (
+                        self.keys[validator].as_bytes().to_vec(),
+                        self.powers[validator],
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -269,6 +272,15 @@ impl ValidatorSetState {
             update_height,
             update_decided,
         }
+    }
+
+    /// MIRASET PATCH #24: the hybrid key of `validator` in the committed validator set, or else
+    /// in the previous one (votes for either can be collected while a validator-set update is
+    /// being decided).
+    pub fn validator_key(&self, validator: &VerifyingKey) -> Option<&PqPublicKey> {
+        self.committed_validator_set
+            .key(validator)
+            .or_else(|| self.previous_validator_set.key(validator))
     }
 
     /// Get the committed validator set.

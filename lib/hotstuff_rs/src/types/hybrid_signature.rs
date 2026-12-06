@@ -90,7 +90,7 @@ pub enum CryptoError {
 }
 
 /// A hybrid public key in its tagged encoding.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PqPublicKey {
     bytes: Box<[u8; PUBLIC_KEY_BYTES]>,
 }
@@ -144,6 +144,14 @@ impl PqPublicKey {
         ed
     }
 
+    /// MIRASET PATCH #24: the validator identity of this key, its Ed25519 component. HotStuff
+    /// keys validator sets, votes and peers by it; signatures are still checked against the whole
+    /// hybrid key, looked up in the validator set by this identity.
+    pub fn validator_id(&self) -> ed25519_dalek::VerifyingKey {
+        self.ed25519()
+            .expect("a parsed key has a valid Ed25519 component")
+    }
+
     fn ed25519(&self) -> Result<ed25519_dalek::VerifyingKey, CryptoError> {
         let mut ed = [0u8; ED25519_PUBLIC_BYTES];
         ed.copy_from_slice(&self.bytes[1..=ED25519_PUBLIC_BYTES]);
@@ -174,9 +182,15 @@ impl PqPublicKey {
         let Ok(ed_key) = self.ed25519() else {
             return Err(CryptoError::VerificationFailed);
         };
-        let ed_ok = ed_key
+        // AND verification: a failed Ed25519 half settles the result, so the much costlier
+        // ML-DSA check is skipped (MIRASET PATCH #24: unauthenticated handshakes and forged votes
+        // must not cost an ML-DSA verification each). Inputs are public; no timing secret.
+        if ed_key
             .verify_strict(&tagged, &ed25519_dalek::Signature::from_bytes(&ed_sig))
-            .is_ok();
+            .is_err()
+        {
+            return Err(CryptoError::VerificationFailed);
+        }
         let mut ml_sig = [0u8; MLDSA65_SIGNATURE_BYTES];
         ml_sig.copy_from_slice(&signature.bytes[1 + ED25519_SIGNATURE_BYTES..]);
         let ml_ok = mldsa65::verify(
@@ -186,7 +200,7 @@ impl PqPublicKey {
             &MLDSA65Signature::new(ml_sig),
         )
         .is_ok();
-        if ed_ok && ml_ok {
+        if ml_ok {
             Ok(())
         } else {
             Err(CryptoError::VerificationFailed)

@@ -3,7 +3,7 @@
 //! T2: the replica durably records `highest_view_phase_voted` *before* a phase vote reaches the
 //! network (vendored `hotstuff_rs` patch #7, `lib/hotstuff_rs/MIRASET_PATCHES.md`).
 
-use ed25519_dalek::SigningKey;
+use miraset_chain::crypto::PqSigningKey;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,10 +88,14 @@ impl Network for VoteRecordProbe {
 
 #[test]
 fn test_phase_vote_is_recorded_before_it_is_sent() {
-    let keypair = SigningKey::from_bytes(&[41u8; 32]);
-    let vk = keypair.verifying_key();
+    let keypair = PqSigningKey::from_seed(&[41u8; 32]);
+    let vk = keypair.public_key().validator_id();
     let store = MemKVStore::new();
-    init_genesis(store.clone(), &[(vk, 100)], &[("alice", 1_000)]);
+    init_genesis(
+        store.clone(),
+        &[(keypair.public_key().clone(), 100)],
+        &[("alice", 1_000)],
+    );
 
     let observations = Arc::new(Mutex::new(Vec::new()));
     let probe = VoteRecordProbe {
@@ -197,7 +201,7 @@ fn guard_identity(vk: &VerifyingKey) -> GuardIdentity {
     }
 }
 
-fn fast_config(keypair: SigningKey, halt: &SafetyHalt) -> NodeConfig {
+fn fast_config(keypair: PqSigningKey, halt: &SafetyHalt) -> NodeConfig {
     let mut config = NodeConfig::devnet(keypair);
     config.max_view_time = FAST_VIEW;
     config.safety_halt = halt.clone();
@@ -220,8 +224,8 @@ fn last_guard_view(guard: &SigningGuard) -> u64 {
 /// validator already voted in; votes resume once views pass the guard record.
 #[test]
 fn test_wiped_chain_data_cannot_resign_old_views() {
-    let keypair = SigningKey::from_bytes(&[51u8; 32]);
-    let vk = keypair.verifying_key();
+    let keypair = PqSigningKey::from_seed(&[51u8; 32]);
+    let vk = keypair.public_key().validator_id();
     let dir = tempfile::TempDir::new().unwrap();
     let guard_path = dir.path().join("signing-guard.redb");
 
@@ -230,7 +234,11 @@ fn test_wiped_chain_data_cannot_resign_old_views() {
         let guard = SigningGuard::open(&guard_path, guard_identity(&vk), OpenMode::CreateIfMissing)
             .unwrap();
         let store = MemKVStore::new();
-        init_genesis(store.clone(), &[(vk, 100)], &ACCOUNTS);
+        init_genesis(
+            store.clone(),
+            &[(keypair.public_key().clone(), 100)],
+            &ACCOUNTS,
+        );
         let halt = SafetyHalt::new();
         let network = GuardedNetwork::new(VoteTap::new(vk), guard.clone(), halt.clone());
         let node = MirasetNode::start(
@@ -249,7 +257,11 @@ fn test_wiped_chain_data_cannot_resign_old_views() {
     let guard =
         SigningGuard::open(&guard_path, guard_identity(&vk), OpenMode::RequireExisting).unwrap();
     let store = MemKVStore::new();
-    init_genesis(store.clone(), &[(vk, 100)], &ACCOUNTS);
+    init_genesis(
+        store.clone(),
+        &[(keypair.public_key().clone(), 100)],
+        &ACCOUNTS,
+    );
     let halt = SafetyHalt::new();
     let tap = VoteTap::new(vk);
     let network = GuardedNetwork::new(tap.clone(), guard.clone(), halt.clone());
@@ -282,14 +294,18 @@ fn test_wiped_chain_data_cannot_resign_old_views() {
 /// T5: a chain-store write failure halts the node visibly: no further votes, `/v1/health` 503.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_chain_store_write_failure_halts_visibly() {
-    let keypair = SigningKey::from_bytes(&[52u8; 32]);
-    let vk = keypair.verifying_key();
+    let keypair = PqSigningKey::from_seed(&[52u8; 32]);
+    let vk = keypair.public_key().validator_id();
     let dir = tempfile::TempDir::new().unwrap();
     let halt = SafetyHalt::new();
     let store = RedbKVStore::open(dir.path().join("chain.redb"))
         .unwrap()
         .with_safety_halt(halt.clone());
-    init_genesis(store.clone(), &[(vk, 100)], &ACCOUNTS);
+    init_genesis(
+        store.clone(),
+        &[(keypair.public_key().clone(), 100)],
+        &ACCOUNTS,
+    );
     let guard = SigningGuard::open(
         &dir.path().join("signing-guard.redb"),
         guard_identity(&vk),
@@ -345,7 +361,7 @@ use hotstuff_rs::types::signer::{LocalKeySigner, SignError, SignRequest, Validat
 struct RefusePhaseVotes(LocalKeySigner);
 
 impl ValidatorSigner for RefusePhaseVotes {
-    fn public_key(&self) -> VerifyingKey {
+    fn public_key(&self) -> miraset_chain::crypto::PqPublicKey {
         self.0.public_key()
     }
 
@@ -360,10 +376,14 @@ impl ValidatorSigner for RefusePhaseVotes {
 /// A refusing signer means no phase vote leaves the replica, and the replica keeps running.
 #[test]
 fn test_signer_refusal_sends_no_phase_vote_and_does_not_halt() {
-    let keypair = SigningKey::from_bytes(&[53u8; 32]);
-    let vk = keypair.verifying_key();
+    let keypair = PqSigningKey::from_seed(&[53u8; 32]);
+    let vk = keypair.public_key().validator_id();
     let store = MemKVStore::new();
-    init_genesis(store.clone(), &[(vk, 100)], &ACCOUNTS);
+    init_genesis(
+        store.clone(),
+        &[(keypair.public_key().clone(), 100)],
+        &ACCOUNTS,
+    );
     let halt = SafetyHalt::new();
     let tap = VoteTap::new(vk);
 

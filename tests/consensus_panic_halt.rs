@@ -3,8 +3,8 @@
 //!
 //! The chain store here has *no* halt handle, so only the panic hook can report the fault.
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::consensus::SafetyHalt;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
@@ -16,11 +16,15 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 #[test]
 fn test_consensus_thread_panic_triggers_safety_halt() {
-    let keypair = SigningKey::from_bytes(&[61u8; 32]);
-    let vk = keypair.verifying_key();
+    let keypair = PqSigningKey::from_seed(&[61u8; 32]);
+    let vk = keypair.public_key().validator_id();
     let dir = tempfile::TempDir::new().unwrap();
     let store = RedbKVStore::open(dir.path().join("chain.redb")).unwrap();
-    init_genesis(store.clone(), &[(vk, 100)], &[("alice", 1_000)]);
+    init_genesis(
+        store.clone(),
+        &[(keypair.public_key().clone(), 100)],
+        &[("alice", 1_000)],
+    );
 
     let halt = SafetyHalt::new();
     halt.install_consensus_panic_hook();

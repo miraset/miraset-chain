@@ -12,8 +12,8 @@ use super::*;
 use crate::block_tree::accessors::internal::BlockTreeSingleton;
 use crate::pacemaker::types::TimeoutCertificate;
 use crate::types::data_types::{Power, SignatureSet};
+use crate::types::hybrid_signature::PqSigningKey;
 use crate::types::update_sets::{AppStateUpdates, ValidatorSetUpdates};
-use ed25519_dalek::SigningKey;
 use mem_db::MemDB;
 
 const CHAIN: ChainID = ChainID::new(7);
@@ -35,7 +35,7 @@ impl Network for NullNetwork {
 }
 
 fn timeout_vote(
-    key: &SigningKey,
+    key: &PqSigningKey,
     view: u64,
     highest_tc: Option<TimeoutCertificate>,
 ) -> TimeoutVote {
@@ -49,11 +49,11 @@ fn timeout_vote(
 }
 
 /// A TC for `view` signed by every validator in `validator_set`.
-fn full_tc(view: u64, keys: &[&SigningKey], validator_set: &ValidatorSet) -> TimeoutCertificate {
+fn full_tc(view: u64, keys: &[&PqSigningKey], validator_set: &ValidatorSet) -> TimeoutCertificate {
     let mut signatures = SignatureSet::new(validator_set.len());
     for key in keys {
         let position = validator_set
-            .position(&key.verifying_key())
+            .position(&key.public_key().validator_id())
             .expect("signer is a validator");
         signatures.set(position, Some(timeout_vote(key, view, None).signature));
     }
@@ -66,11 +66,11 @@ fn full_tc(view: u64, keys: &[&SigningKey], validator_set: &ValidatorSet) -> Tim
 
 #[test]
 fn test_older_fallback_tc_does_not_move_the_view_backwards() {
-    let me = SigningKey::from_bytes(&[1u8; 32]);
-    let peer = SigningKey::from_bytes(&[2u8; 32]);
+    let me = PqSigningKey::from_seed(&[1u8; 32]);
+    let peer = PqSigningKey::from_seed(&[2u8; 32]);
     let mut validator_set = ValidatorSet::new();
-    validator_set.put(&me.verifying_key(), Power::new(1));
-    validator_set.put(&peer.verifying_key(), Power::new(1));
+    validator_set.put(me.public_key(), Power::new(1));
+    validator_set.put(peer.public_key(), Power::new(1));
     let validator_set_state =
         ValidatorSetState::new(validator_set.clone(), validator_set.clone(), None, true);
 
@@ -105,7 +105,7 @@ fn test_older_fallback_tc_does_not_move_the_view_backwards() {
     pacemaker
         .on_receive_msg(
             PacemakerMessage::TimeoutVote(vote),
-            &peer.verifying_key(),
+            &peer.public_key().validator_id(),
             &mut block_tree,
         )
         .expect("an older fallback TC must not be an error");

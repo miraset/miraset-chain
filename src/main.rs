@@ -1,5 +1,4 @@
 use clap::{Parser, Subcommand};
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::types::signer::ValidatorSigner;
 use miraset_chain::consensus::{
     GuardIdentity, GuardedNetwork, GuardedSigner, OpenMode, SafetyHalt, SigningGuard,
@@ -8,7 +7,7 @@ use miraset_chain::core::types::{
     AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
     WorkerBondAction,
 };
-use miraset_chain::crypto::PqSigningKey;
+use miraset_chain::crypto::{PqPublicKey, PqSigningKey};
 use miraset_chain::devnet::{self, DevnetSpec};
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub, TcpNetwork, TransportIdentity};
@@ -362,7 +361,7 @@ async fn main() -> CliResult {
         Commands::Keygen { out, account } => keygen(&out, account),
         Commands::Pubkey { key_file } => {
             let key = devnet::read_key_file(&key_file)?;
-            println!("{}", hex::encode(key.verifying_key().to_bytes()));
+            println!("{}", key.public_key().to_hex());
             Ok(())
         }
         Commands::Address { key_file } => {
@@ -601,12 +600,8 @@ fn keygen(out: &Path, account: bool) -> CliResult {
         println!("Secret seed written to {} (mode 0600)", out.display());
         return Ok(());
     }
-    let key = devnet::generate_signing_key();
-    devnet::write_key_file(out, &key)?;
-    println!(
-        "Public key: {}",
-        hex::encode(key.verifying_key().to_bytes())
-    );
+    let key = devnet::generate_key_file(out)?;
+    println!("Public key: {}", key.public_key().to_hex());
     println!("Secret key written to {} (mode 0600)", out.display());
     Ok(())
 }
@@ -657,8 +652,11 @@ async fn run_validator(cli: &StartArgs) -> CliResult {
     let genesis_path = cli.genesis.as_path();
     let genesis = GenesisConfig::load(genesis_path)?;
     let node_key = load_node_key(cli, genesis.chain_id).await?;
-    let vk = node_key.public_key();
-    if !genesis.is_validator(&vk) {
+    let node_public = node_key.public_key();
+    let vk = node_public.validator_id();
+    let validator_keys = genesis.validator_keys()?;
+    // The whole hybrid key must be the listed one, not only its Ed25519 identity.
+    if validator_keys.get(&vk) != Some(&node_public) {
         return Err(format!(
             "key {} is not a validator in {}",
             hex::encode(vk.to_bytes()),
@@ -705,9 +703,11 @@ async fn run_validator(cli: &StartArgs) -> CliResult {
     let identity = {
         let signer = Arc::clone(&signer);
         let chain_id = genesis.chain_id;
-        tokio::task::spawn_blocking(move || TransportIdentity::new(signer, chain_id, network_id))
-            .await
-            .map_err(|e| format!("transport identity task failed: {e}"))??
+        tokio::task::spawn_blocking(move || {
+            TransportIdentity::new(signer, chain_id, network_id, validator_keys)
+        })
+        .await
+        .map_err(|e| format!("transport identity task failed: {e}"))??
     };
     let peers = genesis.peer_addresses(&vk)?;
     let (tcp, runtime) = TcpNetwork::bind_with_lanes(identity, cli.p2p_addr, peers, cli.p2p_lanes)?;
@@ -849,14 +849,14 @@ async fn shutdown_validator<K, N>(
 
 /// Where this validator's signatures come from.
 enum NodeKey {
-    Local(Box<SigningKey>),
+    Local(Box<PqSigningKey>),
     Remote(Arc<RemoteSigner>),
 }
 
 impl NodeKey {
-    fn public_key(&self) -> ed25519_dalek::VerifyingKey {
+    fn public_key(&self) -> PqPublicKey {
         match self {
-            NodeKey::Local(key) => key.verifying_key(),
+            NodeKey::Local(key) => key.public_key().clone(),
             NodeKey::Remote(remote) => remote.public_key(),
         }
     }
@@ -900,11 +900,9 @@ fn connect_signer(socket: &Path, expect: &RemoteSignerExpectation) -> Result<Rem
     }
 }
 
-fn parse_pubkey(hex_key: &str) -> CliResult<[u8; 32]> {
-    hex::decode(hex_key.trim())
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| "--validator-pubkey must be 32 hex-encoded bytes".into())
+fn parse_pubkey(hex_key: &str) -> CliResult<PqPublicKey> {
+    PqPublicKey::from_hex(hex_key.trim())
+        .map_err(|e| format!("--validator-pubkey must be a hex hybrid public key: {e}").into())
 }
 
 /// Where the vote signing guard lives: `--signing-guard`, or `<data dir>/signing-guard.redb`.
@@ -982,8 +980,8 @@ async fn run_devnet_demo() {
     println!("=======================================================\n");
 
     // 1. Generate validator keys
-    let validator_key = SigningKey::from_bytes(&[42u8; 32]);
-    let vk = validator_key.verifying_key();
+    let validator_key = PqSigningKey::from_seed(&[42u8; 32]);
+    let vk = validator_key.public_key().validator_id();
     let vk_hex = hex_encode(&vk.to_bytes());
     println!("[1] Initializing Validator Set:");
     println!("    - Validator 0: {} (Power: 100)", vk_hex);
@@ -1007,7 +1005,7 @@ async fn run_devnet_demo() {
         ..ProtocolParams::default()
     };
 
-    let validators = vec![(vk, 100)];
+    let validators = vec![(validator_key.public_key().clone(), 100)];
     let initial_accounts = vec![
         (alice_addr.as_str(), 1_000_000),
         ("bob", 250_000),

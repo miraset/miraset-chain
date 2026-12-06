@@ -243,8 +243,8 @@ impl SignedMessage for PhaseVote {
             .unwrap()
     }
 
-    fn signature_bytes(&self) -> SignatureBytes {
-        self.signature
+    fn signature_bytes(&self) -> &SignatureBytes {
+        &self.signature
     }
 }
 

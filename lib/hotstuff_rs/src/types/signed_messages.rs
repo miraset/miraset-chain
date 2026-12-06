@@ -40,8 +40,9 @@ use crate::block_tree::{
 };
 
 use super::{
-    crypto_primitives::{Signature, Verifier, VerifyingKey},
+    crypto_primitives::{verify_validator_signature, VerifyingKey},
     data_types::{ChainID, SignatureBytes, TotalPower, ViewNumber},
+    hybrid_signature::PqPublicKey,
     validator_set::{ValidatorSet, ValidatorSetState},
 };
 
@@ -53,14 +54,15 @@ pub(crate) trait SignedMessage: Clone {
     fn message_bytes(&self) -> Vec<u8>;
 
     /// Get the signature of the `SignedMessage`.
-    fn signature_bytes(&self) -> SignatureBytes;
+    fn signature_bytes(&self) -> &SignatureBytes;
 
-    /// Verify that `signature_bytes` is a signature created by `verifying_key` over `message_bytes`.
-    fn is_correct(&self, verifying_key: &VerifyingKey) -> bool {
-        let signature = Signature::from_bytes(&self.signature_bytes().bytes());
-        verifying_key
-            .verify(&self.message_bytes(), &signature)
-            .is_ok()
+    /// Verify that `signature_bytes` is a signature created by `key` over `message_bytes`.
+    ///
+    /// MIRASET PATCH #24: `key` is the signer's hybrid key, looked up in the validator set by the
+    /// sender's identity ([`ValidatorSetState::validator_key`]); upstream took the sender's
+    /// Ed25519 key itself.
+    fn is_correct(&self, key: &PqPublicKey) -> bool {
+        verify_validator_signature(key, &self.message_bytes(), self.signature_bytes())
     }
 }
 

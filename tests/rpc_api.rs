@@ -1,6 +1,5 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use miraset_chain::core::types::{ComputeReceipt, NetworkId, Transaction};
 use miraset_chain::crypto::PqSigningKey;
@@ -23,8 +22,8 @@ use tower::ServiceExt;
 /// `NodeConfig`'s default chain id.
 const TEST_CHAIN_ID: u64 = 1337;
 
-fn validator() -> SigningKey {
-    SigningKey::from_bytes(&[7u8; 32])
+fn validator() -> PqSigningKey {
+    PqSigningKey::from_seed(&[7u8; 32])
 }
 
 /// Genesis accounts of `setup_test_node`.
@@ -46,7 +45,7 @@ fn test_network() -> NetworkId {
     network_id_for(
         TEST_CHAIN_ID,
         &UNSALTED_GENESIS,
-        &[(validator().verifying_key(), 100)],
+        &[(validator().public_key().clone(), 100)],
         &refs,
         &Pocc::default().params(),
     )
@@ -106,7 +105,7 @@ async fn post<T: serde::Serialize>(app: &axum::Router, path: &str, body: &T) -> 
 
 fn setup_test_node() -> (Arc<MirasetNode<MemKVStore, ChannelNetwork>>, u64) {
     let keypair = validator();
-    let vk = keypair.verifying_key();
+    let vk = keypair.public_key().validator_id();
     let hub = ChannelNetworkHub::new();
     let network = ChannelNetwork::new(vk, hub);
     let kv_store = MemKVStore::new();
@@ -118,7 +117,7 @@ fn setup_test_node() -> (Arc<MirasetNode<MemKVStore, ChannelNetwork>>, u64) {
     init_genesis_with_params(
         kv_store.clone(),
         TEST_CHAIN_ID,
-        &[(vk, 100)],
+        &[(keypair.public_key().clone(), 100)],
         &initial_accounts,
         &pocc.params(),
     );

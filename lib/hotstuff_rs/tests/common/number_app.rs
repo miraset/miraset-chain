@@ -13,13 +13,14 @@ use hotstuff_rs::{
     },
     block_tree::{accessors::public::BlockTreeSnapshot, pluggables::KVGet},
     types::{
-        crypto_primitives::{CryptoHasher, Digest, VerifyingKey},
+        crypto_primitives::{CryptoHasher, Digest},
         data_types::{CryptoHash, Data, Datum, Power},
         update_sets::{AppStateUpdates, ValidatorSetUpdates},
     },
 };
 
-use crate::common::{mem_db::MemDB, verifying_key_bytes::VerifyingKeyBytes};
+use crate::common::mem_db::MemDB;
+use hotstuff_rs::types::hybrid_signature::PqPublicKey;
 
 /// A simple implementation of [`App`] for use in integration tests.
 ///
@@ -48,11 +49,12 @@ pub enum NumberAppTransaction {
 
     /// Add a new validator with the specified verifying key and power or change the power of an existing
     /// validator.
-    SetValidator(VerifyingKeyBytes, Power),
+    /// MIRASET PATCH #24: the validator's tagged hybrid public key.
+    SetValidator(Vec<u8>, Power),
 
     /// Delete an existing validator. If the specified validator does not exist, this transaction is a no-
     /// op.
-    DeleteValidator(VerifyingKeyBytes),
+    DeleteValidator(Vec<u8>),
 }
 
 // The key in the app state where the "number" is stored.
@@ -181,12 +183,12 @@ impl NumberApp {
                 NumberAppTransaction::SetValidator(validator, power) => {
                     validator_set_updates
                         .get_or_insert(ValidatorSetUpdates::new())
-                        .insert(VerifyingKey::from_bytes(validator).unwrap(), *power);
+                        .insert(PqPublicKey::from_bytes(validator).unwrap(), *power);
                 }
                 NumberAppTransaction::DeleteValidator(validator) => {
                     validator_set_updates
                         .get_or_insert(ValidatorSetUpdates::new())
-                        .delete(VerifyingKey::from_bytes(validator).unwrap());
+                        .delete(PqPublicKey::from_bytes(validator).unwrap());
                 }
             }
         }

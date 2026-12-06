@@ -1,9 +1,7 @@
 use std::{thread, time::Duration};
 
-use rand_core::OsRng;
-
 use hotstuff_rs::types::{
-    crypto_primitives::SigningKey, data_types::Power, update_sets::ValidatorSetUpdates,
+    data_types::Power, hybrid_signature::PqSigningKey, update_sets::ValidatorSetUpdates,
 };
 
 use common::{logging::log_with_context, number_app::NumberApp};
@@ -21,11 +19,10 @@ fn progress_and_validator_set_update_test() {
     // 1. Initialize test components.
 
     // 1.1. Create signing keys for 3 replicas.
-    let mut csprg = OsRng {};
-    let keypairs: Vec<SigningKey> = (0..3).map(|_| SigningKey::generate(&mut csprg)).collect();
+    let keypairs: Vec<PqSigningKey> = (0..3).map(|_| PqSigningKey::generate()).collect();
 
     // 1.2. Create a mock network connecting the 3 replicas.
-    let network_stubs = mock_network(keypairs.iter().map(|kp| kp.verifying_key()));
+    let network_stubs = mock_network(keypairs.iter().map(|kp| kp.public_key().validator_id()));
 
     // 1.3. Initialize the app state of the Number App to 0.
     let init_as = NumberApp::initial_app_state();
@@ -33,7 +30,7 @@ fn progress_and_validator_set_update_test() {
     // 1.4. Initialize the validator set of the cluster to initially contain only the replica with index 0.
     let init_vs_updates = {
         let mut vs_updates = ValidatorSetUpdates::new();
-        vs_updates.insert(keypairs[0].verifying_key(), Power::new(1));
+        vs_updates.insert(keypairs[0].public_key().clone(), Power::new(1));
         vs_updates
     };
 
@@ -68,9 +65,9 @@ fn progress_and_validator_set_update_test() {
 
     // 3.1. Submit 2 Set Validator transactions to the initial validator to register the rest (2) of the peers.
     log_with_context(None, "Submitting 2 set validator transactions to the initial validator to register the rest (2) of the peers.");
-    let node_1 = nodes[1].verifying_key();
+    let node_1 = nodes[1].public_key();
     nodes[0].submit_transaction(NumberAppTransaction::SetValidator(node_1, Power::new(1)));
-    let node_2 = nodes[2].verifying_key();
+    let node_2 = nodes[2].public_key();
     nodes[0].submit_transaction(NumberAppTransaction::SetValidator(node_2, Power::new(1)));
 
     // 3.2. Poll the validator set of every replica until we have 3 validators.

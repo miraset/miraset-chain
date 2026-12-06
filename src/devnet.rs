@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::PqSigningKey;
 pub use crate::keys::{
-    generate_account_key_file, generate_signing_key, read_account_key_file, read_key_file,
-    write_key_file,
+    generate_account_key_file, generate_key_file, read_account_key_file, read_key_file,
 };
 
 pub const GENESIS_FILE: &str = "genesis.json";
@@ -106,12 +105,11 @@ pub fn init_devnet(spec: &DevnetSpec<'_>) -> Result<bool, String> {
 
     let mut validators = Vec::with_capacity(spec.validators);
     for index in 0..spec.validators {
-        let key = generate_signing_key();
         let key_path = spec_validator_key_path(spec, index);
         ensure_key_dir(&key_path)?;
-        write_key_file(&key_path, &key)?;
+        let key = generate_key_file(&key_path)?;
         validators.push(GenesisValidator {
-            pubkey: hex::encode(key.verifying_key().to_bytes()),
+            pubkey: key.public_key().to_hex(),
             power: VALIDATOR_POWER,
             p2p_addr: spec.p2p_addr_template.replace("{i}", &index.to_string()),
         });
@@ -171,10 +169,7 @@ mod tests {
         assert_eq!(genesis.validators.len(), 5);
         for (index, validator) in genesis.validators.iter().enumerate() {
             let key = read_key_file(&validator_key_path(dir.path(), index)).unwrap();
-            assert_eq!(
-                validator.pubkey,
-                hex::encode(key.verifying_key().to_bytes())
-            );
+            assert_eq!(validator.pubkey, key.public_key().to_hex());
             assert_eq!(validator.p2p_addr, format!("node{index}:9948"));
         }
         let faucet = read_account_key_file(&dir.path().join(FAUCET_KEY_FILE)).unwrap();
@@ -211,10 +206,7 @@ mod tests {
             let entries: Vec<_> = std::fs::read_dir(&node_dir).unwrap().collect();
             assert_eq!(entries.len(), 1, "exactly one key per node directory");
             let key = read_key_file(&spec_validator_key_path(&with_keys, index)).unwrap();
-            assert_eq!(
-                validator.pubkey,
-                hex::encode(key.verifying_key().to_bytes())
-            );
+            assert_eq!(validator.pubkey, key.public_key().to_hex());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

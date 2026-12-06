@@ -6,7 +6,7 @@ use std::{
 };
 
 use borsh::BorshDeserialize;
-use ed25519_dalek::SigningKey;
+use hotstuff_rs::types::hybrid_signature::PqSigningKey;
 use hotstuff_rs::{
     events::{
         CommitBlockEvent, InsertBlockEvent, PhaseVoteEvent, ReceiveProposalEvent,
@@ -37,6 +37,7 @@ use super::logging::{first_seven_base64_chars, log_with_context};
 /// [`verifying_key`](Self::verifying_key), [`committed_validator_set`](Self::committed_validator_set)).
 pub(crate) struct Node {
     verifying_key: VerifyingKeyBytes,
+    public_key: Vec<u8>,
     tx_queue: Arc<Mutex<Vec<NumberAppTransaction>>>,
     replica: Replica<MemDB>,
 }
@@ -49,7 +50,7 @@ impl Node {
     /// The replica in the returned `Node` starts working immediately, and is automatically shut down when
     /// the node is dropped.
     pub(crate) fn new(
-        keypair: SigningKey,
+        keypair: PqSigningKey,
         network_stub: NetworkStub,
         init_as_updates: AppStateUpdates,
         init_vs_updates: ValidatorSetUpdates,
@@ -62,7 +63,8 @@ impl Node {
 
         Replica::initialize(kv_store.clone(), init_as_updates, init_vs_state);
 
-        let verifying_key = keypair.verifying_key().to_bytes();
+        let verifying_key = keypair.public_key().validator_id().to_bytes();
+        let public_key = keypair.public_key().as_bytes().to_vec();
         let tx_queue = Arc::new(Mutex::new(Vec::new()));
 
         let configuration = Configuration::builder()
@@ -97,6 +99,7 @@ impl Node {
 
         Node {
             verifying_key,
+            public_key,
             replica,
             tx_queue,
         }
@@ -128,6 +131,11 @@ impl Node {
             .snapshot()
             .highest_view_entered()
             .expect("should have been able to get the highest view entered from the block tree")
+    }
+
+    /// The node's tagged hybrid public key (MIRASET PATCH #24).
+    pub(crate) fn public_key(&self) -> Vec<u8> {
+        self.public_key.clone()
     }
 
     /// Query the verifying key of the node.

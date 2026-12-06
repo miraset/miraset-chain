@@ -149,6 +149,7 @@ mod tests {
     use super::*;
     use crate::consensus::signing_guard::tests::vote;
     use crate::consensus::signing_guard::{GuardIdentity, OpenMode};
+    use crate::crypto::PqSigningKey;
     use hotstuff_rs::hotstuff::types::Phase;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -195,7 +196,9 @@ mod tests {
         .unwrap();
         let recorder = Recorder::default();
         let net = GuardedNetwork::new(recorder.clone(), guard, SafetyHalt::new());
-        let peer = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key();
+        let peer = PqSigningKey::from_seed(&[3u8; 32])
+            .public_key()
+            .validator_id();
         (dir, recorder, net, peer)
     }
 

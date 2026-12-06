@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::types::crypto_primitives::verify_validator_signature;
 use borsh::{BorshDeserialize, BorshSerialize};
-use ed25519_dalek::Verifier;
 
 use super::messages::PhaseVote;
 use crate::{
@@ -152,7 +152,11 @@ impl Certificate for PhaseCertificate {
             return false;
         }
 
-        // Check whether every signature is correct and tally up their powers.
+        // Check whether every signature is correct and tally up their powers. MIRASET PATCH #24:
+        // each signature is checked against its validator's hybrid key in `validator_set`.
+        let message = &(self.chain_id, self.view, self.block, self.phase)
+            .try_to_vec()
+            .unwrap();
         let mut total_power: TotalPower = TotalPower::new(0);
         for (signature, (signer, power)) in self
             .signatures
@@ -160,25 +164,14 @@ impl Certificate for PhaseCertificate {
             .zip(validator_set.validators_and_powers())
         {
             if let Some(signature) = signature {
-                if let Ok(signature) = Signature::from_slice(&signature.bytes()) {
-                    if signer
-                        .verify(
-                            &(self.chain_id, self.view, self.block, self.phase)
-                                .try_to_vec()
-                                .unwrap(),
-                            &signature,
-                        )
-                        .is_ok()
-                    {
-                        total_power += power;
-                    } else {
-                        // pc contains incorrect signature.
-                        return false;
-                    }
-                } else {
+                let correct = validator_set
+                    .key(&signer)
+                    .is_some_and(|key| verify_validator_signature(key, &message, signature));
+                if !correct {
                     // pc contains incorrect signature.
                     return false;
                 }
+                total_power += power;
             }
         }
 

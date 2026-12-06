@@ -1,10 +1,10 @@
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::block_sync::messages::{BlockSyncMessage, BlockSyncRequest};
 use hotstuff_rs::networking::messages::Message;
 use hotstuff_rs::networking::network::Network;
 use hotstuff_rs::types::data_types::{BlockHeight, ChainID};
 use miraset_chain::core::NetworkId;
-use miraset_chain::network::{TcpNetwork, TransportIdentity};
+use miraset_chain::crypto::PqSigningKey;
+use miraset_chain::network::{TcpNetwork, TransportIdentity, validator_key_map};
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::thread;
@@ -17,13 +17,13 @@ fn free_port() -> u16 {
 
 #[test]
 fn test_tcp_network_direct_send_and_broadcast() {
-    let sk1 = SigningKey::from_bytes(&[1u8; 32]);
-    let vk1 = sk1.verifying_key();
+    let sk1 = PqSigningKey::from_seed(&[1u8; 32]);
+    let vk1 = sk1.public_key().validator_id();
     let port1 = free_port();
     let addr1 = format!("127.0.0.1:{}", port1).parse().unwrap();
 
-    let sk2 = SigningKey::from_bytes(&[2u8; 32]);
-    let vk2 = sk2.verifying_key();
+    let sk2 = PqSigningKey::from_seed(&[2u8; 32]);
+    let vk2 = sk2.public_key().validator_id();
     let port2 = free_port();
     let addr2 = format!("127.0.0.1:{}", port2).parse().unwrap();
 
@@ -31,8 +31,9 @@ fn test_tcp_network_direct_send_and_broadcast() {
     peer_map.insert(vk1, addr1);
     peer_map.insert(vk2, addr2);
 
-    let identity = |key: &SigningKey| {
-        TransportIdentity::for_key(key.clone(), 42, NetworkId::from_bytes([0u8; 32])).unwrap()
+    let identity = |key: &PqSigningKey| {
+        let keys = validator_key_map([sk1.public_key(), sk2.public_key()]);
+        TransportIdentity::for_key(key.clone(), 42, NetworkId::from_bytes([0u8; 32]), keys).unwrap()
     };
     let (mut net1, runtime1) = TcpNetwork::bind(identity(&sk1), addr1, peer_map.clone()).unwrap();
     let (mut net2, runtime2) = TcpNetwork::bind(identity(&sk2), addr2, peer_map).unwrap();

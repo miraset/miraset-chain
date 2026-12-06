@@ -5,15 +5,16 @@
 //! genesis validator key; anything else is refused and counted, and never reaches the replica.
 
 use borsh::BorshSerialize;
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::hotstuff::messages::{HotStuffMessage, Proposal};
 use hotstuff_rs::hotstuff::types::PhaseCertificate;
 use hotstuff_rs::networking::messages::Message;
 use hotstuff_rs::networking::network::Network;
 use hotstuff_rs::types::block::Block;
+use hotstuff_rs::types::crypto_primitives::VerifyingKey;
 use hotstuff_rs::types::data_types::{BlockHeight, ChainID, CryptoHash, Data, ViewNumber};
 use miraset_chain::core::NetworkId;
-use miraset_chain::network::{Rejection, TcpNetwork, TransportIdentity};
+use miraset_chain::crypto::{PqPublicKey, PqSigningKey};
+use miraset_chain::network::{Rejection, TcpNetwork, TransportIdentity, validator_key_map};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -24,8 +25,13 @@ const CHAIN: u64 = 77;
 const NETWORK: NetworkId = NetworkId::from_bytes([3u8; 32]);
 const WAIT: Duration = Duration::from_secs(10);
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+/// Genesis lists validators 1 and 2; 9 is the outsider and is not in it.
+fn genesis_keys() -> HashMap<VerifyingKey, PqPublicKey> {
+    validator_key_map([key(1).public_key(), key(2).public_key()])
+}
+
+fn key(seed: u8) -> PqSigningKey {
+    PqSigningKey::from_seed(&[seed; 32])
 }
 
 fn free_addr() -> SocketAddr {
@@ -39,10 +45,10 @@ fn free_addr() -> SocketAddr {
 fn victim() -> (TcpNetwork, impl Drop, SocketAddr) {
     let addr = free_addr();
     let peers = HashMap::from([
-        (key(1).verifying_key(), addr),
-        (key(2).verifying_key(), free_addr()),
+        (key(1).public_key().validator_id(), addr),
+        (key(2).public_key().validator_id(), free_addr()),
     ]);
-    let identity = TransportIdentity::for_key(key(1), CHAIN, NETWORK).unwrap();
+    let identity = TransportIdentity::for_key(key(1), CHAIN, NETWORK, genesis_keys()).unwrap();
     let (net, runtime) = TcpNetwork::bind(identity, addr, peers).unwrap();
     thread::sleep(Duration::from_millis(100));
     (net, runtime, addr)
@@ -94,7 +100,7 @@ fn test_raw_spoofed_leader_proposal_never_reaches_the_replica() {
         .unwrap()
         .to_be_bytes()
         .to_vec();
-    frame.extend_from_slice(&key(2).verifying_key().to_bytes());
+    frame.extend_from_slice(&key(2).public_key().validator_id().to_bytes());
     frame.extend_from_slice(&body);
 
     let mut stream = TcpStream::connect(addr).unwrap();
@@ -120,16 +126,16 @@ fn test_noise_capable_outsider_is_refused() {
     // The outsider runs a full transport of its own that lists the victim as a peer.
     let outsider_addr = free_addr();
     let outsider_peers = HashMap::from([
-        (key(9).verifying_key(), outsider_addr),
-        (key(1).verifying_key(), victim_addr),
+        (key(9).public_key().validator_id(), outsider_addr),
+        (key(1).public_key().validator_id(), victim_addr),
     ]);
-    let identity = TransportIdentity::for_key(key(9), CHAIN, NETWORK).unwrap();
+    let identity = TransportIdentity::for_key(key(9), CHAIN, NETWORK, genesis_keys()).unwrap();
     let (mut outsider, _outsider_runtime) =
         TcpNetwork::bind(identity, outsider_addr, outsider_peers).unwrap();
     let deadline = Instant::now() + WAIT;
     while net.rejections().get(Rejection::UnknownValidator) == 0 {
         assert!(Instant::now() < deadline, "outsider never refused");
-        outsider.send(key(1).verifying_key(), spoofed_proposal());
+        outsider.send(key(1).public_key().validator_id(), spoofed_proposal());
         thread::sleep(Duration::from_millis(100));
     }
     nothing_delivered(&mut net, Duration::from_millis(500));

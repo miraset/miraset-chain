@@ -3,11 +3,12 @@
 //! A real tonic server (`miraset_chain::signer::serve`) runs on its own runtime thread; the
 //! client is the `RemoteSigner` the validator uses.
 
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::hotstuff::types::Phase;
+use hotstuff_rs::types::crypto_primitives::verify_validator_signature;
 use hotstuff_rs::types::data_types::{BlockHeight, ChainID, CryptoHash, ViewNumber};
 use hotstuff_rs::types::signer::{LocalKeySigner, SignError, SignRequest, ValidatorSigner};
 use miraset_chain::consensus::{GuardIdentity, GuardedSigner, OpenMode, SafetyHalt, SigningGuard};
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
@@ -25,8 +26,8 @@ use tokio::sync::oneshot;
 const CHAIN: u64 = 1337;
 const WAIT: Duration = Duration::from_secs(20);
 
-fn key() -> SigningKey {
-    SigningKey::from_bytes(&[71u8; 32])
+fn key() -> PqSigningKey {
+    PqSigningKey::from_seed(&[71u8; 32])
 }
 
 struct Server {
@@ -43,7 +44,7 @@ impl Server {
             &dir.path().join("guard.redb"),
             GuardIdentity {
                 chain_id: CHAIN,
-                validator: key().verifying_key().to_bytes(),
+                validator: key().public_key().validator_id().to_bytes(),
                 genesis_hash: [0u8; 32],
             },
             OpenMode::CreateIfMissing,
@@ -101,7 +102,7 @@ impl Drop for Server {
 fn expect() -> RemoteSignerExpectation {
     RemoteSignerExpectation {
         chain_id: CHAIN,
-        validator: Some(key().verifying_key().to_bytes()),
+        validator: Some(key().public_key().clone()),
     }
 }
 
@@ -121,7 +122,7 @@ fn locked_vote(chain: u64, view: u64, block: u8, justify: u64, locked: u64) -> S
 }
 
 #[test]
-fn test_remote_signatures_equal_local_signatures() {
+fn test_remote_signatures_verify_like_local_signatures() {
     let server = Server::start();
     let remote = server.client();
     let local = LocalKeySigner::new(key());
@@ -143,9 +144,18 @@ fn test_remote_signatures_equal_local_signatures() {
             not_after: 1_800_000_000,
         },
     ];
+    // Hedged ML-DSA signing gives a different signature each time, so compare by verification:
+    // the remote signer signs the same bytes, under the same domain and key, as a local one.
+    let key = local.public_key();
     for request in &requests {
+        let bytes = request.signing_bytes();
         let ours = remote.sign(request).unwrap();
-        assert_eq!(ours.bytes(), local.sign(request).unwrap().bytes());
+        assert!(verify_validator_signature(&key, &bytes, &ours));
+        assert!(verify_validator_signature(
+            &key,
+            &bytes,
+            &local.sign(request).unwrap()
+        ));
     }
 }
 
@@ -241,7 +251,7 @@ fn test_connect_rejects_wrong_pin_and_missing_socket() {
     let server = Server::start();
     let wrong_pin = RemoteSignerExpectation {
         chain_id: CHAIN,
-        validator: Some([1u8; 32]),
+        validator: Some(PqSigningKey::from_seed(&[1u8; 32]).public_key().clone()),
     };
     assert!(RemoteSigner::connect(&server.socket, &wrong_pin).is_err());
     let wrong_chain = RemoteSignerExpectation {
@@ -272,9 +282,10 @@ fn test_client_can_be_dropped_inside_an_async_runtime() {
 fn test_validator_with_remote_signer_finalizes_blocks() {
     let server = Server::start();
     let remote = Arc::new(server.client());
-    let vk = remote.public_key();
+    let public = remote.public_key();
+    let vk = public.validator_id();
     let store = MemKVStore::new();
-    init_genesis(store.clone(), &[(vk, 100)], &[("alice", 1_000)]);
+    init_genesis(store.clone(), &[(public, 100)], &[("alice", 1_000)]);
     let config = NodeConfig::devnet_with_signer(remote);
     let network = ChannelNetwork::new(vk, ChannelNetworkHub::new());
     let node = MirasetNode::start(config, store, network, Mempool::new());

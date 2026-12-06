@@ -13,6 +13,8 @@ use std::{
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
+use super::hybrid_signature::{PqSignature, SIGNATURE_BYTES};
+
 /// Number that uniquely identifies a blockchain.
 ///
 /// Every block in the same block tree should share the same `ChainID`, which in turn should be unique
@@ -159,22 +161,46 @@ impl Debug for CryptoHash {
     }
 }
 
-/// Ed25519 digital signature.
+/// MIRASET PATCH #24: a validator's hybrid Ed25519 + ML-DSA-65 signature
+/// ([`hybrid_signature`](super::hybrid_signature), tagged encoding, 3 374 bytes). Upstream
+/// wrapped a 64-byte Ed25519 signature.
 ///
-/// Within HotStuff-rs, these are produced using the [`ed25519_dalek`] crate, whose main definitions
-/// are re-exported from the [`crypto_primitives`](super::crypto_primitives) module.
-#[derive(Clone, Copy, PartialEq, Eq, BorshDeserialize, BorshSerialize)]
-pub struct SignatureBytes([u8; 64]);
+/// Borsh writes the fixed-length bytes without a length prefix; reading checks the tag. Whether
+/// the signature verifies is checked where it is used, against the signer's key in the validator
+/// set.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignatureBytes(PqSignature);
 
 impl SignatureBytes {
-    /// Create a new `SignatureBytes` wrapping `bytes`.
-    pub(crate) fn new(bytes: [u8; 64]) -> Self {
-        Self(bytes)
+    /// Wrap a hybrid signature.
+    pub fn new(signature: PqSignature) -> Self {
+        Self(signature)
     }
 
-    /// Get the inner `[u8; 64]` value of this `CryptoHash`.
-    pub const fn bytes(&self) -> [u8; 64] {
-        self.0
+    /// The tagged encoding.
+    pub fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    /// The signature.
+    pub fn signature(&self) -> &PqSignature {
+        &self.0
+    }
+}
+
+impl BorshSerialize for SignatureBytes {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(self.0.as_bytes())
+    }
+}
+
+impl BorshDeserialize for SignatureBytes {
+    fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let mut bytes = vec![0u8; SIGNATURE_BYTES];
+        reader.read_exact(&mut bytes)?;
+        PqSignature::from_bytes(&bytes)
+            .map(Self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
     }
 }
 

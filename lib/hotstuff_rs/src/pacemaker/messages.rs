@@ -129,8 +129,8 @@ impl SignedMessage for TimeoutVote {
         (self.chain_id, self.view).try_to_vec().unwrap()
     }
 
-    fn signature_bytes(&self) -> SignatureBytes {
-        self.signature
+    fn signature_bytes(&self) -> &SignatureBytes {
+        &self.signature
     }
 }
 

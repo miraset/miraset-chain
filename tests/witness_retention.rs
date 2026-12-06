@@ -3,7 +3,6 @@
 //! its blocks still prove which transactions happened, and a validator that was behind syncs
 //! the pruned blocks from it and reaches the same state.
 
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::block_tree::pluggables::{KVGet, KVStore};
 use miraset_chain::core::types::{BlockPayload, Transaction};
 use miraset_chain::crypto::PqSigningKey;
@@ -37,8 +36,8 @@ fn sender() -> PqSigningKey {
 }
 
 fn start(
-    key: &SigningKey,
-    validators: &[(ed25519_dalek::VerifyingKey, u64)],
+    key: &PqSigningKey,
+    validators: &[(miraset_chain::crypto::PqPublicKey, u64)],
     hub: &ChannelNetworkHub,
     retention: Option<Duration>,
 ) -> (Node, MemKVStore) {
@@ -49,7 +48,7 @@ fn start(
         witness_retention: retention,
         ..NodeConfig::devnet(key.clone())
     };
-    let network = ChannelNetwork::new(key.verifying_key(), hub.clone());
+    let network = ChannelNetwork::new(key.public_key().validator_id(), hub.clone());
     let node = MirasetNode::start(config, kv.clone(), network, Mempool::new());
     (node, kv)
 }
@@ -85,8 +84,8 @@ fn blocks_with_transactions(node: &Node, store: &MemKVStore) -> Vec<(u64, usize)
 
 #[test]
 fn test_old_witnesses_are_dropped_and_bodies_kept() {
-    let key = SigningKey::from_bytes(&[71u8; 32]);
-    let validators = [(key.verifying_key(), 1)];
+    let key = PqSigningKey::from_seed(&[71u8; 32]);
+    let validators = [(key.public_key().clone(), 1)];
     let hub = ChannelNetworkHub::new();
     let (node, store) = start(&key, &validators, &hub, Some(RETENTION));
     wait("first commit", || node.highest_committed_height().is_some());
@@ -118,8 +117,8 @@ fn test_old_witnesses_are_dropped_and_bodies_kept() {
 
 #[test]
 fn test_without_retention_every_witness_is_kept() {
-    let key = SigningKey::from_bytes(&[72u8; 32]);
-    let validators = [(key.verifying_key(), 1)];
+    let key = PqSigningKey::from_seed(&[72u8; 32]);
+    let validators = [(key.public_key().clone(), 1)];
     let hub = ChannelNetworkHub::new();
     let (node, store) = start(&key, &validators, &hub, None);
     wait("first commit", || node.highest_committed_height().is_some());
@@ -138,10 +137,10 @@ fn test_without_retention_every_witness_is_kept() {
 /// reaches the same state.
 #[test]
 fn test_a_lagging_validator_syncs_pruned_blocks() {
-    let keys: Vec<SigningKey> = (0..5u8)
-        .map(|i| SigningKey::from_bytes(&[80 + i; 32]))
+    let keys: Vec<PqSigningKey> = (0..5u8)
+        .map(|i| PqSigningKey::from_seed(&[80 + i; 32]))
         .collect();
-    let validators: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 1)).collect();
+    let validators: Vec<_> = keys.iter().map(|k| (k.public_key().clone(), 1)).collect();
     let hub = ChannelNetworkHub::new();
     let nodes: Vec<(Node, MemKVStore)> = keys[..4]
         .iter()

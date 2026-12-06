@@ -10,13 +10,18 @@
 //! see *what* it signs: it can apply slashing protection before a phase-vote signature exists,
 //! and it never signs arbitrary bytes for the node.
 //!
-//! [`SignRequest::signing_bytes`] reproduces the exact borsh encodings upstream signed, so
-//! signatures and the wire format are unchanged.
+//! [`SignRequest::signing_bytes`] reproduces the exact borsh encodings upstream signed.
+//!
+//! MIRASET PATCH #24: validators sign with the hybrid Ed25519 + ML-DSA-65 scheme (vault ADR-0018
+//! item 5) over [`validator_signing_message`] of those bytes. ML-DSA signs in hedged mode, so
+//! signing the same request twice gives two different, equally valid signatures.
 
 use std::fmt;
 
 use borsh::BorshSerialize;
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+
+use crate::types::crypto_primitives::validator_signing_message;
+use crate::types::hybrid_signature::{PqPublicKey, PqSigningKey};
 
 use crate::hotstuff::types::Phase;
 use crate::types::data_types::{BlockHeight, ChainID, CryptoHash, SignatureBytes, ViewNumber};
@@ -40,7 +45,8 @@ pub enum SignRequest {
         justify_view: ViewNumber,
         locked_view: ViewNumber,
     },
-    /// A pacemaker timeout vote. Deterministic Ed25519 makes re-signing byte-identical.
+    /// A pacemaker timeout vote. It cannot equivocate; re-signing gives a different but equally
+    /// valid signature (hedged ML-DSA).
     TimeoutVote { chain_id: ChainID, view: ViewNumber },
     /// A block sync server's advertisement of its highest committed height.
     AdvertiseBlock {
@@ -62,8 +68,26 @@ pub enum SignRequest {
 /// Domain prefix of [`SignRequest::TransportIdentity`] signing bytes.
 pub const TRANSPORT_IDENTITY_DOMAIN: &[u8] = b"MIRASET:P2P-ID:v1";
 
+/// MIRASET PATCH #24: domain prefix of block advertisement signing bytes. Upstream signed
+/// `(chain_id, height)`, the same 16 bytes as a timeout vote's `(chain_id, view)`, so an
+/// advertisement for height H was also a timeout vote for view H.
+pub const ADVERTISE_BLOCK_DOMAIN: &[u8] = b"MIRASET:ADVERTISE-BLOCK:v1";
+
+/// The signing bytes of a block advertisement: [`ADVERTISE_BLOCK_DOMAIN`] ‖ Borsh
+/// `(chain_id, highest_committed_block_height)`.
+pub fn advertise_block_signing_bytes(chain_id: ChainID, height: BlockHeight) -> Vec<u8> {
+    let mut bytes = ADVERTISE_BLOCK_DOMAIN.to_vec();
+    bytes.extend_from_slice(
+        &(chain_id, height)
+            .try_to_vec()
+            .expect("borsh encoding of fixed-size values cannot fail"),
+    );
+    bytes
+}
+
 impl SignRequest {
-    /// The bytes that are signed, identical to upstream `hotstuff_rs` 0.4.0.
+    /// The bytes that are signed, identical to upstream `hotstuff_rs` 0.4.0 except for block
+    /// advertisements (domain-separated, MIRASET PATCH #24) and transport identities (patch #14).
     pub fn signing_bytes(&self) -> Vec<u8> {
         let encoded = match self {
             SignRequest::PhaseVote {
@@ -77,7 +101,10 @@ impl SignRequest {
             SignRequest::AdvertiseBlock {
                 chain_id,
                 highest_committed_block_height,
-            } => (*chain_id, *highest_committed_block_height).try_to_vec(),
+            } => Ok(advertise_block_signing_bytes(
+                *chain_id,
+                *highest_committed_block_height,
+            )),
             SignRequest::TransportIdentity {
                 chain_id,
                 noise_static_pubkey,
@@ -128,31 +155,32 @@ impl std::error::Error for SignError {}
 
 /// A validator's signing authority.
 pub trait ValidatorSigner: Send + Sync {
-    /// The validator's public key. Must not change for the lifetime of the signer.
-    fn public_key(&self) -> VerifyingKey;
+    /// The validator's hybrid public key. Must not change for the lifetime of the signer. Its
+    /// Ed25519 component ([`PqPublicKey::validator_id`]) is the validator's identity.
+    fn public_key(&self) -> PqPublicKey;
 
     /// Sign `request`, or explain why not.
     fn sign(&self, request: &SignRequest) -> Result<SignatureBytes, SignError>;
 }
 
-/// In-process signer holding the secret key (`ed25519-dalek` zeroizes it on drop).
-pub struct LocalKeySigner(SigningKey);
+/// In-process signer holding the secret key (zeroized on drop).
+pub struct LocalKeySigner(PqSigningKey);
 
 impl LocalKeySigner {
-    pub fn new(key: SigningKey) -> Self {
+    pub fn new(key: PqSigningKey) -> Self {
         Self(key)
     }
 }
 
 impl ValidatorSigner for LocalKeySigner {
-    fn public_key(&self) -> VerifyingKey {
-        self.0.verifying_key()
+    fn public_key(&self) -> PqPublicKey {
+        self.0.public_key().clone()
     }
 
     fn sign(&self, request: &SignRequest) -> Result<SignatureBytes, SignError> {
-        Ok(SignatureBytes::new(
-            self.0.sign(&request.signing_bytes()).to_bytes(),
-        ))
+        Ok(SignatureBytes::new(self.0.sign(
+            &validator_signing_message(&request.signing_bytes()),
+        )))
     }
 }
 

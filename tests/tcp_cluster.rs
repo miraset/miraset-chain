@@ -10,13 +10,12 @@
 //! 4-validator scenario only expects progress to resume after restart; crash-tolerant liveness is
 //! exercised with n = 5 (four consecutive live leaders every five views).
 
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::types::data_types::{BlockHeight, CryptoHash};
 use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
 use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
-use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
+use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity, validator_key_map};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
 use miraset_chain::storage::RedbKVStore;
 use std::collections::HashMap;
@@ -42,7 +41,7 @@ struct RunningNode {
 }
 
 struct Cluster {
-    keys: Vec<SigningKey>,
+    keys: Vec<PqSigningKey>,
     addrs: Vec<SocketAddr>,
     db_paths: Vec<PathBuf>,
     nodes: Vec<Option<RunningNode>>,
@@ -71,11 +70,11 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
 impl Cluster {
     fn new(validators: usize, alice_addr: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        let keys: Vec<SigningKey> = (0..validators)
-            .map(|i| SigningKey::from_bytes(&[60 + i as u8; 32]))
+        let keys: Vec<PqSigningKey> = (0..validators)
+            .map(|i| PqSigningKey::from_seed(&[60 + i as u8; 32]))
             .collect();
         let addrs: Vec<SocketAddr> = (0..validators).map(|_| free_addr()).collect();
-        let validator_set: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 100)).collect();
+        let validator_set: Vec<_> = keys.iter().map(|k| (k.public_key().clone(), 100)).collect();
         let db_paths: Vec<PathBuf> = (0..validators)
             .map(|i| dir.path().join(format!("node{i}.redb")))
             .collect();
@@ -109,12 +108,13 @@ impl Cluster {
             .keys
             .iter()
             .zip(&self.addrs)
-            .map(|(k, a)| (k.verifying_key(), a.to_string()))
+            .map(|(k, a)| (k.public_key().validator_id(), a.to_string()))
             .collect();
         let identity = TransportIdentity::for_key(
             key.clone(),
             NodeConfig::devnet(key.clone()).chain_id,
             TRANSPORT_NETWORK,
+            validator_key_map(self.keys.iter().map(PqSigningKey::public_key)),
         )
         .expect("transport identity");
         let (network, runtime) = TcpNetwork::bind_with_hosts(identity, self.addrs[i], peers)

@@ -14,9 +14,9 @@
 //!   or reordered chunk fails decryption and closes the connection.
 
 use crate::core::NetworkId;
-use ed25519_dalek::{Signature, Verifier};
-use hotstuff_rs::types::crypto_primitives::VerifyingKey;
-use hotstuff_rs::types::data_types::ChainID;
+use crate::crypto::{PqPublicKey, PqSignature, PqSigningKey, SIGNATURE_BYTES};
+use hotstuff_rs::types::crypto_primitives::{VerifyingKey, verify_validator_signature};
+use hotstuff_rs::types::data_types::{ChainID, SignatureBytes};
 use hotstuff_rs::types::signer::{LocalKeySigner, SignRequest, ValidatorSigner};
 use snow::{HandshakeState, TransportState};
 use std::collections::HashMap;
@@ -37,10 +37,11 @@ const NOISE_MAX_MESSAGE: usize = 65_535;
 const NOISE_TAG: usize = 16;
 /// Plaintext bytes per encrypted transport chunk.
 pub(crate) const MAX_CHUNK_PLAINTEXT: usize = NOISE_MAX_MESSAGE - NOISE_TAG;
-/// Pre-authentication handshake messages are small; anything larger is refused unread.
-const MAX_HANDSHAKE_MESSAGE: usize = 1024;
+/// Pre-authentication handshake messages are small; anything larger is refused unread. 8 KiB
+/// since validators attest with hybrid signatures (3 374 bytes; vault ADR-0018 item 5).
+const MAX_HANDSHAKE_MESSAGE: usize = 8 * 1024;
 const KEY_BYTES: usize = 32;
-const SIGNATURE_BYTES: usize = 64;
+/// Identity (the Ed25519 component of the validator's hybrid key) ‖ not_after ‖ hybrid signature.
 const PAYLOAD_BYTES: usize = KEY_BYTES + 8 + SIGNATURE_BYTES;
 /// How long one attestation is valid, and when to re-attest.
 pub(crate) const ATTESTATION_LIFETIME: Duration = Duration::from_secs(600);
@@ -149,10 +150,10 @@ pub(crate) fn rejection_of(error: &io::Error) -> Option<Rejection> {
         .map(|RefusedError(reason)| *reason)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Attestation {
     not_after: u64,
-    signature: [u8; SIGNATURE_BYTES],
+    signature: SignatureBytes,
 }
 
 /// Background re-attestation: at most one in flight, retried no more often than
@@ -167,6 +168,9 @@ struct Refresh {
 pub struct TransportIdentity {
     signer: Arc<dyn ValidatorSigner>,
     validator: VerifyingKey,
+    /// Every validator's hybrid key by identity, from genesis: the only keys a peer's
+    /// attestation is checked against (never a key the peer sends).
+    validator_keys: Arc<HashMap<VerifyingKey, PqPublicKey>>,
     chain_id: u64,
     prologue: Vec<u8>,
     static_private: Zeroizing<Vec<u8>>,
@@ -183,6 +187,7 @@ impl TransportIdentity {
         signer: Arc<dyn ValidatorSigner>,
         chain_id: u64,
         network_id: NetworkId,
+        validator_keys: HashMap<VerifyingKey, PqPublicKey>,
     ) -> Result<Arc<Self>, String> {
         let builder = snow::Builder::new(noise_params());
         let keypair = builder
@@ -195,11 +200,12 @@ impl TransportIdentity {
             .map_err(|_| "noise static key is not 32 bytes".to_string())?;
         let mut prologue = PROLOGUE_DOMAIN.to_vec();
         prologue.extend_from_slice(network_id.as_bytes());
-        let validator = signer.public_key();
+        let validator = signer.public_key().validator_id();
         let attestation = attest(signer.as_ref(), chain_id, &static_public, unix_now())?;
         Ok(Arc::new(Self {
             signer,
             validator,
+            validator_keys: Arc::new(validator_keys),
             chain_id,
             prologue,
             static_private: Zeroizing::new(keypair.private),
@@ -211,11 +217,17 @@ impl TransportIdentity {
 
     /// Convenience for tests and single-process setups: an in-process key.
     pub fn for_key(
-        key: ed25519_dalek::SigningKey,
+        key: PqSigningKey,
         chain_id: u64,
         network_id: NetworkId,
+        validator_keys: HashMap<VerifyingKey, PqPublicKey>,
     ) -> Result<Arc<Self>, String> {
-        Self::new(Arc::new(LocalKeySigner::new(key)), chain_id, network_id)
+        Self::new(
+            Arc::new(LocalKeySigner::new(key)),
+            chain_id,
+            network_id,
+            validator_keys,
+        )
     }
 
     pub fn validator(&self) -> VerifyingKey {
@@ -226,17 +238,18 @@ impl TransportIdentity {
     /// expiry, a background refresh starts and the current one is used meanwhile.
     fn payload(&self) -> io::Result<Vec<u8>> {
         let now = unix_now();
-        let current = *self
+        let current = self
             .attestation
             .lock()
-            .map_err(|_| io::Error::other("attestation lock poisoned"))?;
+            .map_err(|_| io::Error::other("attestation lock poisoned"))?
+            .clone();
         if current.not_after.saturating_sub(now) < ATTESTATION_REFRESH_BEFORE.as_secs() {
             self.start_refresh(now);
         }
         let mut payload = Vec::with_capacity(PAYLOAD_BYTES);
         payload.extend_from_slice(&self.validator.to_bytes());
         payload.extend_from_slice(&current.not_after.to_be_bytes());
-        payload.extend_from_slice(&current.signature);
+        payload.extend_from_slice(current.signature.bytes());
         Ok(payload)
     }
 
@@ -350,8 +363,15 @@ impl TransportIdentity {
             .get_remote_static()
             .and_then(|key| key.try_into().ok())
             .ok_or_else(|| refused(Rejection::HandshakeFailed))?;
-        verify_attestation(payload, &remote_static, self.chain_id, peers, unix_now())
-            .map_err(|Refused(reason)| refused(reason))
+        verify_attestation(
+            payload,
+            &remote_static,
+            self.chain_id,
+            peers,
+            &self.validator_keys,
+            unix_now(),
+        )
+        .map_err(|Refused(reason)| refused(reason))
     }
 }
 
@@ -383,16 +403,29 @@ fn attest(
     tracing::info!(not_after, "transport identity attested");
     Ok(Attestation {
         not_after,
-        signature: signature.bytes(),
+        signature,
     })
 }
 
-/// Check a peer's handshake payload against the Noise static key it authenticated.
+/// Index hybrid validator keys by their identity (the Ed25519 component), as
+/// [`TransportIdentity::new`] takes them.
+pub fn validator_key_map<'a>(
+    keys: impl IntoIterator<Item = &'a PqPublicKey>,
+) -> HashMap<VerifyingKey, PqPublicKey> {
+    keys.into_iter()
+        .map(|key| (key.validator_id(), key.clone()))
+        .collect()
+}
+
+/// Check a peer's handshake payload against the Noise static key it authenticated. The
+/// signature must verify under the peer's hybrid key in `validator_keys` (genesis), looked up by
+/// the identity the payload names.
 pub(crate) fn verify_attestation(
     payload: &[u8],
     remote_static: &[u8; KEY_BYTES],
     chain_id: u64,
     peers: &HashMap<VerifyingKey, String>,
+    validator_keys: &HashMap<VerifyingKey, PqPublicKey>,
     now: u64,
 ) -> Result<VerifyingKey, Refused> {
     if payload.len() != PAYLOAD_BYTES {
@@ -402,9 +435,12 @@ pub(crate) fn verify_attestation(
     let (not_after_bytes, signature_bytes) = rest.split_at(8);
     let validator = VerifyingKey::from_bytes(key_bytes.try_into().expect("32 bytes"))
         .map_err(|_| Refused(Rejection::BadAttestation))?;
-    if !peers.contains_key(&validator) {
+    let Some(key) = validator_keys
+        .get(&validator)
+        .filter(|_| peers.contains_key(&validator))
+    else {
         return Err(Refused(Rejection::UnknownValidator));
-    }
+    };
     let not_after = u64::from_be_bytes(not_after_bytes.try_into().expect("8 bytes"));
     let longest = now
         .saturating_add(ATTESTATION_LIFETIME.as_secs())
@@ -418,10 +454,12 @@ pub(crate) fn verify_attestation(
         not_after,
     }
     .signing_bytes();
-    let signature = Signature::from_bytes(signature_bytes.try_into().expect("64 bytes"));
-    validator
-        .verify(&signed, &signature)
+    let signature = PqSignature::from_bytes(signature_bytes)
+        .map(SignatureBytes::new)
         .map_err(|_| Refused(Rejection::BadAttestation))?;
+    if !verify_validator_signature(key, &signed, &signature) {
+        return Err(Refused(Rejection::BadAttestation));
+    }
     Ok(validator)
 }
 

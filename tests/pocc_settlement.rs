@@ -3,7 +3,6 @@
 //! buggy proposer would), next to one valid receipt; only the valid one may settle, and the
 //! payment must move exactly `tokens × price` from the client to the worker's owner.
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::app::MirasetApp;
 use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
@@ -48,14 +47,20 @@ fn start_params(
     extra: &[(&str, u64)],
     params: &miraset_chain::core::types::ProtocolParams,
 ) -> MirasetNode<MemKVStore, ChannelNetwork> {
-    let validator = SigningKey::from_bytes(&[150; 32]);
-    let vk = validator.verifying_key();
+    let validator = PqSigningKey::from_seed(&[150; 32]);
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let parties = pocc.genesis_accounts();
     let mut accounts: Vec<(&str, u64)> = parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     accounts.push((client, CLIENT_BALANCE));
     accounts.extend_from_slice(extra);
-    init_genesis_with_params(kv.clone(), CHAIN_ID, &[(vk, 1)], &accounts, params);
+    init_genesis_with_params(
+        kv.clone(),
+        CHAIN_ID,
+        &[(validator.public_key().clone(), 1)],
+        &accounts,
+        params,
+    );
     let network = ChannelNetwork::new(vk, ChannelNetworkHub::new());
     let node = MirasetNode::start(NodeConfig::devnet(validator), kv, network, Mempool::new());
     pocc.network = node.network_id();

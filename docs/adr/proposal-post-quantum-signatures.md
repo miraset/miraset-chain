@@ -314,7 +314,8 @@ Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (sc
 - Re-run of the 8.5.3 measurements (S6).
 - Vault protocol ADR amending 0008 (Q4): vault ADR-0018, Accepted 2026-12-05. It settles the
   MSR-C payload as `class ‖ address (32)` (ADR-0017 had `class ‖ Ed25519 key (32)`).
-- Validator signatures (P1, P3, P5.1, P5.2): release gate before production use (ADR-0018 item 5).
+- Validator signatures (P1, P3, P5.1, P5.2): release gate before production use (ADR-0018 item
+  5); implemented in §12.
 - Per-byte signature fees and signature retention (P7): decided and implemented, §11.
 - Review findings left at LOW: `ProtocolParams` re-parses its listed keys on every lookup, and
   receipt signatures are verified serially without a cache.
@@ -356,3 +357,55 @@ of blocks is right".
 - **Not done**: the fee values (economics); certificates (QCs) are kept in full, which matters
   once validators sign with hybrid keys; the fee, block format and retention decisions are
   recorded in vault ADR-0019, Accepted 2026-12-05 (with the 7-day default window).
+
+## 12. Hybrid validator signatures (ADR-0018 item 5, 2026-12-06)
+
+Validators sign with the hybrid scheme of §10 (`hotstuff_rs` patch #24). Design choices were
+delegated to Engineering by the owner:
+
+- **Identity.** A validator is still identified by the Ed25519 half of its hybrid key
+  (`PqPublicKey::validator_id`). Leader order, peer maps, the signing guard and every map keyed
+  by validator stay as they were. The validator set stores the full hybrid key next to each
+  identity, and the network id hashes full keys (`MIRASET:VALIDATORS:v2`), so a genesis file
+  fixes both halves.
+- **What is signed.** Phase votes, timeout votes, block advertisements and transport
+  attestations, as `MIRASET:VALIDATOR:v1 ‖ upstream signing bytes`, so no validator signature
+  can be replayed as an account or receipt signature: no domain is a prefix of another
+  (`src/consensus/signer_tests.rs`).
+  QCs and timeout certificates are sets of these signatures (no aggregation; BLS12-381 is
+  dropped by ADR-0018). Block advertisements get their own domain (`MIRASET:ADVERTISE-BLOCK:v1`):
+  upstream signed the same bytes for an advertisement of height H and a timeout vote for view H
+  (review finding).
+- **Cost of forgeries.** Verification is AND, so a failed Ed25519 half rejects at once and a
+  forged signature (an unauthenticated handshake, a bad vote) never costs an ML-DSA check.
+- **Validator-set updates** (unused by miraset today, which has a static set): updates holding
+  two keys for one identity are refused, inserts apply in key order, and a delete must name
+  the stored key.
+- **Where keys come from.** A signature is always checked against the hybrid key that the
+  committed (or previous) validator set lists for the signer's identity, never against a key
+  the sender supplies. The transport attestation carries identity, expiry and signature; the
+  receiver checks it against the genesis key for that identity, so a peer that knows only an
+  Ed25519 key cannot attest. Block-sync servers are checked against the committed set or its
+  pending inserts.
+- **Sizes.** A signature is 3 374 bytes instead of 64. The handshake message bound grows from
+  1 KiB to 8 KiB. A certificate of five votes is about 17 KB; certificates are not pruned
+  (ADR-0019, open).
+- **Keys and CLI.** A validator key file still holds a 32-byte seed; it now derives a hybrid
+  key, so `pubkey`, genesis `validators[].pubkey` and `--validator-pubkey` take the 3 970-hex
+  hybrid key, and the remote signer serves it. Hybrid ML-DSA signing is hedged, so re-signing
+  a message gives a different signature; nothing relies on signature equality.
+- **Breaking.** Genesis format, network ids, the consensus and transport wire formats and the
+  storage schema (v3) change: recreate devnets and regenerate testnet genesis files.
+- **Known limits.** Transport trusts genesis keys only, which matches the static validator set;
+  a validator added by a future set update would need another key source. Certificates are
+  verified signature by signature (up to N ML-DSA checks per certificate from an authenticated
+  peer).
+
+Tests: `lib/hotstuff_rs/src/types/signer_tests.rs` (domain, round trip, wrong key),
+`src/network/noise_tests.rs` (attestation checked against the genesis hybrid key; a swapped
+ML-DSA half and a peer missing from genesis are refused), `src/signer/client.rs` (a signature
+without the validator domain is refused), and every consensus integration test, which now
+runs on hybrid validator keys.
+
+Not done: certificate pruning, re-measurement of throughput and storage (8.5.3) with hybrid
+validators, ACVP/Wycheproof vectors and fuzzing in CI.

@@ -68,20 +68,19 @@ mod files {
     fn test_round_trip_creates_owner_only_file_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("k.key");
-        let key = generate_signing_key();
-        write_key_file(&path, &key).unwrap();
+        let key = generate_key_file(&path).unwrap();
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(read_key_file(&path).unwrap().to_bytes(), key.to_bytes());
-        assert!(write_key_file(&path, &key).is_err(), "must not overwrite");
+        assert_eq!(read_key_file(&path).unwrap().public_key(), key.public_key());
+        assert!(generate_key_file(&path).is_err(), "must not overwrite");
     }
 
     #[test]
     fn test_read_refuses_symlink_even_to_a_valid_key() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real.key");
-        write_key_file(&target, &generate_signing_key()).unwrap();
+        generate_key_file(&target).unwrap();
         let link = dir.path().join("link.key");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
@@ -95,7 +94,7 @@ mod files {
         let elsewhere = dir.path().join("elsewhere");
         let link = dir.path().join("k.key");
         std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-        assert!(write_key_file(&link, &generate_signing_key()).is_err());
+        assert!(generate_key_file(&link).is_err());
         assert!(!elsewhere.exists(), "nothing written through the symlink");
     }
 
@@ -103,7 +102,7 @@ mod files {
     fn test_read_refuses_bad_mode_bad_length_and_oversized_files() {
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("k.key");
-        write_key_file(&key_path, &generate_signing_key()).unwrap();
+        generate_key_file(&key_path).unwrap();
         set_mode(&key_path, 0o644);
         assert!(
             read_key_file(&key_path)
@@ -126,9 +125,8 @@ mod files {
     fn test_errors_never_contain_the_secret() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("k.key");
-        let key = generate_signing_key();
-        write_key_file(&path, &key).unwrap();
-        let secret_hex = hex::encode(key.to_bytes());
+        generate_key_file(&path).unwrap();
+        let secret_hex = std::fs::read_to_string(&path).unwrap();
 
         set_mode(&path, 0o644);
         let mode_err = read_key_file(&path).unwrap_err();

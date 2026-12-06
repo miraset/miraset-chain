@@ -11,8 +11,8 @@
 //! measured 2026-11-13 with a 0.5 s heartbeat); nothing is waiting then, and blocks with work
 //! are proposed at once (`tests/empty_block_heartbeat.rs`).
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::ProtocolParams;
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{
@@ -36,10 +36,10 @@ const MAX_GAP_DEFAULT: Duration = Duration::from_millis(3_500);
 
 /// Longest time validator 0's committed height stood still during the observation window.
 fn longest_commit_gap(epoch_length: u32, seed: u8) -> Duration {
-    let keys: Vec<SigningKey> = (0..VALIDATORS as u8)
-        .map(|i| SigningKey::from_bytes(&[seed + i; 32]))
+    let keys: Vec<PqSigningKey> = (0..VALIDATORS as u8)
+        .map(|i| PqSigningKey::from_seed(&[seed + i; 32]))
         .collect();
-    let validators: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 1)).collect();
+    let validators: Vec<_> = keys.iter().map(|k| (k.public_key().clone(), 1)).collect();
     let hub = ChannelNetworkHub::new();
     let nodes: Vec<_> = keys
         .iter()
@@ -58,7 +58,7 @@ fn longest_commit_gap(epoch_length: u32, seed: u8) -> Duration {
                 empty_block_interval: Duration::ZERO,
                 ..NodeConfig::devnet(key.clone())
             };
-            let network = ChannelNetwork::new(key.verifying_key(), hub.clone());
+            let network = ChannelNetwork::new(key.public_key().validator_id(), hub.clone());
             MirasetNode::start(config, kv, network, Mempool::new())
         })
         .collect();
@@ -106,7 +106,7 @@ fn test_default_epoch_length_bounds_commit_gaps_with_a_crashed_leader() {
 /// TODO 8.5.2 F2: a node refuses a pacemaker epoch length that differs from its genesis.
 #[test]
 fn test_node_refuses_epoch_length_that_differs_from_genesis() {
-    let key = SigningKey::from_bytes(&[90u8; 32]);
+    let key = PqSigningKey::from_seed(&[90u8; 32]);
     let kv = MemKVStore::new();
     let config = NodeConfig {
         epoch_length: OLD_EPOCH_LENGTH,
@@ -115,7 +115,7 @@ fn test_node_refuses_epoch_length_that_differs_from_genesis() {
     init_genesis_with_params(
         kv.clone(),
         config.chain_id,
-        &[(key.verifying_key(), 1)],
+        &[(key.public_key().clone(), 1)],
         &[],
         &ProtocolParams::default(),
     );
@@ -123,7 +123,7 @@ fn test_node_refuses_epoch_length_that_differs_from_genesis() {
     let result = MirasetNode::try_start(
         config,
         kv,
-        ChannelNetwork::new(key.verifying_key(), hub),
+        ChannelNetwork::new(key.public_key().validator_id(), hub),
         Mempool::new(),
     );
     let Err(error) = result else {

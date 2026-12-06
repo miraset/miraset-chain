@@ -30,7 +30,7 @@ use crate::{
         crypto_primitives::Keypair,
         data_types::*,
         signed_messages::SignedMessage,
-        signer::{SignError, SignRequest},
+        signer::{advertise_block_signing_bytes, SignError, SignRequest},
     },
 };
 
@@ -141,13 +141,12 @@ pub struct AdvertiseBlock {
 
 impl SignedMessage for AdvertiseBlock {
     fn message_bytes(&self) -> Vec<u8> {
-        (self.chain_id, self.highest_committed_block_height)
-            .try_to_vec()
-            .unwrap()
+        // MIRASET PATCH #24: domain-separated from a timeout vote's identical bytes.
+        advertise_block_signing_bytes(self.chain_id, self.highest_committed_block_height)
     }
 
-    fn signature_bytes(&self) -> SignatureBytes {
-        self.signature
+    fn signature_bytes(&self) -> &SignatureBytes {
+        &self.signature
     }
 }
 

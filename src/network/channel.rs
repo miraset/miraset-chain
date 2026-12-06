@@ -258,14 +258,14 @@ impl Network for ChannelNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use crate::crypto::PqSigningKey;
     use hotstuff_rs::block_sync::messages::{BlockSyncMessage, BlockSyncRequest};
     use hotstuff_rs::types::data_types::{BlockHeight, ChainID, Power};
 
-    fn generate_key_with_seed(seed: u8) -> (SigningKey, VerifyingKey) {
+    fn generate_key_with_seed(seed: u8) -> (PqSigningKey, VerifyingKey) {
         let bytes = [seed; 32];
-        let sk = SigningKey::from_bytes(&bytes);
-        let vk = sk.verifying_key();
+        let sk = PqSigningKey::from_seed(&bytes);
+        let vk = sk.public_key().validator_id();
         (sk, vk)
     }
 
@@ -305,18 +305,18 @@ mod tests {
     #[test]
     fn test_channel_network_broadcast() {
         let hub = ChannelNetworkHub::new();
-        let (_sk1, vk1) = generate_key_with_seed(10);
-        let (_sk2, vk2) = generate_key_with_seed(20);
-        let (_sk3, vk3) = generate_key_with_seed(30);
+        let (sk1, vk1) = generate_key_with_seed(10);
+        let (sk2, vk2) = generate_key_with_seed(20);
+        let (sk3, vk3) = generate_key_with_seed(30);
 
         let mut net1 = ChannelNetwork::new(vk1, hub.clone());
         let mut net2 = ChannelNetwork::new(vk2, hub.clone());
         let mut net3 = ChannelNetwork::new(vk3, hub);
 
         let mut vs = ValidatorSet::new();
-        vs.put(&vk1, Power::new(100));
-        vs.put(&vk2, Power::new(100));
-        vs.put(&vk3, Power::new(100));
+        vs.put(sk1.public_key(), Power::new(100));
+        vs.put(sk2.public_key(), Power::new(100));
+        vs.put(sk3.public_key(), Power::new(100));
 
         net1.init_validator_set(vs.clone());
         net2.init_validator_set(vs.clone());

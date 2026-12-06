@@ -74,6 +74,8 @@ use std::{
 };
 
 use ed25519_dalek::VerifyingKey;
+
+use crate::types::hybrid_signature::PqPublicKey;
 use rand::seq::IteratorRandom;
 
 use crate::{
@@ -189,14 +191,18 @@ impl<N: Network> BlockSyncClient<N> {
         origin: &VerifyingKey,
         block_tree: &BlockTreeSingleton<K>,
     ) -> Result<(), BlockSyncClientError> {
-        // 1. Check if the advertise block message has the correct chain id, and is correctly signed.
-        if advertise_block.chain_id != self.config.chain_id || !advertise_block.is_correct(origin) {
+        // 1. Check if the advertise block message has the correct chain id.
+        if advertise_block.chain_id != self.config.chain_id {
             return Ok(());
         }
 
-        // 2. Check if the sender address is a valid sync server address.
-        if !is_sync_server_address(origin, block_tree)? {
-            return Ok(());
+        // 2. Check if the sender address is a valid sync server address, and that the message is
+        //    signed by its hybrid key (MIRASET PATCH #24: the key comes from the validator set or
+        //    a pending update, then the signature is checked; upstream checked the signature
+        //    against the sender's Ed25519 key first).
+        match sync_server_key(origin, block_tree)? {
+            Some(key) if advertise_block.is_correct(&key) => {}
+            _ => return Ok(()),
         }
 
         // 3. Check if the sender is not blacklisted.
@@ -1166,13 +1172,15 @@ impl From<BlockTreeError> for BlockSyncClientError {
 ///
 /// Recognising only committed and candidate validators as potential sync servers is an effective,
 /// though rather conservative solution to the problem of sybil attacks.
-fn is_sync_server_address<K: KVStore>(
+/// MIRASET PATCH #24: the hybrid key of `verifying_key` if it is a sync server: a committed
+/// validator or one a pending validator-set update inserts (upstream `is_sync_server_address`).
+fn sync_server_key<K: KVStore>(
     verifying_key: &VerifyingKey,
     block_tree: &BlockTreeSingleton<K>,
-) -> Result<bool, BlockSyncClientError> {
+) -> Result<Option<PqPublicKey>, BlockSyncClientError> {
     let committed_validator_set = block_tree.committed_validator_set()?;
-    if committed_validator_set.contains(verifying_key) {
-        return Ok(true);
+    if let Some(key) = committed_validator_set.key(verifying_key) {
+        return Ok(Some(key.clone()));
     }
 
     match block_tree.highest_committed_block()? {
@@ -1194,11 +1202,14 @@ fn is_sync_server_address<K: KVStore>(
                     }
                 });
 
-            Ok(speculative_vs_updates
-                .find(|vs_updates| vs_updates.get_insert(verifying_key).is_some())
-                .is_some())
+            Ok(speculative_vs_updates.find_map(|vs_updates| {
+                vs_updates
+                    .inserts()
+                    .find(|(key, _)| key.validator_id() == *verifying_key)
+                    .map(|(key, _)| key.clone())
+            }))
         }
-        None => Ok(false),
+        None => Ok(None),
     }
 }
 

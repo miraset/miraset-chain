@@ -3,27 +3,27 @@
   "genesis_salt": "<64 random hex chars, not all zero>",
   "validators": [
     {
-      "pubkey": "<node0 Ed25519 public key: 64 hex chars from `miraset-chain pubkey`>",
+      "pubkey": "<node0 hybrid Ed25519 + ML-DSA-65 public key: 3 970 hex chars from `miraset-chain pubkey`>",
       "power": 1,
       "p2p_addr": "node0.example.com:9948"
     },
     {
-      "pubkey": "<node1 Ed25519 public key: 64 hex chars from `miraset-chain pubkey`>",
+      "pubkey": "<node1 hybrid Ed25519 + ML-DSA-65 public key: 3 970 hex chars from `miraset-chain pubkey`>",
       "power": 1,
       "p2p_addr": "node1.example.com:9948"
     },
     {
-      "pubkey": "<node2 Ed25519 public key: 64 hex chars from `miraset-chain pubkey`>",
+      "pubkey": "<node2 hybrid Ed25519 + ML-DSA-65 public key: 3 970 hex chars from `miraset-chain pubkey`>",
       "power": 1,
       "p2p_addr": "node2.example.com:9948"
     },
     {
-      "pubkey": "<node3 Ed25519 public key: 64 hex chars from `miraset-chain pubkey`>",
+      "pubkey": "<node3 hybrid Ed25519 + ML-DSA-65 public key: 3 970 hex chars from `miraset-chain pubkey`>",
       "power": 1,
       "p2p_addr": "node3.example.com:9948"
     },
     {
-      "pubkey": "<node4 Ed25519 public key: 64 hex chars from `miraset-chain pubkey`>",
+      "pubkey": "<node4 hybrid Ed25519 + ML-DSA-65 public key: 3 970 hex chars from `miraset-chain pubkey`>",
       "power": 1,
       "p2p_addr": "node4.example.com:9948"
     }

@@ -47,3 +47,8 @@ mismatched_lifetime_syntaxes = "allow"
 style = { level = "allow", priority = -1 }
 complexity = { level = "allow", priority = -1 }
 perf = { level = "allow", priority = -1 }
+
+# MIRASET PATCH (#24): ML-DSA-65 is unusably slow unoptimised, and validator signatures now use
+# it, so the standalone test suite optimises dependencies as the miraset workspace does.
+[profile.dev.package."*"]
+opt-level = 2

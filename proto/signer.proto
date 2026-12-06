@@ -16,7 +16,7 @@ service ValidatorSigner {
 message GetPublicKeyRequest {}
 
 message GetPublicKeyResponse {
-  // 32-byte Ed25519 verifying key.
+  // Tagged hybrid Ed25519 + ML-DSA-65 public key (1 985 bytes).
   bytes public_key = 1;
   // Chain the signer (and its slashing-protection guard) is bound to.
   uint64 chain_id = 2;

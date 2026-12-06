@@ -6,7 +6,7 @@
 //! signed directly. `GuardedNetwork` stays as a second, independent layer; it shares the same
 //! guard and sees the signed vote as an identical re-send.
 
-use hotstuff_rs::types::crypto_primitives::VerifyingKey;
+use crate::crypto::{PqPublicKey, PqSigningKey};
 use hotstuff_rs::types::data_types::SignatureBytes;
 use hotstuff_rs::types::signer::{LocalKeySigner, SignError, SignRequest, ValidatorSigner};
 use std::sync::Arc;
@@ -23,9 +23,9 @@ pub struct GuardedSigner {
 
 impl GuardedSigner {
     /// The guard must belong to the same validator key.
-    pub fn new(key: ed25519_dalek::SigningKey, guard: SigningGuard) -> Result<Arc<Self>, String> {
+    pub fn new(key: PqSigningKey, guard: SigningGuard) -> Result<Arc<Self>, String> {
         let inner = LocalKeySigner::new(key);
-        if inner.public_key().to_bytes() != guard.identity().validator {
+        if inner.public_key().validator_id().to_bytes() != guard.identity().validator {
             return Err("signing guard belongs to a different validator key".into());
         }
         Ok(Arc::new(Self {
@@ -144,7 +144,7 @@ impl GuardedSigner {
 }
 
 impl ValidatorSigner for GuardedSigner {
-    fn public_key(&self) -> VerifyingKey {
+    fn public_key(&self) -> PqPublicKey {
         self.inner.public_key()
     }
 

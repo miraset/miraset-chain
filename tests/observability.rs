@@ -3,7 +3,6 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use miraset_chain::core::types::Transaction;
 use miraset_chain::crypto::PqSigningKey;
@@ -22,13 +21,13 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(50);
 
 fn start_node(ready_max_commit_age: Duration) -> TestNode {
-    let key = SigningKey::from_bytes(&[11u8; 32]);
-    let vk = key.verifying_key();
+    let key = PqSigningKey::from_seed(&[11u8; 32]);
+    let vk = key.public_key().validator_id();
     let kv_store = MemKVStore::new();
     let funded = PqSigningKey::from_seed(&[13u8; 32]).address();
     init_genesis(
         kv_store.clone(),
-        &[(vk, 100)],
+        &[(key.public_key().clone(), 100)],
         &[("alice", 5_000), (funded.as_str(), 5_000)],
     );
     let mut config = NodeConfig::devnet(key);
@@ -115,7 +114,9 @@ async fn test_readyz_reports_halt_before_other_reasons() {
 }
 
 fn second_validator() -> ed25519_dalek::VerifyingKey {
-    SigningKey::from_bytes(&[22u8; 32]).verifying_key()
+    PqSigningKey::from_seed(&[22u8; 32])
+        .public_key()
+        .validator_id()
 }
 
 /// Two equal-power validators on one hub: finality needs both of them.
@@ -123,8 +124,8 @@ fn start_pair(
     ready_max_commit_age: Duration,
     isolate_second: bool,
 ) -> (ChannelNetworkHub, Vec<TestNode>) {
-    let keys: Vec<SigningKey> = [21u8, 22].map(|b| SigningKey::from_bytes(&[b; 32])).into();
-    let validators: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 100)).collect();
+    let keys: Vec<PqSigningKey> = [21u8, 22].map(|b| PqSigningKey::from_seed(&[b; 32])).into();
+    let validators: Vec<_> = keys.iter().map(|k| (k.public_key().clone(), 100)).collect();
     let hub = ChannelNetworkHub::new();
     if isolate_second {
         // Before start, so no block can be committed with both validators.
@@ -133,7 +134,7 @@ fn start_pair(
     let nodes = keys
         .into_iter()
         .map(|key| {
-            let vk = key.verifying_key();
+            let vk = key.public_key().validator_id();
             let kv_store = MemKVStore::new();
             init_genesis(kv_store.clone(), &validators, &[("alice", 5_000)]);
             let mut config = NodeConfig::devnet(key);

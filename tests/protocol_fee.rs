@@ -2,7 +2,6 @@
 //! least `fee_base + fee_per_byte × encoded size`. Admission refuses less, and execution, which
 //! block production and validation share, never applies it.
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::{ProtocolParams, Transaction};
 use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
@@ -25,8 +24,8 @@ fn account(seed: u8) -> PqSigningKey {
 }
 
 fn start(funded: &[&PqSigningKey]) -> Node {
-    let validator = SigningKey::from_bytes(&[90u8; 32]);
-    let vk = validator.verifying_key();
+    let validator = PqSigningKey::from_seed(&[90u8; 32]);
+    let vk = validator.public_key().validator_id();
     let kv = MemKVStore::new();
     let addresses: Vec<String> = funded.iter().map(|k| k.address()).collect();
     let accounts: Vec<(&str, u64)> = addresses.iter().map(|a| (a.as_str(), FUNDS)).collect();
@@ -35,7 +34,13 @@ fn start(funded: &[&PqSigningKey]) -> Node {
         fee_per_byte: FEE_PER_BYTE,
         ..ProtocolParams::default()
     };
-    init_genesis_with_params(kv.clone(), 1337, &[(vk, 1)], &accounts, &params);
+    init_genesis_with_params(
+        kv.clone(),
+        1337,
+        &[(validator.public_key().clone(), 1)],
+        &accounts,
+        &params,
+    );
     let config = NodeConfig {
         max_view_time: Duration::from_millis(500),
         ..NodeConfig::devnet(validator)

@@ -6,12 +6,11 @@
 //! dropped and the lagging validator never catches up. Five validators, one starts only after
 //! the others committed more than a frame of block data, and must catch up.
 
-use ed25519_dalek::SigningKey;
 use miraset_chain::core::NetworkId;
 use miraset_chain::core::types::Transaction;
-use miraset_chain::crypto::PqSigningKey;
+use miraset_chain::crypto::{PqPublicKey, PqSigningKey};
 use miraset_chain::mempool::Mempool;
-use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity};
+use miraset_chain::network::{NetworkRuntime, TcpNetwork, TransportIdentity, validator_key_map};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
 use miraset_chain::storage::RedbKVStore;
 use std::collections::HashMap;
@@ -45,15 +44,21 @@ fn wait_until(timeout: Duration, what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn start(
-    key: &SigningKey,
+    key: &PqSigningKey,
     addr: SocketAddr,
     peers: &HashMap<ed25519_dalek::VerifyingKey, String>,
+    genesis_keys: &HashMap<ed25519_dalek::VerifyingKey, PqPublicKey>,
     store: RedbKVStore,
     lanes: u8,
 ) -> (TcpNode, NetworkRuntime) {
     let config = NodeConfig::devnet(key.clone());
-    let identity = TransportIdentity::for_key(key.clone(), config.chain_id, TRANSPORT_NETWORK)
-        .expect("transport identity");
+    let identity = TransportIdentity::for_key(
+        key.clone(),
+        config.chain_id,
+        TRANSPORT_NETWORK,
+        genesis_keys.clone(),
+    )
+    .expect("transport identity");
     let (network, runtime) =
         TcpNetwork::bind_with_lanes(identity, addr, peers.clone(), lanes).expect("bind transport");
     let node = MirasetNode::try_start(config, store, network, Mempool::new()).expect("start");
@@ -74,16 +79,16 @@ fn test_late_validator_syncs_large_blocks_over_four_lanes() {
 
 fn late_validator_syncs(lanes: u8) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let keys: Vec<SigningKey> = (0..VALIDATORS)
-        .map(|i| SigningKey::from_bytes(&[150 + i as u8; 32]))
+    let keys: Vec<PqSigningKey> = (0..VALIDATORS)
+        .map(|i| PqSigningKey::from_seed(&[150 + i as u8; 32]))
         .collect();
     let addrs: Vec<SocketAddr> = (0..VALIDATORS).map(|_| free_addr()).collect();
     let peers: HashMap<_, _> = keys
         .iter()
         .zip(&addrs)
-        .map(|(k, a)| (k.verifying_key(), a.to_string()))
+        .map(|(k, a)| (k.public_key().validator_id(), a.to_string()))
         .collect();
-    let validator_set: Vec<_> = keys.iter().map(|k| (k.verifying_key(), 100)).collect();
+    let validator_set: Vec<_> = keys.iter().map(|k| (k.public_key().clone(), 100)).collect();
     let senders: Vec<PqSigningKey> = (0..SENDERS)
         .map(|i| PqSigningKey::from_seed(&[180 + i; 32]))
         .collect();
@@ -99,8 +104,18 @@ fn late_validator_syncs(lanes: u8) {
         })
         .collect();
 
+    let genesis_keys = validator_key_map(keys.iter().map(PqSigningKey::public_key));
     let mut running: Vec<(TcpNode, NetworkRuntime)> = (0..LATE)
-        .map(|i| start(&keys[i], addrs[i], &peers, stores[i].clone(), lanes))
+        .map(|i| {
+            start(
+                &keys[i],
+                addrs[i],
+                &peers,
+                &genesis_keys,
+                stores[i].clone(),
+                lanes,
+            )
+        })
         .collect();
 
     // No mempool gossip: every early validator gets every transfer, so any leader can include it.
@@ -125,6 +140,7 @@ fn late_validator_syncs(lanes: u8) {
         &keys[LATE],
         addrs[LATE],
         &peers,
+        &genesis_keys,
         stores[LATE].clone(),
         lanes,
     );

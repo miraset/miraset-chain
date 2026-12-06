@@ -183,9 +183,16 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   `TX:SIGN:v4`, `RECEIPT:SIGN:v4`, `RECEIPT:WORKER:v4`; canonical encoding v2). An account's
   address is the SHA-256 hash of its public key, not the key. The faucet, coordinator and
   governance key files hold a 32-byte seed in the same format as before but derive other keys
-  and addresses: recreate devnets made before (`docker compose down -v`). Validator keys are
-  unchanged (Ed25519). Print an account key file's address and public key with
-  `miraset-chain address --key-file <file>`; `pubkey` prints only a validator's Ed25519 key.
+  and addresses: recreate devnets made before (`docker compose down -v`). Print an account key
+  file's address and public key with `miraset-chain address --key-file <file>`.
+  Since 2026-12-06 validators sign votes, timeouts, block advertisements and transport
+  attestations with hybrid keys too (vault ADR-0018 item 5; `hotstuff_rs` patch #24). A
+  validator key file still holds a 32-byte seed, but `pubkey` now prints the hybrid public key
+  (3 970 hex characters), and genesis `validators[].pubkey` and `--validator-pubkey` take it.
+  A validator is still identified by the Ed25519 half of its key (leader order, peers, guard).
+  The network id hashes the full hybrid keys (`MIRASET:VALIDATORS:v2`), so every network id
+  changes, and the storage schema is now v3: recreate devnets (`docker compose down -v`, guards
+  included) and regenerate testnet genesis files.
   Also since 2026-12-05: genesis `protocol.fee_base` and `protocol.fee_per_byte` (a protocol
   minimum fee per byte, both 0 by default; the new fields change every genesis hash), and
   canonical encoding v3, in which a block stores its signatures apart from its body. Recreate

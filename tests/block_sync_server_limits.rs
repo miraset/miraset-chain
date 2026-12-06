@@ -9,11 +9,11 @@
 //! `block_sync_request_limit` blocks, whatever the request says. The in-memory hub does no
 //! membership check, so this exercises the server, not the TCP transport's peer filter.
 
-use ed25519_dalek::SigningKey;
 use hotstuff_rs::block_sync::messages::{BlockSyncMessage, BlockSyncRequest};
 use hotstuff_rs::networking::messages::Message;
 use hotstuff_rs::networking::network::Network;
 use hotstuff_rs::types::data_types::{BlockHeight, ChainID};
+use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
@@ -33,9 +33,9 @@ struct Outsider {
 
 impl Outsider {
     /// Send one request and return the number of blocks in the server's response.
-    fn request(&mut self, server: &SigningKey, chain_id: u64, limit: u32) -> usize {
+    fn request(&mut self, server: &PqSigningKey, chain_id: u64, limit: u32) -> usize {
         self.network.send(
-            server.verifying_key(),
+            server.public_key().validator_id(),
             Message::from(BlockSyncRequest {
                 chain_id: ChainID::new(chain_id),
                 start_height: BlockHeight::new(0),
@@ -56,9 +56,9 @@ impl Outsider {
 
 #[test]
 fn test_sync_server_caps_responses_at_its_own_limit() {
-    let key = SigningKey::from_bytes(&[61u8; 32]);
+    let key = PqSigningKey::from_seed(&[61u8; 32]);
     let kv = MemKVStore::new();
-    init_genesis(kv.clone(), &[(key.verifying_key(), 1)], &[]);
+    init_genesis(kv.clone(), &[(key.public_key().clone(), 1)], &[]);
     let hub = ChannelNetworkHub::new();
     let config = NodeConfig {
         max_view_time: VIEW_TIME,
@@ -69,7 +69,7 @@ fn test_sync_server_caps_responses_at_its_own_limit() {
     let node = MirasetNode::start(
         config,
         kv,
-        ChannelNetwork::new(key.verifying_key(), hub.clone()),
+        ChannelNetwork::new(key.public_key().validator_id(), hub.clone()),
         Mempool::new(),
     );
 
@@ -79,9 +79,9 @@ fn test_sync_server_caps_responses_at_its_own_limit() {
         thread::sleep(Duration::from_millis(50));
     }
 
-    let outsider_key = SigningKey::from_bytes(&[62u8; 32]);
+    let outsider_key = PqSigningKey::from_seed(&[62u8; 32]);
     let mut outsider = Outsider {
-        network: ChannelNetwork::new(outsider_key.verifying_key(), hub),
+        network: ChannelNetwork::new(outsider_key.public_key().validator_id(), hub),
     };
     assert_eq!(
         outsider.request(&key, chain_id, 1),

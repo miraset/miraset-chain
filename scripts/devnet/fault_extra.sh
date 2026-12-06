@@ -67,7 +67,8 @@ rejections() { # P2P handshake rejections by reason, summed over node0..node3
   done | awk '{split($1, a, "reason=\""); split(a[2], r, "\""); s[r[1]] += $2} END {for (k in s) printf "%s=%d ", k, s[k]; print ""}'
 }
 
-leader_index() { # $1 = view -> index of the node that leads it (ascending keys, equal power)
+leader_index() { # $1 = view -> index of the node that leads it (ascending identities, equal power;
+  # a hybrid key is tag 0x02 ‖ Ed25519 identity ‖ ML-DSA key, so sorting the keys sorts identities)
   python3 -I -c '
 import json, sys
 genesis = json.loads(sys.argv[1])

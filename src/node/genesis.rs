@@ -20,7 +20,8 @@ const MAX_VALIDATORS: usize = 128;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisValidator {
-    /// Hex-encoded Ed25519 verifying key.
+    /// Hex-encoded tagged hybrid Ed25519 + ML-DSA-65 public key (1 985 bytes, vault ADR-0018
+    /// item 5). Its Ed25519 component is the validator's identity on the P2P network.
     pub pubkey: String,
     pub power: u64,
     /// `host:port` of the validator's P2P listener, resolvable by every other validator.
@@ -72,16 +73,20 @@ impl GenesisConfig {
         if self.validators.is_empty() || self.validators.len() > MAX_VALIDATORS {
             return Err(format!("genesis must list 1..={MAX_VALIDATORS} validators"));
         }
-        let mut keys = BTreeSet::new();
+        let mut identities = BTreeSet::new();
         for validator in &self.validators {
             let key = parse_pubkey(&validator.pubkey)?;
-            if !keys.insert(key.to_bytes()) {
-                return Err(format!("duplicate validator {}", validator.pubkey));
+            // Identity is the Ed25519 component: two keys sharing it would be one validator.
+            if !identities.insert(key.ed25519_bytes()) {
+                return Err(format!(
+                    "duplicate validator identity {}",
+                    short(&validator.pubkey)
+                ));
             }
             if validator.power == 0 || validator.power > MAX_VALIDATOR_POWER {
                 return Err(format!(
                     "validator {} power must be in 1..={MAX_VALIDATOR_POWER}",
-                    validator.pubkey
+                    short(&validator.pubkey)
                 ));
             }
             validate_host_port(&validator.p2p_addr)?;
@@ -98,12 +103,14 @@ impl GenesisConfig {
             let ed25519 = PqPublicKey::from_hex(key)
                 .map_err(|e| format!("invalid protocol authority key: {e}"))?
                 .ed25519_bytes();
-            if let Some(validator) = self.validators.iter().find(|v| {
-                hex::decode(&v.pubkey).is_ok_and(|bytes| bytes.as_slice() == ed25519.as_slice())
-            }) {
+            if let Some(validator) = self
+                .validators
+                .iter()
+                .find(|v| parse_pubkey(&v.pubkey).is_ok_and(|key| key.ed25519_bytes() == ed25519))
+            {
                 return Err(format!(
                     "validator key {} cannot also be a protocol authority",
-                    validator.pubkey
+                    short(&validator.pubkey)
                 ));
             }
         }
@@ -119,8 +126,8 @@ impl GenesisConfig {
         Ok(())
     }
 
-    /// `(verifying key, power)` pairs for `init_genesis`.
-    pub fn validator_powers(&self) -> Result<Vec<(VerifyingKey, u64)>, String> {
+    /// `(hybrid key, power)` pairs for `init_genesis`.
+    pub fn validator_powers(&self) -> Result<Vec<(PqPublicKey, u64)>, String> {
         self.validators
             .iter()
             .map(|v| Ok((parse_pubkey(&v.pubkey)?, v.power)))
@@ -163,7 +170,7 @@ impl GenesisConfig {
     ) -> Result<HashMap<VerifyingKey, String>, String> {
         let mut peers = HashMap::new();
         for validator in &self.validators {
-            let key = parse_pubkey(&validator.pubkey)?;
+            let key = parse_pubkey(&validator.pubkey)?.validator_id();
             if key != *local {
                 peers.insert(key, validator.p2p_addr.clone());
             }
@@ -171,10 +178,20 @@ impl GenesisConfig {
         Ok(peers)
     }
 
-    /// Whether `key` is a genesis validator.
+    /// Every validator's hybrid key by identity: the only keys transport attestations are
+    /// checked against.
+    pub fn validator_keys(&self) -> Result<HashMap<VerifyingKey, PqPublicKey>, String> {
+        Ok(self
+            .validator_powers()?
+            .into_iter()
+            .map(|(key, _)| (key.validator_id(), key))
+            .collect())
+    }
+
+    /// Whether `key` is a genesis validator's identity.
     pub fn is_validator(&self, key: &VerifyingKey) -> bool {
         self.validator_powers()
-            .map(|set| set.iter().any(|(k, _)| k == key))
+            .map(|set| set.iter().any(|(k, _)| k.validator_id() == *key))
             .unwrap_or(false)
     }
 
@@ -195,13 +212,15 @@ impl GenesisConfig {
     }
 }
 
-/// Parse a hex-encoded Ed25519 verifying key.
-pub fn parse_pubkey(hex_key: &str) -> Result<VerifyingKey, String> {
-    let bytes: [u8; 32] = hex::decode(hex_key)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| format!("invalid validator pubkey '{hex_key}'"))?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| format!("invalid validator pubkey '{hex_key}'"))
+/// Parse a hex-encoded hybrid validator key.
+pub fn parse_pubkey(hex_key: &str) -> Result<PqPublicKey, String> {
+    PqPublicKey::from_hex(hex_key)
+        .map_err(|e| format!("invalid validator pubkey '{}': {e}", short(hex_key)))
+}
+
+/// The start of a hex key, for messages (a hybrid key is 3 970 characters).
+fn short(hex_key: &str) -> &str {
+    hex_key.get(..16).unwrap_or(hex_key)
 }
 
 /// Validate `host:port` syntax without resolving it (resolution happens at connect time).
@@ -217,25 +236,17 @@ pub fn validate_host_port(address: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::PqSigningKey;
     use crate::node::init_genesis_with_chain_id;
     use crate::storage::MemKVStore;
-    use ed25519_dalek::SigningKey;
 
-    /// A hybrid authority key whose Ed25519 half is the validator key `pubkey(seed)` (the
-    /// hybrid seed split derives a different Ed25519 key, so splice it in).
+    /// The hybrid key of `seed`: validators and protocol authorities use the same kind.
     fn authority(seed: u8) -> String {
-        let hybrid = crate::crypto::PqSigningKey::from_seed(&[seed; 32]);
-        let mut bytes = hybrid.public_key().as_bytes().to_vec();
-        bytes[1..33].copy_from_slice(&hex::decode(pubkey(seed)).unwrap());
-        hex::encode(bytes)
+        pubkey(seed)
     }
 
     fn pubkey(seed: u8) -> String {
-        hex::encode(
-            SigningKey::from_bytes(&[seed; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
+        PqSigningKey::from_seed(&[seed; 32]).public_key().to_hex()
     }
 
     fn sample() -> GenesisConfig {
@@ -267,12 +278,16 @@ mod tests {
             genesis
         );
 
-        let local = parse_pubkey(&pubkey(1)).unwrap();
+        let local = parse_pubkey(&pubkey(1)).unwrap().validator_id();
         let peers = genesis.peer_addresses(&local).unwrap();
         assert_eq!(peers.len(), 2);
         assert!(!peers.contains_key(&local));
         assert!(genesis.is_validator(&local));
-        assert!(!genesis.is_validator(&parse_pubkey(&pubkey(9)).unwrap()));
+        let outsider = parse_pubkey(&pubkey(9)).unwrap().validator_id();
+        assert!(!genesis.is_validator(&outsider));
+        let keys = genesis.validator_keys().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[&local], parse_pubkey(&pubkey(1)).unwrap());
     }
 
     #[test]

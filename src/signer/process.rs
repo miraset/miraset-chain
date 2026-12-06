@@ -63,14 +63,18 @@ pub async fn run_signer(
 
 fn signer_public_key(signer: &GuardedSigner) -> [u8; 32] {
     use hotstuff_rs::types::signer::ValidatorSigner;
-    signer.public_key().to_bytes()
+    signer.public_key().validator_id().to_bytes()
 }
 
 fn load_signer(options: &SignerOptions) -> Result<Arc<GuardedSigner>, String> {
     let genesis = GenesisConfig::load(&options.genesis).map_err(|e| e.to_string())?;
     let key = read_key_file(&options.key_file)?;
-    let vk = key.verifying_key();
-    if !genesis.is_validator(&vk) {
+    let vk = key.public_key().validator_id();
+    let listed = genesis
+        .validator_keys()?
+        .get(&vk)
+        .is_some_and(|listed| listed == key.public_key());
+    if !listed {
         return Err(format!(
             "key {} is not a validator in {}",
             hex::encode(vk.to_bytes()),

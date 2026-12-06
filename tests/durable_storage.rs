@@ -1,4 +1,3 @@
-use ed25519_dalek::SigningKey;
 use miraset_chain::core::types::{NetworkId, Transaction};
 use miraset_chain::crypto::PqSigningKey;
 use miraset_chain::mempool::Mempool;
@@ -24,8 +23,8 @@ fn test_node_consensus_with_durable_redb() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_path_buf();
 
-    let signing_key = SigningKey::from_bytes(&[10u8; 32]);
-    let vk = signing_key.verifying_key();
+    let signing_key = PqSigningKey::from_seed(&[10u8; 32]);
+    let vk = signing_key.public_key().validator_id();
     let alice_key = PqSigningKey::from_seed(&[11u8; 32]);
     let alice_addr = alice_key.address();
     let hub = ChannelNetworkHub::new();
@@ -33,7 +32,7 @@ fn test_node_consensus_with_durable_redb() {
     let kv_store = RedbKVStore::open(&db_path).expect("failed to open redb store");
 
     let mut pocc = Pocc::new("worker_gpu_redb", 206);
-    let validators = vec![(vk, 100)];
+    let validators = vec![(signing_key.public_key().clone(), 100)];
     let parties = pocc.genesis_accounts();
     let mut initial_accounts: Vec<(&str, u64)> =
         parties.iter().map(|(a, b)| (a.as_str(), *b)).collect();
@@ -120,13 +119,13 @@ fn test_node_consensus_with_durable_redb() {
     let reloaded_kv_mismatch = RedbKVStore::open(&db_path).expect("failed to reopen redb");
     let net3 = ChannelNetwork::new(vk, ChannelNetworkHub::new());
     let pool3 = Mempool::new();
-    let mut bad_config = NodeConfig::devnet(SigningKey::from_bytes(&[10u8; 32]));
+    let mut bad_config = NodeConfig::devnet(PqSigningKey::from_seed(&[10u8; 32]));
     bad_config.chain_id = 9999;
     assert!(MirasetNode::try_start(bad_config, reloaded_kv_mismatch, net3, pool3).is_err());
 
     // 4. Same chain id, another network (the genesis file names a different network id)
     let reloaded_kv_other = RedbKVStore::open(&db_path).expect("failed to reopen redb");
-    let mut other_config = NodeConfig::devnet(SigningKey::from_bytes(&[10u8; 32]));
+    let mut other_config = NodeConfig::devnet(PqSigningKey::from_seed(&[10u8; 32]));
     other_config.expected_network_id = Some(NetworkId::from_bytes([0xee; 32]));
     let err = MirasetNode::try_start(
         other_config,

@@ -61,7 +61,7 @@ impl ValidatorSigner for SignerService {
     ) -> Result<Response<proto::GetPublicKeyResponse>, Status> {
         self.check_running()?;
         Ok(Response::new(proto::GetPublicKeyResponse {
-            public_key: self.signer.public_key().to_bytes().to_vec(),
+            public_key: self.signer.public_key().as_bytes().to_vec(),
             chain_id: self.signer.chain_id(),
         }))
     }
