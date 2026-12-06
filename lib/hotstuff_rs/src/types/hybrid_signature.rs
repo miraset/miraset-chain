@@ -384,3 +384,12 @@ fn tagged_message(tag: u8, message: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 #[path = "hybrid_signature_tests.rs"]
 mod tests;
+
+// MIRASET PATCH #25: external known-answer vectors and seeded mutation fuzzing.
+#[cfg(test)]
+#[path = "hybrid_signature_vector_tests.rs"]
+mod vector_tests;
+
+#[cfg(test)]
+#[path = "hybrid_signature_fuzz_tests.rs"]
+mod fuzz_tests;

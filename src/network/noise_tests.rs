@@ -379,3 +379,34 @@ fn test_reattestation_runs_in_the_background_with_backoff() {
         "failed refresh keeps the old one"
     );
 }
+
+/// Seeded mutation fuzzing of the pre-authentication payload (ADR P6): a peer controls these
+/// bytes before it is authenticated. No mutation panics, and none is accepted except the
+/// original payload.
+#[test]
+fn test_attestation_fuzz_never_panics_or_accepts_a_mutation() {
+    use rand::{RngExt, SeedableRng};
+    let now = 1_800_000_000;
+    let static_key = [7u8; 32];
+    let validators = peers(&[1, 2]);
+    let keys = validator_keys(&GENESIS_SEEDS);
+    let valid = payload_for(&key(1), CHAIN, static_key, now + 300);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(25);
+    for _ in 0..300 {
+        let mut payload = valid.clone();
+        match rng.random_range(0..3) {
+            0 => {
+                let i = rng.random_range(0..payload.len());
+                payload[i] ^= 1 << rng.random_range(0..8);
+            }
+            1 => payload.truncate(rng.random_range(0..valid.len())),
+            _ => {
+                payload = (0..rng.random_range(0..valid.len() + 8))
+                    .map(|_| rng.random())
+                    .collect()
+            }
+        }
+        let result = verify_attestation(&payload, &static_key, CHAIN, &validators, &keys, now);
+        assert_eq!(result.is_ok(), payload == valid);
+    }
+}

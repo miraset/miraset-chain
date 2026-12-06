@@ -309,8 +309,9 @@ Scope as approved in §9 (2026-12-05): the app layer only. Commits `e042992` (sc
 - P1 for consensus, P3, P5.1 and P5.2: out of scope by the owner decision.
 - `RotateKey`: deferred (§9).
 - Per-byte signature fees (P6): done in §11.
-- ACVP and Wycheproof vectors and fuzzing in CI (P6): only the pinned known-answer test and the
-  differential tests exist.
+- ACVP and Wycheproof vectors and fuzzing (P6): done 2026-12-06, see §12. Coverage-guided
+  fuzzing (`cargo fuzz`) is not set up; the repository has no CI workflow yet, so the vectors
+  run in `cargo test`.
 - Re-run of the 8.5.3 measurements (S6).
 - Vault protocol ADR amending 0008 (Q4): vault ADR-0018, Accepted 2026-12-05. It settles the
   MSR-C payload as `class ‖ address (32)` (ADR-0017 had `class ‖ Ed25519 key (32)`).
@@ -407,5 +408,20 @@ ML-DSA half and a peer missing from genesis are refused), `src/signer/client.rs`
 without the validator domain is refused), and every consensus integration test, which now
 runs on hybrid validator keys.
 
-Not done: certificate pruning, re-measurement of throughput and storage (8.5.3) with hybrid
-validators, ACVP/Wycheproof vectors and fuzzing in CI.
+Vectors and fuzzing (`hotstuff_rs` patch #25, P6):
+- The ML-DSA-65 calls pass NIST ACVP keyGen (25) and sigVer, external pure (15), plus
+  Wycheproof verify (210) and sign-from-seed (88). Commits and hashes are pinned in
+  `lib/hotstuff_rs/test_vectors/README.md`.
+- Seeded mutation fuzzing checks:
+  - key and signature decoding;
+  - Borsh decoding of the consensus types that carry them;
+  - verification, including a key that keeps a validator's Ed25519 half with a changed
+    ML-DSA half;
+  - the Noise attestation payload (`src/network/noise_tests.rs`).
+- Not covered:
+  - external-μ signing cases;
+  - HashML-DSA;
+  - coverage-guided `cargo fuzz` (needs nightly and a CI job).
+
+Not done: certificate pruning, and re-measuring throughput and storage (8.5.3) with hybrid
+validators.
