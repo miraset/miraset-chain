@@ -222,25 +222,37 @@ fn test_min_block_interval_limits_blocks_even_with_work() {
     wait(Duration::from_secs(10), "first commit", || {
         node.highest_committed_height().is_some()
     });
-    // Keep the mempool non-empty: one transfer per sender per nonce, well ahead of the chain.
-    for nonce in 0..10 {
+    // Keep work waiting in every view: a round of transfers (one per sender) about every
+    // ROUND_EVERY through the whole window. A pool filled once up front fits in one or two
+    // blocks, after which the chain ran on the 1 s heartbeat instead of the limit, and a slow
+    // CI runner fell below the lower bound (3 blocks in 4 s, 2026-12-06).
+    const ROUND_EVERY: Duration = Duration::from_millis(100);
+    let submit_round = |nonce: u64| {
         for (sender, addr) in senders.iter().zip(&addrs) {
             let mut tx = Transaction::new(addr, nonce, "bob", 1, 1);
             tx.sign_with(sender, node.network_id(), true);
             let _ = node.submit_transaction(tx);
         }
-    }
+    };
+    submit_round(0);
     let before = node.highest_committed_height().unwrap();
-    thread::sleep(IDLE);
+    let started = Instant::now();
+    let mut nonce = 0;
+    while started.elapsed() < IDLE {
+        nonce += 1;
+        submit_round(nonce);
+        thread::sleep(ROUND_EVERY);
+    }
     let blocks = node.highest_committed_height().unwrap() - before;
-    let most = (IDLE.as_millis() / LIMIT.as_millis()) as u64 + 1;
+    let window = started.elapsed();
+    let most = (window.as_millis() / LIMIT.as_millis()) as u64 + 1;
     assert!(
         blocks <= most,
-        "{blocks} blocks in {IDLE:?} with a {LIMIT:?} limit (at most {most})"
+        "{blocks} blocks in {window:?} with a {LIMIT:?} limit (at most {most})"
     );
     assert!(
         blocks >= most / 2,
-        "chain stalled: {blocks} blocks in {IDLE:?}"
+        "chain stalled: {blocks} blocks in {window:?}"
     );
     assert!(
         node.get_account("bob").is_some_and(|a| a.balance > 0),
