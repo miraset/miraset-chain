@@ -355,8 +355,8 @@ of blocks is right".
   `meta:witness_pruned_height` records progress. `0` keeps every signature (archive node).
   `tests/witness_retention.rs`: pruned nodes keep committing, and a validator started later
   with an empty store syncs pruned blocks from them and reaches the same state.
-- **Not done**: the fee values (economics); certificates (QCs) are kept in full, which matters
-  once validators sign with hybrid keys; the fee, block format and retention decisions are
+- **Not done**: the fee values (economics). Certificates (QCs) were kept in full until §13.
+  The fee, block format and retention decisions are
   recorded in vault ADR-0019, Accepted 2026-12-05 (with the 7-day default window).
 
 ## 12. Hybrid validator signatures (ADR-0018 item 5, 2026-12-06)
@@ -423,5 +423,39 @@ Vectors and fuzzing (`hotstuff_rs` patch #25, P6):
   - HashML-DSA;
   - coverage-guided `cargo fuzz` (needs nightly and a CI job).
 
-Not done: certificate pruning, and re-measuring throughput and storage (8.5.3) with hybrid
-validators.
+Not done: re-measuring throughput and storage (8.5.3) with hybrid validators. Certificate
+pruning: §13.
+
+## 13. Certificate signature retention (vault ADR-0020, 2026-12-06)
+
+A 5-validator certificate is about 17 KB, every block carries its parent's, and the block hash
+covered it whole, so certificates could not be pruned. The owner chose to split them like the
+witness; vault ADR-0020 (Accepted 2026-12-06) records the design, `hotstuff_rs` patch #26
+implements it:
+- **Hash.** `Block::hash` covers the certificate body (chain id, view, block, phase) and
+  `SHA-256("MIRASET:QC-SIGS:v1" ‖ signatures)`. `SignatureSet` holds the signatures or only
+  that root. A pruned certificate never verifies and never becomes the highest or locked PC;
+  it still drives commits. Known-answer test in `certificate_pruning_tests.rs`.
+- **Pruning.** The retention pass of §11 (`node::witness_pruning`, same window and progress
+  key) also replaces each old committed block's certificate signatures with their root
+  (`hotstuff_rs::block_tree::pruning`). Kept: checkpoints (blocks at `h % 256 == 1`, the
+  certificate of every 256th block) and the genesis PC.
+- **Sync.** A response whose last block is pruned carries a proof: headers of the next blocks
+  up to the first with a kept certificate (at most 256). The client walks blocks and proof
+  from the top: a full certificate above a pruned block is verified (at most
+  `blocks / 256 + 4` per response),
+  and a block with a correct hash that is certified certifies its parent. A pruned block is
+  accepted only if its recomputed hash is certified. A pruned block without a proof ends the
+  session without the hard blacklist; a failing proof blacklists.
+- **Storage.** Past the window a block keeps a 33-byte set (tag and root) instead of the
+  signatures; checkpoints add about 66 bytes per block for 5 validators.
+- **Limits.** Proofs are verified against the client's validator sets, as any synced
+  certificate; miraset does not change its set (vault ADR-0016). An archive node
+  (`--witness-retention-hours 0`) keeps every certificate.
+- **Breaking.** Block hash, certificate and sync response encodings; storage schema v4.
+
+Tests: `lib/hotstuff_rs/src/block_sync/certificate_proof_tests.rs` (proofs, forged and
+substituted blocks, a block claiming a certified hash, the verification cap, server proof and
+pruning helper), `certificate_pruning_update_tests.rs` (commits without locking),
+`src/node/witness_pruning.rs` and `tests/witness_retention.rs` (a validator started later syncs
+blocks with pruned certificates through proofs and reaches the same state).

@@ -9,15 +9,21 @@
 //! A block's data is two items, body and witness (`BlockPayload`). Dropping the witness rewrites
 //! the block's data length to 1 and deletes item 1, in one write. Only committed blocks are
 //! touched, and only in height order, so a single height records the progress.
+//!
+//! Certificates (vault ADR-0020, `hotstuff_rs` patch #26): the same pass, with the same window,
+//! drops the signatures of each old block's parent certificate and keeps their root, which the
+//! block hash commits to. Checkpoints (every 256th certificate) and the genesis PC are kept, so
+//! block sync can prove pruned blocks with a header chain to a kept certificate.
 
 use crate::core::types::BlockPayload;
 use hotstuff_rs::block_tree::pluggables::{KVGet, KVStore, WriteBatch};
+use hotstuff_rs::block_tree::pruning::prune_certificate_signatures;
 use hotstuff_rs::block_tree::variables::{BLOCK_DATA, BLOCK_DATA_LEN, BLOCKS, concat};
 use hotstuff_rs::types::data_types::{BlockHeight, CryptoHash};
 use std::time::{Duration, Instant};
 
-/// Highest block height whose witness was dropped (u64 big-endian). Outside the block tree's
-/// key space and the app state, so it is not part of any commitment.
+/// Highest block height whose witness and certificate signatures were dropped (u64 big-endian).
+/// Outside the block tree's key space and the app state, so it is not part of any commitment.
 pub const WITNESS_PRUNED_HEIGHT_KEY: &[u8] = b"meta:witness_pruned_height";
 /// Index of the witness among a block's data items.
 const WITNESS_INDEX: u32 = 1;
@@ -54,11 +60,12 @@ impl<K: KVStore> WitnessPruner<K> {
         }
         self.last_pass = Some(now);
         let report = prune_witnesses(&mut self.store, self.retention);
-        if report.pruned > 0 {
+        if report.pruned > 0 || report.certificates > 0 {
             tracing::debug!(
                 pruned = report.pruned,
+                certificates = report.certificates,
                 height = report.pruned_height,
-                "dropped block witnesses past the retention window"
+                "dropped block witnesses and certificate signatures past the retention window"
             );
         }
         Some(report)
@@ -70,6 +77,8 @@ impl<K: KVStore> WitnessPruner<K> {
 pub struct PruneReport {
     /// Blocks whose witness this pass dropped.
     pub pruned: u64,
+    /// Blocks whose parent certificate's signatures this pass dropped.
+    pub certificates: u64,
     /// Highest height now covered (`None` before any block was covered).
     pub pruned_height: Option<u64>,
 }
@@ -80,14 +89,14 @@ pub fn pruned_height<K: KVGet>(store: &K) -> Option<u64> {
     Some(u64::from_be_bytes(bytes.as_slice().try_into().ok()?))
 }
 
-/// Drop the witnesses of committed blocks stamped more than `retention` before the highest
-/// committed block, at most [`MAX_BLOCKS_PER_PASS`] of them, oldest first. Stops at the first
-/// block still inside the window, or one it cannot read.
+/// Drop the witnesses and the certificate signatures of committed blocks stamped more than
+/// `retention` before the highest committed block, at most [`MAX_BLOCKS_PER_PASS`] of them,
+/// oldest first. Stops at the first block still inside the window, or one it cannot read.
 pub fn prune_witnesses<K: KVStore>(store: &mut K, retention: Duration) -> PruneReport {
     let start = pruned_height(store);
     let mut report = PruneReport {
-        pruned: 0,
         pruned_height: start,
+        ..PruneReport::default()
     };
     let Some((tip_height, tip_time_ms)) = committed_tip(store) else {
         return report;
@@ -110,16 +119,29 @@ pub fn prune_witnesses<K: KVStore>(store: &mut K, retention: Duration) -> PruneR
         let Some(len) = store.block_data_len(&block).ok().flatten() else {
             break;
         };
-        if len.int() > WITNESS_INDEX {
-            let Some(time_ms) = block_time_ms(store, &block) else {
-                break;
-            };
-            if time_ms >= cutoff_ms {
+        let Some(time_ms) = block_time_ms(store, &block) else {
+            // Every block's body is stamped; one that is not stops pruning until it is fixed.
+            tracing::warn!(
+                height,
+                "cannot read a block's timestamp; pruning stops here"
+            );
+            break;
+        };
+        if time_ms >= cutoff_ms {
+            break;
+        }
+        let certificate = match prune_certificate_signatures(&*store, &mut batch, &block) {
+            Ok(pruned) => pruned,
+            Err(err) => {
+                tracing::warn!(height, error = ?err, "cannot read a block certificate to prune");
                 break;
             }
+        };
+        if len.int() > WITNESS_INDEX {
             drop_witness(&mut batch, &block);
             report.pruned += 1;
         }
+        report.certificates += u64::from(certificate);
         report.pruned_height = Some(height);
     }
     if report.pruned_height != start
@@ -160,11 +182,13 @@ fn drop_witness<W: WriteBatch>(batch: &mut W, block: &CryptoHash) {
 mod tests {
     use super::*;
     use crate::storage::MemKVStore;
+    use borsh::BorshDeserialize;
     use borsh::BorshSerialize;
     use hotstuff_rs::block_tree::variables::{
-        BLOCK_AT_HEIGHT, BLOCK_HEIGHT, HIGHEST_COMMITTED_BLOCK,
+        BLOCK_AT_HEIGHT, BLOCK_HEIGHT, BLOCK_JUSTIFY, HIGHEST_COMMITTED_BLOCK,
     };
-    use hotstuff_rs::types::data_types::DataLen;
+    use hotstuff_rs::hotstuff::types::{Phase, PhaseCertificate};
+    use hotstuff_rs::types::data_types::{ChainID, DataLen, SignatureSet, ViewNumber};
 
     const SECOND_MS: u64 = 1_000;
 
@@ -172,6 +196,31 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&height.to_be_bytes());
         CryptoHash::new(bytes)
+    }
+
+    /// The parent certificate of block `height`: the genesis PC for block 0, else a PC with one
+    /// (empty) signature slot. Pruning does not verify signatures.
+    fn justify(height: u64) -> PhaseCertificate {
+        if height == 0 {
+            return PhaseCertificate::genesis_pc();
+        }
+        // `SignatureSet` variant 0 (signatures), one slot, `None`.
+        let signatures = SignatureSet::try_from_slice(&[0, 1, 0, 0, 0, 0]).unwrap();
+        PhaseCertificate {
+            chain_id: ChainID::new(1),
+            view: ViewNumber::new(height),
+            block: hash_of(height - 1),
+            phase: Phase::Generic,
+            signatures,
+        }
+    }
+
+    fn certificate_pruned(store: &MemKVStore, height: u64) -> bool {
+        store
+            .block_justify(&hash_of(height))
+            .unwrap()
+            .signatures
+            .is_pruned()
     }
 
     /// Store committed blocks 0..n, block h stamped `h` seconds, each with body and witness,
@@ -193,6 +242,10 @@ mod tests {
             batch.set(
                 &concat(&prefix, &BLOCK_DATA_LEN),
                 &DataLen::new(2).try_to_vec().unwrap(),
+            );
+            batch.set(
+                &concat(&prefix, &BLOCK_JUSTIFY),
+                &justify(height).try_to_vec().unwrap(),
             );
             let data = concat(&prefix, &BLOCK_DATA);
             batch.set(&concat(&data, &0u32.try_to_vec().unwrap()), &body);
@@ -225,6 +278,8 @@ mod tests {
             report,
             PruneReport {
                 pruned: 6,
+                // Heights 2..=5: block 0 has the genesis PC, block 1 is a checkpoint.
+                certificates: 4,
                 pruned_height: Some(5)
             }
         );
@@ -238,14 +293,37 @@ mod tests {
         for height in 6..10 {
             assert_eq!(items(&store, height), (2, true), "height {height}");
         }
+        let pruned: Vec<bool> = (0..10).map(|h| certificate_pruned(&store, h)).collect();
+        assert_eq!(
+            pruned,
+            [
+                false, false, true, true, true, true, false, false, false, false
+            ]
+        );
         // Nothing new is old enough: no write.
         assert_eq!(
             prune_witnesses(&mut store, Duration::from_secs(3)),
             PruneReport {
                 pruned: 0,
+                certificates: 0,
                 pruned_height: Some(5)
             }
         );
+    }
+
+    /// A block synced without its witness (data length 1) still loses its certificate
+    /// signatures once old enough.
+    #[test]
+    fn test_a_block_without_witness_still_loses_its_certificate_signatures() {
+        let mut store = chain(6);
+        let mut batch = <MemKVStore as KVStore>::WriteBatch::new();
+        drop_witness(&mut batch, &hash_of(3));
+        store.write(batch);
+        let report = prune_witnesses(&mut store, Duration::from_secs(1));
+        // Tip at 5 s, retention 1 s: cutoff 4 s, so heights 0..=3 are old.
+        assert_eq!(report.pruned_height, Some(3));
+        assert_eq!(report.pruned, 3, "witnesses of heights 0..=2 (3 had none)");
+        assert!(certificate_pruned(&store, 3));
     }
 
     #[test]
@@ -270,12 +348,18 @@ mod tests {
         let mut store = chain(total);
         let first = prune_witnesses(&mut store, Duration::from_secs(1));
         assert_eq!(first.pruned, MAX_BLOCKS_PER_PASS);
+        // Every block but 0 (genesis PC) and 1 (checkpoint).
+        assert_eq!(first.certificates, MAX_BLOCKS_PER_PASS - 2);
         assert_eq!(first.pruned_height, Some(MAX_BLOCKS_PER_PASS - 1));
         let second = prune_witnesses(&mut store, Duration::from_secs(1));
         // Tip at total-1 s, cutoff total-2 s: blocks up to total-3 are older.
         assert_eq!(second.pruned_height, Some(total - 3));
         assert_eq!(second.pruned, total - 2 - MAX_BLOCKS_PER_PASS);
         assert_eq!(items(&store, total - 2), (2, true));
+        // Height 257 (257 % 256 == 1) is the next checkpoint.
+        assert!(!certificate_pruned(&store, 257));
+        assert!(certificate_pruned(&store, 256) && certificate_pruned(&store, 258));
+        assert!(!certificate_pruned(&store, total - 2));
     }
 
     #[test]

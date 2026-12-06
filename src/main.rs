@@ -143,8 +143,9 @@ struct StartArgs {
     #[arg(long, default_value_t = 0)]
     min_block_interval_ms: u64,
 
-    /// Keep the signatures of committed blocks this many hours (by block time), then drop them;
-    /// bodies, headers and certificates stay, so the chain of blocks and transactions remains
+    /// Keep the signatures of committed blocks this many hours (by block time), then drop them,
+    /// with their certificates' signatures (every 256th certificate is kept, vault ADR-0020);
+    /// bodies, headers and signature roots stay, so the chain of blocks and transactions remains
     /// verifiable. 0 keeps every signature (archive node). Node-local
     #[arg(long, default_value_t = DEFAULT_WITNESS_RETENTION_HOURS)]
     witness_retention_hours: u64,

@@ -1,7 +1,9 @@
 //! Witness retention (owner decision 2026-12-05): validators drop the signatures of committed
-//! blocks past a window and keep bodies, headers and certificates. A pruned node keeps running,
-//! its blocks still prove which transactions happened, and a validator that was behind syncs
-//! the pruned blocks from it and reaches the same state.
+//! blocks past a window and keep bodies and headers. Since vault ADR-0020 (`hotstuff_rs` patch
+//! #26) they also drop the signatures of those blocks' parent certificates, except every 256th.
+//! A pruned node keeps running, its blocks still prove which transactions happened, and a
+//! validator that was behind syncs the pruned blocks from it (through header-chain proofs) and
+//! reaches the same state.
 
 use hotstuff_rs::block_tree::pluggables::{KVGet, KVStore};
 use miraset_chain::core::types::{BlockPayload, Transaction};
@@ -82,6 +84,17 @@ fn blocks_with_transactions(node: &Node, store: &MemKVStore) -> Vec<(u64, usize)
         .collect()
 }
 
+/// Committed heights up to `last` whose parent certificate's signatures were pruned.
+fn pruned_certificates(node: &Node, store: &MemKVStore, last: u64) -> Vec<u64> {
+    (0..=last)
+        .filter(|&height| {
+            node.committed_block_at_height(height)
+                .and_then(|hash| store.snapshot().block_justify(&hash).ok())
+                .is_some_and(|justify| justify.signatures.is_pruned())
+        })
+        .collect()
+}
+
 #[test]
 fn test_old_witnesses_are_dropped_and_bodies_kept() {
     let key = PqSigningKey::from_seed(&[71u8; 32]);
@@ -109,6 +122,10 @@ fn test_old_witnesses_are_dropped_and_bodies_kept() {
         .map(|payload| payload.transactions.len())
         .sum();
     assert_eq!(transfers as u64, TRANSFERS);
+    // Certificates of old blocks lost their signatures too, except the genesis PC (height 0)
+    // and the checkpoint at height 1.
+    let pruned = pruned_certificates(&node, &store, last_tx_height);
+    assert!(!pruned.is_empty() && !pruned.contains(&0) && !pruned.contains(&1));
     let height = node.highest_committed_height().unwrap();
     wait("later commits", || {
         node.highest_committed_height().unwrap() > height + 2
@@ -128,6 +145,7 @@ fn test_without_retention_every_witness_is_kept() {
         node.highest_committed_height().unwrap() > height + 2
     });
     assert_eq!(pruned_height(&store), None);
+    assert!(pruned_certificates(&node, &store, height).is_empty());
     let blocks = blocks_with_transactions(&node, &store);
     assert!(blocks.iter().all(|&(_, items)| items == 2), "{blocks:?}");
 }
@@ -172,5 +190,10 @@ fn test_a_lagging_validator_syncs_pruned_blocks() {
     assert!(
         synced.iter().any(|&(_, items)| items == 1),
         "expected blocks synced without witness: {synced:?}"
+    );
+    // ... and with pruned certificates, accepted through the sync proofs.
+    assert!(
+        !pruned_certificates(late, late_store, last_tx_height).is_empty(),
+        "expected blocks synced with pruned certificates"
     );
 }

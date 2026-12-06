@@ -88,8 +88,10 @@ pub struct NodeConfig {
     /// `/readyz` reports not ready when no block was committed within this time (TODO 8.4.4).
     pub ready_max_commit_age: Duration,
     /// Keep the signatures (witness) of committed blocks this long, by block time, then drop
-    /// them (owner decision 2026-12-05; `node::witness_pruning`). `None` keeps them all, as an
-    /// archive node does. Node-local: peers accept synced blocks with or without witness.
+    /// them (owner decision 2026-12-05; `node::witness_pruning`), together with their parent
+    /// certificates' signatures except checkpoints (vault ADR-0020). `None` keeps them all, as
+    /// an archive node does. Node-local: peers accept synced blocks with or without witness, and
+    /// pruned certificates through block sync proofs.
     pub witness_retention: Option<Duration>,
 }
 
