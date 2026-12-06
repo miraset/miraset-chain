@@ -148,7 +148,8 @@ impl Certificate for PhaseCertificate {
     /// a quorum according to the provided `validator_set`.
     fn is_correctly_signed(&self, validator_set: &ValidatorSet) -> bool {
         // Check whether the size of the signature set is the same as the size of the validator set.
-        if self.signatures.len() != validator_set.len() {
+        // MIRASET PATCH #26: a pruned set (signatures replaced by their root) never verifies.
+        if self.signatures.is_pruned() || self.signatures.len() != validator_set.len() {
             return false;
         }
 
@@ -359,7 +360,7 @@ impl Collector for PhaseVoteCollector {
 
             // If a vote for the (block, phase) from the signer hasn't been collected before, insert it into the
             // signature set.
-            if signature_set.get(pos).is_none() {
+            if signature_set.get(pos).is_some_and(Option::is_none) {
                 signature_set.set(pos, Some(phase_vote.signature));
                 *signature_set_power += *self.validator_set.power(signer).unwrap();
 

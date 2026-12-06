@@ -28,8 +28,9 @@ pub(crate) const COMMIT_SEQ_KEY: &[u8] = b"meta:commit_seq_v1";
 
 /// Current durable storage schema version (PRD R05). v2 (2026-11-29) records the network id
 /// in recovery metadata; v3 (2026-12-06) stores hybrid validator keys and signatures in consensus
-/// data (`hotstuff_rs` patch #24). Older stores are refused and the devnet is recreated.
-pub const STORAGE_SCHEMA_VERSION: u32 = 3;
+/// data (`hotstuff_rs` patch #24); v4 (2026-12-06) hashes blocks over the certificate body and
+/// a signatures root (patch #26). Older stores are refused and the devnet is recreated.
+pub const STORAGE_SCHEMA_VERSION: u32 = 4;
 
 /// Versioned deterministic snapshot of finalized application and receipt state (PRD R05/R10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

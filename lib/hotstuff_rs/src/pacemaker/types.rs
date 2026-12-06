@@ -62,7 +62,8 @@ impl Certificate for TimeoutCertificate {
     /// a quorum.
     fn is_correctly_signed(&self, validator_set: &ValidatorSet) -> bool {
         // Check whether the size of the signature set is the same as the size of the validator set.
-        if self.signatures.len() != validator_set.len() {
+        // MIRASET PATCH #26: a pruned set (signatures replaced by their root) never verifies.
+        if self.signatures.is_pruned() || self.signatures.len() != validator_set.len() {
             return false;
         }
 
@@ -148,7 +149,7 @@ impl Collector for TimeoutVoteCollector {
         // Check if the signer is actually in the validator set.
         if let Some(pos) = self.validator_set.position(signer) {
             // If the vote has not been collected before, insert its signature into the signature set.
-            if self.signature_set.get(pos).is_none() {
+            if self.signature_set.get(pos).is_some_and(Option::is_none) {
                 self.signature_set.set(pos, Some(vote.signature));
                 self.signature_set_power += *self.validator_set.power(signer).unwrap();
 

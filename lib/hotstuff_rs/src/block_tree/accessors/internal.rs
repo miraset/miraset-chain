@@ -294,16 +294,28 @@ impl<K: KVStore> BlockTreeSingleton<K> {
         let mut update_highest_pc: Option<PhaseCertificate> = None;
         let mut committed_blocks: Vec<(CryptoHash, Option<ValidatorSetUpdates>)> = Vec::new();
 
+        // MIRASET PATCH #26: a certificate whose signatures were pruned (a committed block older
+        // than the retention window, inserted by block sync after its proof was checked) never
+        // becomes the highest or locked PC: they are sent to peers, who could not verify it. It
+        // still drives commits, which need only its body.
+
         // 1. Update highestPC if needed.
-        if justify.view > self.highest_pc()?.view {
+        if justify.view > self.highest_pc()?.view && !justify.signatures.is_pruned() {
             wb.set_highest_pc(justify)?;
             update_highest_pc = Some(justify.clone())
         }
 
         // 2. Update lockedPC if needed.
         if let Some(new_locked_pc) = invariants::pc_to_lock(justify, &self)? {
-            wb.set_locked_pc(&new_locked_pc)?;
-            update_locked_pc = Some(new_locked_pc)
+            if new_locked_pc.signatures.is_pruned() {
+                log::debug!(
+                    "not locking a pruned certificate (view {}); expected only while syncing old blocks",
+                    new_locked_pc.view.int()
+                );
+            } else {
+                wb.set_locked_pc(&new_locked_pc)?;
+                update_locked_pc = Some(new_locked_pc)
+            }
         }
 
         // 3. Commit block(s) if needed.
@@ -1186,3 +1198,7 @@ impl<W: WriteBatch> BlockTreeWriteBatch<W> {
 pub enum KVSetError {
     SerializeValueError { key: Key, source: std::io::Error },
 }
+
+#[cfg(test)]
+#[path = "certificate_pruning_update_tests.rs"]
+mod certificate_pruning_update_tests;

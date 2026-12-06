@@ -149,3 +149,9 @@ pub mod replica;
 mod event_bus;
 
 pub mod events;
+
+/// MIRASET PATCH #26: the integration tests' in-memory store, shared by unit tests (one
+/// module, as `clippy::duplicate_mod` requires).
+#[cfg(test)]
+#[path = "../tests/common/mem_db.rs"]
+mod test_mem_db;

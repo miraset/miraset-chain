@@ -13,6 +13,7 @@ use std::{
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
+use super::crypto_primitives::{CryptoHasher, Digest};
 use super::hybrid_signature::{PqSignature, SIGNATURE_BYTES};
 
 /// Number that uniquely identifies a blockchain.
@@ -350,8 +351,26 @@ impl AddAssign<Power> for TotalPower {
 /// This means that the value at any particular position on the `SignatureSet` is either:
 /// 1. `None`: if the a valid signature from the validator at the given position has not been obtained, or
 /// 2. `Some(signature_bytes)`: if signature_bytes has been obtained from the validator at the given position.
+///
+/// # Pruning (MIRASET PATCH #26, vault ADR-0020)
+///
+/// A block's hash commits to its parent certificate's signatures only through
+/// [`root`](Self::root). A committed block's certificate may therefore have its signatures
+/// replaced by that root ([`pruned`](Self::pruned)); the block hash does not change. A pruned set
+/// has [`len`](Self::len) 0 and no signatures, so a certificate holding one never verifies; block
+/// sync proves such blocks with a header chain to a certificate that kept its signatures.
 #[derive(Clone, PartialEq, Eq, BorshDeserialize, BorshSerialize)]
-pub struct SignatureSet(Vec<Option<SignatureBytes>>);
+pub struct SignatureSet(SignatureSetContent);
+
+/// MIRASET PATCH #26: the signatures, or only their root once pruned.
+#[derive(Clone, PartialEq, Eq, BorshDeserialize, BorshSerialize)]
+enum SignatureSetContent {
+    Signatures(Vec<Option<SignatureBytes>>),
+    Pruned(CryptoHash),
+}
+
+/// MIRASET PATCH #26: domain of [`SignatureSet::root`].
+pub const SIGNATURE_SET_ROOT_DOMAIN: &[u8] = b"MIRASET:QC-SIGS:v1";
 
 impl SignatureSet {
     /// Create the `SignatureSet` that forms a part of the
@@ -359,46 +378,83 @@ impl SignatureSet {
     ///
     /// The `SignatureSet` contains an empty `Vec` (of length 0).
     pub const fn genesis() -> Self {
-        Self(Vec::new())
+        Self(SignatureSetContent::Signatures(Vec::new()))
     }
 
     /// Create a new `SignatureSet` initially containing `len` `None`s.
     pub(crate) fn new(len: usize) -> Self {
-        Self(vec![None; len])
+        Self(SignatureSetContent::Signatures(vec![None; len]))
     }
 
-    /// Get a reference to the inner `Vec<Option<SignatureBytes>>` of this `SignatureSet`.
-    pub const fn vec(&self) -> &Vec<Option<SignatureBytes>> {
-        &self.0
+    /// The signatures in validator order; empty once pruned.
+    pub fn vec(&self) -> &[Option<SignatureBytes>] {
+        match &self.0 {
+            SignatureSetContent::Signatures(signatures) => signatures,
+            SignatureSetContent::Pruned(_) => &[],
+        }
     }
 
     /// Get an iterator over the `Option<SignatureBytes>`s in this `SignatureSet`.
     pub fn iter(&self) -> std::slice::Iter<'_, Option<SignatureBytes>> {
-        self.0.iter()
+        self.vec().iter()
     }
 
     /// Get a reference to the `Option<SignatureBytes>` at position `pos` inside this `SignatureSet`.
-    pub fn get(&self, pos: usize) -> &Option<SignatureBytes> {
-        &self.0[pos]
+    ///
+    /// MIRASET PATCH #26: `None` if `pos` is `>=` [`len`](Self::len), which is always the case
+    /// once pruned (upstream panicked on an out-of-range `pos`).
+    pub fn get(&self, pos: usize) -> Option<&Option<SignatureBytes>> {
+        self.vec().get(pos)
     }
 
     /// Set the value at `pos` in this `SignatureSet` to be `signature`.
     ///
     /// # Panics
     ///
-    /// Panics if `pos` is `>=` [`len`](Self::len).
+    /// Panics if `pos` is `>=` [`len`](Self::len), or if the set is pruned.
     pub(crate) fn set(&mut self, pos: usize, signature: Option<SignatureBytes>) {
-        let signature_vec: &mut Vec<Option<SignatureBytes>> = self.0.as_mut();
-        signature_vec[pos] = signature
+        match &mut self.0 {
+            SignatureSetContent::Signatures(signatures) => signatures[pos] = signature,
+            SignatureSetContent::Pruned(_) => panic!("cannot set a signature in a pruned set"),
+        }
     }
 
     /// Get the length of the inner `Vec<Option<SignatureBytes>>` of this `SignatureSet`.
     ///
     /// Note that because the inner vector contains `Option`s, this will most often not correspond exactly
     /// to how many signatures are in this `SignatureSet`. However, it will always correspond to exactly
-    /// how many validators are in the `ValidatorSet` that corresponds to this `SignatureSet`.
+    /// how many validators are in the `ValidatorSet` that corresponds to this `SignatureSet`
+    /// (0 once pruned).
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.vec().len()
+    }
+
+    /// MIRASET PATCH #26: `SHA-256("MIRASET:QC-SIGS:v1" ‖ Borsh(signatures))`, what a block hash
+    /// commits to. A pruned set returns the root it kept.
+    pub fn root(&self) -> CryptoHash {
+        match &self.0 {
+            SignatureSetContent::Signatures(signatures) => {
+                let mut hasher = CryptoHasher::new();
+                hasher.update(SIGNATURE_SET_ROOT_DOMAIN);
+                hasher.update(
+                    signatures
+                        .try_to_vec()
+                        .expect("borsh encoding of a signature set cannot fail"),
+                );
+                CryptoHash::new(hasher.finalize().into())
+            }
+            SignatureSetContent::Pruned(root) => *root,
+        }
+    }
+
+    /// MIRASET PATCH #26: whether the signatures were dropped and only the root is kept.
+    pub fn is_pruned(&self) -> bool {
+        matches!(self.0, SignatureSetContent::Pruned(_))
+    }
+
+    /// MIRASET PATCH #26: this set with its signatures replaced by their root.
+    pub fn pruned(&self) -> Self {
+        Self(SignatureSetContent::Pruned(self.root()))
     }
 }
 

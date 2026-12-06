@@ -5,16 +5,13 @@
 //! violating `update_view`'s precondition; the error killed the algorithm thread. The patched
 //! pacemaker keeps the newer `highest_tc` and stays at view 10.
 
-#[path = "../../tests/common/mem_db.rs"]
-mod mem_db;
-
 use super::*;
 use crate::block_tree::accessors::internal::BlockTreeSingleton;
 use crate::pacemaker::types::TimeoutCertificate;
+use crate::test_mem_db::MemDB;
 use crate::types::data_types::{Power, SignatureSet};
 use crate::types::hybrid_signature::PqSigningKey;
 use crate::types::update_sets::{AppStateUpdates, ValidatorSetUpdates};
-use mem_db::MemDB;
 
 const CHAIN: ChainID = ChainID::new(7);
 const EPOCH_LENGTH: u32 = 10;

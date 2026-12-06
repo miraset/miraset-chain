@@ -35,7 +35,8 @@ use super::signed_messages::Certificate;
 pub struct Block {
     pub height: BlockHeight,
 
-    /// Library-computed cryptographic hash over `(height, justify, data_hash)`.
+    /// Library-computed cryptographic hash over `(height, justify body, justify signatures root,
+    /// data_hash)` (MIRASET PATCH #26).
     pub hash: CryptoHash,
 
     /// `PhaseCertificate` linking this block with its parent block.
@@ -75,9 +76,17 @@ impl Block {
         justify: &PhaseCertificate,
         data_hash: &CryptoHash,
     ) -> CryptoHash {
+        // MIRASET PATCH #26 (vault ADR-0020): the certificate's signatures enter only through
+        // their root, so a committed block can drop them and keep its hash. Upstream hashed the
+        // whole certificate.
         let mut hasher = CryptoHasher::new();
         hasher.update(&height.try_to_vec().unwrap());
-        hasher.update(&justify.try_to_vec().unwrap());
+        hasher.update(
+            &(justify.chain_id, justify.view, justify.block, justify.phase)
+                .try_to_vec()
+                .unwrap(),
+        );
+        hasher.update(justify.signatures.root().bytes());
         hasher.update(&data_hash.try_to_vec().unwrap());
         CryptoHash::new(hasher.finalize().into())
     }
@@ -93,3 +102,7 @@ impl Block {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "certificate_pruning_tests.rs"]
+mod certificate_pruning_tests;
