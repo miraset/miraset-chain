@@ -721,8 +721,17 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 worker_key: worker_key.as_ref(),
             };
             admission::check_receipt(&receipt, &ctx)?;
+            // Both signatures verified above, against these keys: block production and
+            // validation on this node skip them. Recorded only once pooled, as for transactions.
+            let verified = params
+                .coordinator_key(&receipt.coordinator)
+                .zip(worker_key.as_ref())
+                .and_then(|(coordinator, worker)| {
+                    receipt.verified_digest(self.network_id, &coordinator, worker)
+                });
             let task_id = receipt.task_id.clone();
             self.mempool.insert_receipt(receipt)?;
+            self.mempool.signature_cache().insert_verified(verified);
             // Same race as for transactions: the task may have settled meanwhile.
             if self.is_task_settled(&task_id) {
                 self.mempool.remove_receipt(&task_id);

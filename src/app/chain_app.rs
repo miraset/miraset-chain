@@ -399,7 +399,9 @@ impl MirasetApp {
         };
         phases.signatures = start.elapsed();
         let start = std::time::Instant::now();
-        let mut execution = BlockExecution::new(tree, network).with_signatures(check);
+        let mut execution = BlockExecution::new(tree, network)
+            .with_signatures(check)
+            .with_receipt_cache(cache.clone());
         execution.set_block_time(tree, payload.timestamp_ms)?;
         for tx in &payload.transactions {
             execution.apply_transaction(tree, tx)?;
@@ -456,7 +458,8 @@ impl<K: KVStore> App<K> for MirasetApp {
         // Block time: the local clock, but always after the parent block's (TODO 8.5.1).
         let timestamp_ms = now_ms().max(Self::read_chain_time_ms(tree).saturating_add(1));
         let mut execution = BlockExecution::new(tree, self.network)
-            .with_signatures(SignatureCheck::Verified(verified));
+            .with_signatures(SignatureCheck::Verified(verified))
+            .with_receipt_cache(self.mempool.signature_cache().clone());
         execution
             .set_block_time(tree, timestamp_ms)
             .expect("a timestamp after the parent's is always accepted");

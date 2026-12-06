@@ -9,8 +9,14 @@
 //! Only verified transactions are ever recorded, and the key covers every byte the signature
 //! check reads, so a cache hit can only skip a check that would pass: block validity does not
 //! change. The cache is bounded; the oldest entries leave first, which only costs a re-check.
+//!
+//! Compute receipts use the same cache (review finding, 2026-12-05: each carries two hybrid
+//! signatures, verified at admission and again in every block execution). Their entries are
+//! keyed by `ComputeReceipt::verified_digest`, which also covers the two keys checked against
+//! and has its own domain, so it never equals a transaction digest.
 
-use crate::core::types::{NetworkId, Transaction};
+use crate::core::types::{ComputeReceipt, NetworkId, Transaction};
+use crate::crypto::PqPublicKey;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -84,6 +90,29 @@ impl SignatureCache {
             .collect()
     }
 
+    /// Verify the coordinator and worker signatures of `receipt` for `network` against the
+    /// given keys, unless this node already verified the same receipt against the same keys;
+    /// a receipt that verifies is recorded. The same result as calling
+    /// `ComputeReceipt::verify_signature` and `verify_worker_signature`, in that order.
+    pub fn verify_receipt(
+        &self,
+        receipt: &ComputeReceipt,
+        network: NetworkId,
+        coordinator_key: &PqPublicKey,
+        worker_key: &PqPublicKey,
+    ) -> Result<(), &'static str> {
+        let digest = receipt.verified_digest(network, coordinator_key, worker_key);
+        if let Some(digest) = digest
+            && self.lock().digests.contains(&digest)
+        {
+            return Ok(());
+        }
+        receipt.verify_signature(network, coordinator_key)?;
+        receipt.verify_worker_signature(worker_key, network)?;
+        self.insert_verified(digest);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.lock().digests.len()
     }
@@ -139,5 +168,56 @@ mod tests {
         // Re-recording an entry does not duplicate it in the eviction order.
         cache.record_verified(&tx(2), NET);
         assert_eq!(cache.len(), 2);
+    }
+
+    /// A receipt signed by coordinator `[8; 32]` and worker `[9; 32]` for `NET`.
+    fn signed_receipt() -> (ComputeReceipt, PqPublicKey, PqPublicKey) {
+        let coordinator = crate::crypto::PqSigningKey::from_seed(&[8; 32]);
+        let worker = crate::crypto::PqSigningKey::from_seed(&[9; 32]);
+        let mut receipt = ComputeReceipt::new("task", "client", "worker", "c", "m", "p", 1, 1, 1);
+        receipt.sign_with(&coordinator, NET);
+        receipt.sign_as_worker(&worker, NET);
+        (
+            receipt,
+            coordinator.public_key().clone(),
+            worker.public_key().clone(),
+        )
+    }
+
+    #[test]
+    fn test_receipts_are_verified_once_per_keys_and_forgeries_still_fail() {
+        let cache = SignatureCache::default();
+        let (receipt, coordinator, worker) = signed_receipt();
+        assert_eq!(
+            cache.verify_receipt(&receipt, NET, &coordinator, &worker),
+            Ok(())
+        );
+        assert_eq!(cache.len(), 1);
+        // A hit for the same keys; nothing new is recorded.
+        assert_eq!(
+            cache.verify_receipt(&receipt, NET, &coordinator, &worker),
+            Ok(())
+        );
+        assert_eq!(cache.len(), 1);
+        // Swapped keys, another network or a changed field are other entries and are checked.
+        assert!(
+            cache
+                .verify_receipt(&receipt, NET, &worker, &coordinator)
+                .is_err()
+        );
+        let other = NetworkId::from_bytes([2; 32]);
+        assert!(
+            cache
+                .verify_receipt(&receipt, other, &coordinator, &worker)
+                .is_err()
+        );
+        let mut changed = receipt.clone();
+        changed.tokens_computed += 1;
+        assert!(
+            cache
+                .verify_receipt(&changed, NET, &coordinator, &worker)
+                .is_err()
+        );
+        assert_eq!(cache.len(), 1);
     }
 }

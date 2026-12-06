@@ -26,6 +26,9 @@ pub const DOMAIN_RECEIPT_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:SIGN:v4";
 /// v4: the worker's hybrid signature, by the key registered for the worker's owner address.
 pub const DOMAIN_RECEIPT_WORKER_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:WORKER:v4";
 pub const DOMAIN_RECEIPT_COMMIT_V1: &[u8] = b"MIRASET:RECEIPT:COMMIT:v1";
+/// Domain of a receipt's entry in the per-node verified-signature cache
+/// (`ComputeReceipt::verified_digest`). Never signed and never stored in a block.
+pub const DOMAIN_RECEIPT_VERIFIED_V1: &[u8] = b"MIRASET:RECEIPT:VERIFIED:v1";
 pub const DOMAIN_BLOCK_COMMIT_V1: &[u8] = b"MIRASET:BLOCK:COMMIT:v1";
 /// Domain of a block's witness root: the hash of its signatures, which the block body commits
 /// to so the signatures can be dropped later (owner decision 2026-12-05).
@@ -672,6 +675,29 @@ impl ComputeReceipt {
         })
     }
 
+    /// Identity of this receipt's two signatures for the per-node verified-signature cache
+    /// (`mempool::SignatureCache::verify_receipt`): SHA-256 of a domain, the network id, the
+    /// coordinator and worker keys they were checked against, and the canonical bytes with both
+    /// signatures. Every input the two checks read is in it, so a cache hit can only stand for a
+    /// check that would pass. `None` without a canonical encoding (an unsupported version,
+    /// which also fails `verify_signature`).
+    pub fn verified_digest(
+        &self,
+        network: NetworkId,
+        coordinator_key: &PqPublicKey,
+        worker_key: &PqPublicKey,
+    ) -> Option<[u8; 32]> {
+        self.to_canonical_bytes().ok().map(|bytes| {
+            let mut hasher = Sha256::new();
+            hasher.update(DOMAIN_RECEIPT_VERIFIED_V1);
+            hasher.update(network.as_bytes());
+            hasher.update(coordinator_key.as_bytes());
+            hasher.update(worker_key.as_bytes());
+            hasher.update(&bytes);
+            hasher.finalize().into()
+        })
+    }
+
     /// Domain-separated cryptographic commitment hash for this receipt.
     pub fn commitment_hash(&self) -> Result<[u8; 32], &'static str> {
         let canonical = self.to_canonical_bytes()?;
@@ -847,11 +873,46 @@ impl Default for ProtocolParams {
 }
 
 /// The key in `keys` (hex) whose address is `address`; unparsable entries never match
-/// (`ProtocolParams::validate` refuses them at genesis).
+/// (`ProtocolParams::validate` refuses them at genesis). Parsed keys come from
+/// [`parsed_param_key`], so a lookup per transaction or receipt no longer decodes and hashes
+/// every listed key (review finding, 2026-12-05).
 fn key_with_address(keys: &[String], address: &str) -> Option<PqPublicKey> {
     keys.iter()
-        .filter_map(|key| PqPublicKey::from_hex(key).ok())
-        .find(|key| key.address() == address)
+        .filter_map(|key| parsed_param_key(key))
+        .find(|(key_address, _)| key_address == address)
+        .map(|(_, key)| key)
+}
+
+/// Most distinct hex keys [`parsed_param_key`] remembers. Genesis lists a handful of
+/// coordinator and governance keys; the bound only matters if something else ever calls it.
+const PARAM_KEY_CACHE_CAPACITY: usize = 64;
+
+/// `hex_key` parsed, with its address, memoized per process. Parsing is a pure function of the
+/// string, so a cached answer is the answer parsing would give. When the cache is full it is
+/// cleared, which only costs a re-parse.
+fn parsed_param_key(hex_key: &str) -> Option<(String, PqPublicKey)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    type Parsed = Option<(String, PqPublicKey)>;
+    static CACHE: OnceLock<Mutex<HashMap<String, Parsed>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    // Every mutation completes before the guard drops, so a poisoned map is consistent.
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(hex_key)
+    {
+        return hit.clone();
+    }
+    let parsed = PqPublicKey::from_hex(hex_key)
+        .ok()
+        .map(|key| (key.address(), key));
+    let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if map.len() >= PARAM_KEY_CACHE_CAPACITY {
+        map.clear();
+    }
+    map.insert(hex_key.to_owned(), parsed.clone());
+    parsed
 }
 
 /// The first characters of a long hex key, for error messages.

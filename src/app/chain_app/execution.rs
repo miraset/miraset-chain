@@ -13,6 +13,7 @@ use crate::core::types::{
     compute_state_commitment,
 };
 use crate::crypto::PqPublicKey;
+use crate::mempool::SignatureCache;
 use hotstuff_rs::block_tree::accessors::app::AppBlockTreeView;
 use hotstuff_rs::block_tree::pluggables::KVStore;
 use hotstuff_rs::types::update_sets::AppStateUpdates;
@@ -47,6 +48,9 @@ pub(super) struct BlockExecution {
     network: NetworkId,
     /// Which transaction signatures were already verified outside execution.
     signatures: SignatureCheck,
+    /// The node's verified-signature cache, for receipts: a receipt verified at admission or in
+    /// an earlier execution on this node is not verified again. `None` verifies every receipt.
+    receipt_cache: Option<SignatureCache>,
 }
 
 type Tree<'a, 'b, K> = AppBlockTreeView<'a, K>;
@@ -72,7 +76,14 @@ impl BlockExecution {
             params: MirasetApp::read_protocol_params(tree),
             network,
             signatures: SignatureCheck::Inline,
+            receipt_cache: None,
         }
+    }
+
+    /// Consult and fill `cache` for receipt signatures (`SignatureCache::verify_receipt`).
+    pub(super) fn with_receipt_cache(mut self, cache: SignatureCache) -> Self {
+        self.receipt_cache = Some(cache);
+        self
     }
 
     /// Skip the inline signature check for transactions `check` says were verified.
@@ -511,11 +522,6 @@ impl BlockExecution {
         receipt: &ComputeReceipt,
     ) -> Option<()> {
         let coordinator_key = self.params.coordinator_key(&receipt.coordinator)?;
-        if !self.signatures.is_detached() {
-            receipt
-                .verify_signature(self.network, &coordinator_key)
-                .ok()?;
-        }
 
         let t_key = MirasetApp::task_key(&receipt.task_id);
         if tree.app_state(&t_key).is_some() || self.local_tasks.contains(&receipt.task_id) {
@@ -532,10 +538,23 @@ impl BlockExecution {
             return None;
         }
         let worker_key = self.registered_key(tree, &worker.owner_address)?;
+        // Both signatures, through the node's cache when it has one. Checked after the cheap
+        // state checks above; any failure refuses the receipt, so the order does not change
+        // which receipts apply.
         if !self.signatures.is_detached() {
-            receipt
-                .verify_worker_signature(&worker_key, self.network)
-                .ok()?;
+            match &self.receipt_cache {
+                Some(cache) => cache
+                    .verify_receipt(receipt, self.network, &coordinator_key, &worker_key)
+                    .ok()?,
+                None => {
+                    receipt
+                        .verify_signature(self.network, &coordinator_key)
+                        .ok()?;
+                    receipt
+                        .verify_worker_signature(&worker_key, self.network)
+                        .ok()?;
+                }
+            }
         }
 
         // Every settled job is paid: JobCost = output tokens × PRICE_PER_TOKEN (REWARDS §6),
