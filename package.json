@@ -1,4 +1,7 @@
 {
+  "scripts": {
+    "postinstall": "node node_modules/@daochild/agents-config/scripts/setup-opencode.js"
+  },
   "devDependencies": {
     "@daochild/agents-config": "^2.5.0"
   }
