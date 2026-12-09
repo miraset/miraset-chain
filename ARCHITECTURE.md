@@ -3,6 +3,15 @@
 Status: Proposed target architecture; not implemented or gate-approved.
 Traceability epic: `miraset-chain-hardening`.
 
+HotStuff is the user-selected successor direction for MIRASET's settlement
+network. Canonical ADR-0013 remains the accepted decision until proposed
+ADR-0023 is formally accepted; that successor is intended to supersede only
+the settlement-network selection. The implementation remains
+experimental/devnet-only and is not production-ready.
+Payment verification and the central credit ledger are private off-chain
+concerns; this public chain does not implement or expose them. External x402
+networks, if used, are payment rails only.
+
 ## Current architecture
 
 `Cargo.toml` defines the `miraset-chain` library and binary crate (`src/lib.rs` and `src/main.rs`) organized into Hexagonal modules (ADR-0003):
@@ -18,7 +27,9 @@ See the [baseline](docs/business/miraset-chain-requirements-baseline.md) for sou
 
 ## R03–R12 implementation contracts (experimental devnet boundary)
 
-The table below specifies the concrete engineering contracts for closing the R03–R12 backlog items while keeping HotStuff isolated as experimental/devnet-only until protocol ADR-0016 is accepted:
+The table below specifies the concrete engineering contracts for closing the R03–R12 backlog items. HotStuff is the
+selected MIRASET settlement-network direction, but remains experimental/devnet-only and is not production-ready;
+this narrow selection does not accept ADR-0016's broader architecture:
 
 | Requirement | Specified contract |
 |---|---|
@@ -99,7 +110,10 @@ must be explicit, versioned and tested; no automatic destructive repair.
 
 ## Consensus specification prerequisite
 
-No existing HotStuff variant was found. Do not claim one is selected here.
+No existing HotStuff variant was found. HotStuff is selected as the current
+MIRASET settlement-network direction only; the selection does not mean a
+reviewed production protocol variant has been approved. The implementation
+remains experimental/devnet-only and is not production-ready.
 Before plan phase P4 (see [PLAN.md](PLAN.md)), a reviewed specification must
 define proposal/vote phases,
 certificate meaning, safe-vote predicate, lock/unlock predicate, ancestry
