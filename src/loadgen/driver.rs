@@ -273,26 +273,10 @@ pub async fn run_receipts(
                     seq += 1;
                     continue;
                 }
+                // Escrow is only pooled so far; admission accepts a covering pending escrow so
+                // the receipt can share the next block with it.
                 let payer = workload::address(client_key);
-                let next_nonce = nonces[client_index] + 1;
-                let deadline = Instant::now() + Duration::from_secs(8);
-                let mut escrow_ready = false;
-                while Instant::now() < deadline {
-                    if committed_nonce(&client, &generator.chain_url, &payer)
-                        .await
-                        .is_some_and(|nonce| nonce >= next_nonce)
-                    {
-                        escrow_ready = true;
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                if !escrow_ready {
-                    lock(&tracker).record_rejected(Kind::Receipt, tick, "escrow not committed");
-                    seq += 1;
-                    continue;
-                }
-                nonces[client_index] = next_nonce;
+                nonces[client_index] += 1;
                 let epoch = current_epoch_id(&client, &generator.chain_url).await;
                 let item = workload::signed_receipt(
                     stream.network,

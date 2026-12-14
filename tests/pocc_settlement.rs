@@ -616,3 +616,92 @@ fn test_signed_capacity_snapshot_pays_the_capacity_pool() {
         owner_before + cost + common::pocc::EPOCH_REWARD_BUDGET
     );
 }
+
+/// An Open escrow with no receipt is refunded when the epoch closes, and a client can cancel
+/// one earlier without waiting for that close.
+#[test]
+fn test_unused_open_escrow_is_refunded_or_cancellable() {
+    use miraset_chain::core::types::EscrowStatus;
+
+    let mut pocc = Pocc::new("worker-escrow-refund", 173);
+    let client_key = key(174);
+    let client = address(&client_key);
+    let node = start(&mut pocc, &client);
+    assert!(node.submit_transaction(pocc.register(0)).is_ok());
+    wait("worker registered", || {
+        node.get_worker(&pocc.worker_id).is_some()
+    });
+
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    assert!(
+        node.submit_transaction(pocc.reserve(&client_key, 0, "orphan", cost, TOKENS))
+            .is_ok()
+    );
+    wait("orphan escrow", || node.get_escrow("orphan").is_some());
+    assert!(
+        node.submit_transaction(pocc.reserve(&client_key, 1, "cancel-me", cost, TOKENS))
+            .is_ok()
+    );
+    wait("cancel escrow", || node.get_escrow("cancel-me").is_some());
+    assert_eq!(
+        node.get_account(&client).unwrap().balance,
+        CLIENT_BALANCE - 2 * (FEE + cost)
+    );
+
+    assert!(
+        node.submit_transaction(pocc.cancel_escrow(&client_key, 2, "cancel-me"))
+            .is_ok()
+    );
+    wait("cancelled", || {
+        node.get_escrow("cancel-me")
+            .is_some_and(|e| e.status == EscrowStatus::Refunded)
+    });
+    assert_eq!(
+        node.get_account(&client).unwrap().balance,
+        CLIENT_BALANCE - 2 * (FEE + cost) - FEE + cost
+    );
+
+    close_epoch_0(&node, &pocc, 0);
+    assert_eq!(
+        node.get_escrow("orphan").unwrap().status,
+        EscrowStatus::Refunded
+    );
+    assert_eq!(
+        node.get_account(&client).unwrap().balance,
+        CLIENT_BALANCE - 2 * FEE - FEE
+    );
+}
+
+/// Escrow and receipt can share one block once both are pooled: admission accepts a pending
+/// covering escrow, and execution applies transactions before receipts.
+#[test]
+fn test_escrow_and_receipt_can_land_in_the_same_block() {
+    let mut pocc = Pocc::new("worker-same-block", 175);
+    let client_key = key(176);
+    let client = address(&client_key);
+    let node = start(&mut pocc, &client);
+    assert!(node.submit_transaction(pocc.register(0)).is_ok());
+    wait("worker registered", || {
+        node.get_worker(&pocc.worker_id).is_some()
+    });
+
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    let mempool = node.mempool();
+    assert!(
+        mempool
+            .insert_tx(pocc.reserve(&client_key, 0, "same-block", cost, TOKENS))
+            .is_ok()
+    );
+    assert!(
+        mempool
+            .pending_escrow(&client, "same-block")
+            .is_some_and(|e| e.amount == cost)
+    );
+    assert!(
+        node.submit_receipt(pocc.receipt("same-block", &client, TOKENS))
+            .is_ok()
+    );
+    wait("same-block anchored", || node.has_task("same-block"));
+    assert_eq!(node.task_status("same-block").as_deref(), Some("submitted"));
+    assert!(!node.is_task_settled("same-block"));
+}

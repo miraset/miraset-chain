@@ -18,7 +18,7 @@
 //! Inserts, removals and expiry are logarithmic or amortised constant; nothing is re-sorted.
 
 use crate::core::NetworkId;
-use crate::core::types::{ComputeReceipt, Transaction};
+use crate::core::types::{ComputeReceipt, EscrowReserve, EscrowStatus, JobEscrow, Transaction};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -303,6 +303,40 @@ impl Mempool {
     /// Whether a receipt for `task_id` is pending.
     pub fn contains_receipt(&self, task_id: &str) -> bool {
         lock(&self.receipts).by_task.contains_key(task_id)
+    }
+
+    /// Open escrow for `job_id` pending from `client`, if any. Lets a receipt land in the same
+    /// block as its prepay once both are pooled (execution already applies txs before receipts).
+    pub fn pending_escrow(&self, client: &str, job_id: &str) -> Option<JobEscrow> {
+        let pool = lock(&self.txs);
+        let chain = pool.chains.get(client)?;
+        for pending in chain.values() {
+            if pending.item.recipient != "system:escrow" || pending.item.amount == 0 {
+                continue;
+            }
+            let Ok(action) = serde_json::from_slice::<EscrowReserve>(&pending.item.payload) else {
+                continue;
+            };
+            if action.job_id != job_id
+                || action.max_tokens == 0
+                || action.model_id.is_empty()
+                || action.request_hash.is_empty()
+                || action.assigned_worker.is_empty()
+            {
+                continue;
+            }
+            return Some(JobEscrow {
+                client: pending.item.sender.clone(),
+                amount: pending.item.amount,
+                max_tokens: action.max_tokens,
+                model_id: action.model_id,
+                request_hash: action.request_hash,
+                assigned_worker: action.assigned_worker,
+                status: EscrowStatus::Open,
+                epoch_id: 0,
+            });
+        }
+        None
     }
 
     /// Insert a transaction admitted by the node. A sender with pending transactions may only

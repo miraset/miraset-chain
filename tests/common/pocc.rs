@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use miraset_chain::core::types::{
-    AllowanceAction, ChallengeAction, ChallengeReason, ComputeReceipt, EscrowReserve,
+    AllowanceAction, ChallengeAction, ChallengeReason, ComputeReceipt, EscrowCancel, EscrowReserve,
     MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction, WorkerBondAction,
 };
 use miraset_chain::crypto::PqSigningKey;
@@ -186,6 +186,17 @@ impl Pocc {
             assigned_worker: self.worker_id.clone(),
         };
         let mut tx = Transaction::new(address(client), nonce, "system:escrow", amount, FEE);
+        tx.payload = action.to_bytes().unwrap();
+        tx.sign_with(client, self.network, true);
+        tx
+    }
+
+    /// Client cancels an unused Open escrow and recovers the locked amount.
+    pub fn cancel_escrow(&self, client: &PqSigningKey, nonce: u64, task_id: &str) -> Transaction {
+        let action = EscrowCancel {
+            job_id: task_id.to_string(),
+        };
+        let mut tx = Transaction::new(address(client), nonce, "system:escrow_cancel", 0, FEE);
         tx.payload = action.to_bytes().unwrap();
         tx.sign_with(client, self.network, true);
         tx

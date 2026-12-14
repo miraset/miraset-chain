@@ -243,6 +243,12 @@ impl MirasetApp {
         key
     }
 
+    pub fn epoch_escrows_key(epoch_id: u64) -> Vec<u8> {
+        let mut key = b"escrows:epoch:".to_vec();
+        key.extend_from_slice(&epoch_id.to_be_bytes());
+        key
+    }
+
     pub fn read_allowance<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
         client: &str,

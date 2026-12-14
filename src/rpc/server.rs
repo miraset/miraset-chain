@@ -188,7 +188,11 @@ pub struct BlockAtHeightResponse {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TaskSettlementResponse {
     pub task_id: String,
+    /// True only after unchallenged finalization paid the worker.
     pub settled: bool,
+    /// `submitted`, `challenged`, `settled`, `refunded`, or absent when the task is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 /// Shared RPC state wrapping MirasetNode.
@@ -520,10 +524,18 @@ where
     N: Network + Send + Sync + 'static,
 {
     let meta = read_meta(&state);
-    let settled = state.node.is_task_settled(&task_id);
+    let status = state.node.task_status(&task_id);
+    let settled = status.as_deref() == Some("settled");
     (
         StatusCode::OK,
-        Json(ApiResponse::ok(TaskSettlementResponse { task_id, settled }).with_meta(meta)),
+        Json(
+            ApiResponse::ok(TaskSettlementResponse {
+                task_id,
+                settled,
+                status,
+            })
+            .with_meta(meta),
+        ),
     )
 }
 

@@ -1038,6 +1038,18 @@ impl EscrowReserve {
     }
 }
 
+/// Client cancels an unused Open escrow and recovers the locked prepay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowCancel {
+    pub job_id: String,
+}
+
+impl EscrowCancel {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+}
+
 /// Lifecycle of a prepaid job escrow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EscrowStatus {
@@ -1047,7 +1059,7 @@ pub enum EscrowStatus {
     Reserved,
     /// Job cost was paid to the worker and any remainder refunded.
     Settled,
-    /// The job was challenged; the full prepay was refunded.
+    /// Full prepay returned: unused at epoch close, client cancel, or upheld challenge.
     Refunded,
 }
 
@@ -1061,6 +1073,9 @@ pub struct JobEscrow {
     pub request_hash: String,
     pub assigned_worker: String,
     pub status: EscrowStatus,
+    /// Accounting epoch that locked the funds. Unused Open locks refund when that epoch closes.
+    #[serde(default)]
+    pub epoch_id: u64,
 }
 
 impl JobEscrow {
@@ -2894,6 +2909,7 @@ mod tests {
             request_hash: "req".into(),
             assigned_worker: "worker".into(),
             status: EscrowStatus::Reserved,
+            epoch_id: 0,
         };
         let job = PendingJob {
             task_id: "job".into(),

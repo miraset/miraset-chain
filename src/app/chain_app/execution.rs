@@ -10,8 +10,8 @@ use super::signatures::SignatureCheck;
 use crate::core::key_rotation::{is_rotation, rotation_target};
 use crate::core::types::{
     AccountState, AllowanceAction, ChallengeAction, ComputeReceipt, EpochInfo, EpochRewardConfig,
-    EpochStatus, EscrowReserve, EscrowStatus, JobEscrow, MIN_WORKER_BOND, NetworkId, PendingJob,
-    ProtocolParams, Transaction, WorkerBondAction, WorkerInfo, challenge_upheld,
+    EpochStatus, EscrowCancel, EscrowReserve, EscrowStatus, JobEscrow, MIN_WORKER_BOND, NetworkId,
+    PendingJob, ProtocolParams, Transaction, WorkerBondAction, WorkerInfo, challenge_upheld,
     challenge_window_open, compute_state_commitment, receipt_finalize_deadline, submit_window_open,
     worker_slash_amount,
 };
@@ -45,6 +45,8 @@ pub(super) struct BlockExecution {
     local_jobs: BTreeMap<String, PendingJob>,
     /// Task ids anchored in the current accounting epoch, once this block has touched the index.
     local_epoch_jobs: Option<(u64, Vec<String>)>,
+    /// Job ids whose escrow was locked in the current epoch (Open or later).
+    local_epoch_escrows: Option<(u64, Vec<String>)>,
     /// This block's timestamp (Unix ms), set by `set_block_time`.
     block_time_ms: u64,
     worker_ids: Vec<String>,
@@ -77,6 +79,7 @@ impl BlockExecution {
             local_escrows: BTreeMap::new(),
             local_jobs: BTreeMap::new(),
             local_epoch_jobs: None,
+            local_epoch_escrows: None,
             block_time_ms: 0,
             worker_ids: tree
                 .app_state(WORKER_IDS_KEY)
@@ -288,6 +291,7 @@ impl BlockExecution {
         match tx.recipient.as_str() {
             "system:allowance" => self.apply_allowance(tx),
             "system:escrow" => self.apply_escrow(tree, tx),
+            "system:escrow_cancel" => self.apply_escrow_cancel(tree, tx),
             "system:challenge" => self.apply_challenge(tree, tx),
             "system:worker_registry" => {
                 let action: WorkerBondAction = serde_json::from_slice(&tx.payload).ok()?;
@@ -479,6 +483,8 @@ impl BlockExecution {
         if self.escrow(tree, &action.job_id).is_some() || self.job_known(tree, &action.job_id) {
             return None;
         }
+        let epoch_id = self.current_epoch.epoch_id;
+        self.remember_epoch_escrow(tree, &action.job_id);
         self.local_escrows.insert(
             action.job_id,
             JobEscrow {
@@ -489,8 +495,32 @@ impl BlockExecution {
                 request_hash: action.request_hash,
                 assigned_worker: action.assigned_worker,
                 status: EscrowStatus::Open,
+                epoch_id,
             },
         );
+        Some(())
+    }
+
+    /// Client recovers an unused Open prepay before a receipt reserves it.
+    fn apply_escrow_cancel<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        tx: &Transaction,
+    ) -> Option<()> {
+        if tx.amount != 0 {
+            return None;
+        }
+        let action: EscrowCancel = serde_json::from_slice(&tx.payload).ok()?;
+        if action.job_id.is_empty() {
+            return None;
+        }
+        let mut escrow = self.escrow(tree, &action.job_id)?;
+        if escrow.status != EscrowStatus::Open || escrow.client != tx.sender {
+            return None;
+        }
+        self.credit(&escrow.client, tree, escrow.amount)?;
+        escrow.status = EscrowStatus::Refunded;
+        self.local_escrows.insert(action.job_id, escrow);
         Some(())
     }
 
@@ -573,6 +603,7 @@ impl BlockExecution {
         }
 
         self.finalize_submitted_jobs(tree)?;
+        self.refund_unused_escrows(tree)?;
 
         // Load all registered workers from state, augmented by locally updated workers
         let mut all_workers = MirasetApp::read_all_registered_workers(tree);
@@ -786,6 +817,23 @@ impl BlockExecution {
         Some(())
     }
 
+    /// Return Open prepays that never received a receipt (REWARDS §6 value conservation).
+    fn refund_unused_escrows<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>) -> Option<()> {
+        let epoch_id = self.current_epoch.epoch_id;
+        for job_id in self.epoch_escrow_ids(tree, epoch_id) {
+            let Some(mut escrow) = self.escrow(tree, &job_id) else {
+                continue;
+            };
+            if escrow.status != EscrowStatus::Open || escrow.epoch_id != epoch_id {
+                continue;
+            }
+            self.credit(&escrow.client, tree, escrow.amount)?;
+            escrow.status = EscrowStatus::Refunded;
+            self.local_escrows.insert(job_id, escrow);
+        }
+        Some(())
+    }
+
     /// Pay unchallenged jobs from escrow and refund the rest; refund challenged jobs in full.
     /// Verified tokens are counted only here (REWARDS §3.3), so a challenge still excludes them.
     fn finalize_submitted_jobs<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>) -> Option<()> {
@@ -873,6 +921,24 @@ impl BlockExecution {
         self.local_epoch_jobs = Some((epoch_id, jobs));
     }
 
+    fn epoch_escrow_ids<K: KVStore>(&self, tree: &Tree<'_, '_, K>, epoch_id: u64) -> Vec<String> {
+        if let Some((id, jobs)) = &self.local_epoch_escrows
+            && *id == epoch_id
+        {
+            return jobs.clone();
+        }
+        tree.app_state(&MirasetApp::epoch_escrows_key(epoch_id))
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn remember_epoch_escrow<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, job_id: &str) {
+        let epoch_id = self.current_epoch.epoch_id;
+        let mut jobs = self.epoch_escrow_ids(tree, epoch_id);
+        jobs.push(job_id.to_string());
+        self.local_epoch_escrows = Some((epoch_id, jobs));
+    }
+
     fn credit<K: KVStore>(
         &mut self,
         address: &str,
@@ -905,6 +971,10 @@ impl BlockExecution {
         if let Some((epoch_id, jobs)) = self.local_epoch_jobs.take() {
             let val = serde_json::to_vec(&jobs).ok()?;
             self.put(MirasetApp::epoch_jobs_key(epoch_id), val);
+        }
+        if let Some((epoch_id, jobs)) = self.local_epoch_escrows.take() {
+            let val = serde_json::to_vec(&jobs).ok()?;
+            self.put(MirasetApp::epoch_escrows_key(epoch_id), val);
         }
         for (job_id, escrow) in std::mem::take(&mut self.local_escrows) {
             let val = serde_json::to_vec(&escrow).ok()?;
@@ -955,6 +1025,7 @@ pub(super) fn is_system_call(tx: &Transaction) -> bool {
     match tx.recipient.as_str() {
         "system:allowance" => true,
         "system:escrow"
+        | "system:escrow_cancel"
         | "system:challenge"
         | "system:worker_registry"
         | "system:epoch_manager" => !tx.payload.is_empty(),

@@ -616,10 +616,14 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
 
     /// Check if a compute task has been settled on-chain (paid at finalization).
     pub fn is_task_settled(&self, task_id: &str) -> bool {
+        self.task_status(task_id).as_deref() == Some("settled")
+    }
+
+    /// Committed task lifecycle status: `submitted`, `challenged`, `settled`, or `refunded`.
+    pub fn task_status(&self, task_id: &str) -> Option<String> {
         let snapshot = self.block_tree_camera().snapshot();
-        snapshot
-            .committed_app_state(&MirasetApp::task_key(task_id))
-            .is_some_and(|raw| raw.as_slice() == b"settled")
+        let raw = snapshot.committed_app_state(&MirasetApp::task_key(task_id))?;
+        String::from_utf8(raw).ok()
     }
 
     /// Read the hash of the highest committed block.
@@ -746,7 +750,14 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             let worker_key = worker
                 .as_ref()
                 .and_then(|w| self.registered_key(&w.owner_address));
-            let escrow = self.get_escrow(&receipt.task_id);
+            let committed_escrow = self.get_escrow(&receipt.task_id);
+            let pending_escrow = committed_escrow.is_none().then(|| {
+                self.mempool
+                    .pending_escrow(&receipt.client_address, &receipt.task_id)
+            });
+            let escrow = committed_escrow
+                .as_ref()
+                .or(pending_escrow.as_ref().and_then(|e| e.as_ref()));
             let epoch = self
                 .get_current_epoch()
                 .ok_or(AdmissionError::Invalid("no current epoch"))?;
@@ -762,7 +773,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 params: &params,
                 task_known: self.has_task(&receipt.task_id),
                 worker: worker.as_ref(),
-                escrow: escrow.as_ref(),
+                escrow,
                 worker_key: worker_key.as_ref(),
                 epoch: &epoch,
                 now_secs: now_secs.max(wall),

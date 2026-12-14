@@ -9,9 +9,9 @@
 
 use crate::core::key_rotation::{is_rotation, rotation_target};
 use crate::core::types::{
-    AccountState, AllowanceAction, ChallengeAction, ComputeReceipt, EpochInfo, EscrowReserve,
-    EscrowStatus, JobEscrow, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
-    WorkerBondAction, WorkerInfo, submit_window_open,
+    AccountState, AllowanceAction, ChallengeAction, ComputeReceipt, EpochInfo, EscrowCancel,
+    EscrowReserve, EscrowStatus, JobEscrow, MIN_WORKER_BOND, NetworkId, ProtocolParams,
+    Transaction, WorkerBondAction, WorkerInfo, submit_window_open,
 };
 use crate::crypto::PqPublicKey;
 use crate::mempool::InsertError;
@@ -131,6 +131,17 @@ pub fn check_system_transaction(
                 || action.assigned_worker.is_empty()
             {
                 return Err(AdmissionError::Invalid("escrow is missing job fields"));
+            }
+            Ok(())
+        }
+        "system:escrow_cancel" => {
+            if tx.amount != 0 {
+                return Err(AdmissionError::Invalid("escrow cancel carries no amount"));
+            }
+            let action: EscrowCancel = serde_json::from_slice(&tx.payload)
+                .map_err(|_| AdmissionError::Invalid("malformed escrow cancel"))?;
+            if action.job_id.is_empty() {
+                return Err(AdmissionError::Invalid("escrow cancel names no job"));
             }
             Ok(())
         }
@@ -451,6 +462,7 @@ mod tests {
             request_hash: receipt.request_hash.clone(),
             assigned_worker: receipt.worker_id.clone(),
             status: EscrowStatus::Open,
+            epoch_id: 0,
         }
     }
 
