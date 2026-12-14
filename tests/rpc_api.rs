@@ -131,7 +131,7 @@ fn setup_test_node() -> (Arc<MirasetNode<MemKVStore, ChannelNetwork>>, u64) {
     // Receipts need a registered, bonded worker (TODO 8.5.1).
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    // And a client that allowed the coordinator to charge it.
+    // And a client allowance, still readable on its own endpoint. Receipts use escrow.
     assert!(
         node.submit_transaction(pocc.allow(&client(), 0, 5_000))
             .is_ok()
@@ -252,7 +252,11 @@ async fn test_rpc_get_account() {
 #[tokio::test]
 async fn test_rpc_tx_and_receipt_submission() {
     let (node, chain_id) = setup_test_node();
-    let state = RpcState { node, chain_id };
+    let node = Arc::clone(&node);
+    let state = RpcState {
+        node: Arc::clone(&node),
+        chain_id,
+    };
     let app = create_router(state);
 
     // Initial mempool status
@@ -277,7 +281,21 @@ async fn test_rpc_tx_and_receipt_submission() {
         StatusCode::CONFLICT
     );
 
-    // Coordinator-signed receipt with a funded client is admitted; again conflicts.
+    // Coordinator-signed receipt against a committed escrow is admitted; again conflicts.
+    assert_eq!(
+        post(
+            &app,
+            "/v1/transactions",
+            &pocc().reserve(&client(), 1, "task_rpc_101", 100, 50)
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while node.get_escrow("task_rpc_101").is_none() {
+        assert!(std::time::Instant::now() < deadline, "escrow not committed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let receipt = signed_receipt("task_rpc_101", &client_address());
     assert_eq!(
         post(&app, "/v1/receipts", &receipt).await,
@@ -298,7 +316,7 @@ async fn test_rpc_tx_and_receipt_submission() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let status: ApiResponse<MempoolStatusResponse> = serde_json::from_slice(&body).unwrap();
     let data = status.data.unwrap();
-    assert_eq!(data.pending_txs, 1);
+    // The transfer can commit while the escrow is waited on. The receipt was just admitted.
     assert_eq!(data.pending_receipts, 1);
 }
 
@@ -441,15 +459,28 @@ async fn test_rpc_rejects_replayed_nonce_and_settled_task() {
     assert_eq!(
         post(
             &app,
+            "/v1/transactions",
+            &pocc().reserve(&client(), 1, "task-replay", 100, 50)
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while node.get_escrow("task-replay").is_none() {
+        assert!(std::time::Instant::now() < deadline, "escrow not committed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        post(
+            &app,
             "/v1/receipts",
             &signed_receipt("task-replay", &client_address())
         )
         .await,
         StatusCode::ACCEPTED
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while node.get_account(&payer_address).map(|a| a.nonce) != Some(1)
-        || !node.is_task_settled("task-replay")
+        || !node.has_task("task-replay")
     {
         assert!(std::time::Instant::now() < deadline, "items not committed");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -572,6 +603,23 @@ async fn test_rpc_block_lists_the_ids_of_the_items_it_committed() {
         chain_id,
     });
     let tx = signed_transfer(&payer(), 0, 200);
+    assert_eq!(
+        post(
+            &app,
+            "/v1/transactions",
+            &pocc().reserve(&client(), 1, "task_in_block", 100, 50)
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let escrow_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while node.get_escrow("task_in_block").is_none() {
+        assert!(
+            std::time::Instant::now() < escrow_deadline,
+            "escrow not committed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let receipt = signed_receipt("task_in_block", &client_address());
     assert_eq!(
         post(&app, "/v1/transactions", &tx).await,

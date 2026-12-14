@@ -140,7 +140,7 @@ impl LoadConfig {
         ((self.receipts_per_stream() / RECEIPTS_PER_CLIENT_PER_SEC).ceil() as usize).max(1)
     }
 
-    /// Balance (and allowance) for each receipt client: twice what it pays over the run, at
+    /// Balance for each receipt client: twice what it prepays over the run, plus fees, at
     /// least `fund_amount`. Funding clients like the transfer senders ran them dry in seconds,
     /// and the node then refused every receipt (TODO 8.5.3, receipts-only run).
     fn receipt_client_fund(&self, price_per_token: u64) -> u64 {
@@ -388,7 +388,7 @@ async fn log_progress(tracker: Arc<Mutex<Tracker>>) {
 
 /// The clients of receipt stream `index` (`per_stream` each, stream after stream). Never empty:
 /// the driver picks a client by `seq % len`.
-fn stream_clients(clients: &[String], per_stream: usize, index: usize) -> Vec<String> {
+fn stream_clients<T: Clone>(clients: &[T], per_stream: usize, index: usize) -> Vec<T> {
     let chunk = clients
         .chunks(per_stream.max(1))
         .nth(index)
@@ -408,9 +408,9 @@ struct ReceiptWorkers {
     /// The observer node's chain id: receipts are signed for it.
     network: NetworkId,
     owners: Vec<PqSigningKey>,
-    /// `clients_per_stream` client accounts per stream, stream after stream (receipts are paid
-    /// by them, out of their allowances).
-    clients: Vec<String>,
+    /// `clients_per_stream` client keys per stream, stream after stream. Each receipt locks
+    /// escrow from the client that pays it.
+    clients: Vec<PqSigningKey>,
     price_per_token: u64,
 }
 
@@ -456,32 +456,21 @@ async fn prepare_receipt_workers(
     )
     .await?;
 
-    // Receipt clients: funded for their stream, each allowing the coordinator its whole balance.
+    // Receipt clients: funded for their stream. Nonce 0 is the first job escrow.
     let client_fund = config.receipt_client_fund(params.price_per_token);
-    let Some(coordinator) = &config.coordinator else {
+    if config.coordinator.is_none() {
         return Err(LoadError::Config("receipts need a genesis coordinator key"));
-    };
-    let client_keys: Vec<PqSigningKey> = (0..config.receipt_streams()
-        * config.clients_per_stream())
+    }
+    let clients: Vec<PqSigningKey> = (0..config.receipt_streams() * config.clients_per_stream())
         .map(|i| workload::derive_key(config.run_id, "client", i))
         .collect();
-    let clients: Vec<String> = client_keys.iter().map(workload::address).collect();
+    let addresses: Vec<String> = clients.iter().map(workload::address).collect();
     driver::fund(
         client,
         observer_url,
         network,
         &config.faucet,
-        &clients,
-        client_fund,
-        FUNDING_TIMEOUT,
-    )
-    .await?;
-    driver::set_allowances(
-        client,
-        observer_url,
-        network,
-        &client_keys,
-        &workload::address(coordinator),
+        &addresses,
         client_fund,
         FUNDING_TIMEOUT,
     )

@@ -1,7 +1,8 @@
 //! TODO 8.5.1: receipt settlement rules enforced by block execution, not only by RPC admission.
 //! Adversarial receipts go straight into the mempool (bypassing admission, as a malicious or
-//! buggy proposer would), next to one valid receipt; only the valid one may settle, and the
-//! payment must move exactly `tokens × price` from the client to the worker's owner.
+//! buggy proposer would), next to one valid receipt. A receipt only anchors a prepaid escrow.
+//! Payment moves at epoch finalization, after the challenge window: `tokens × price` to the
+//! worker's owner and any unused prepay back to the client.
 
 use miraset_chain::app::MirasetApp;
 use miraset_chain::crypto::PqSigningKey;
@@ -13,7 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
-use common::pocc::{CHAIN_ID, PRICE_PER_TOKEN, Pocc, address, key, wait_epoch_over};
+use common::pocc::{
+    CHAIN_ID, COMPUTE_POOL, FEE, PRICE_PER_TOKEN, Pocc, address, key, wait_epoch_over,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CLIENT_BALANCE: u64 = 10_000;
@@ -84,16 +87,35 @@ fn allow(
     });
 }
 
+fn close_epoch_0(node: &MirasetNode<MemKVStore, ChannelNetwork>, pocc: &Pocc, nonce: u64) {
+    wait_epoch_over(node);
+    assert!(node.submit_transaction(pocc.close_epoch(nonce, 0)).is_ok());
+    wait("epoch 1", || {
+        node.get_current_epoch().map(|e| e.epoch_id) == Some(1)
+    });
+}
+
 #[test]
 fn test_only_authorized_paid_worker_signed_receipts_settle() {
     let mut pocc = Pocc::default();
-    let client = address(&key(151));
+    let client_key = key(151);
+    let client = address(&client_key);
     let node = start(&mut pocc, &client);
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     wait("worker registered", || {
         node.get_worker(&pocc.worker_id).is_some()
     });
-    allow(&node, &pocc, &key(151), 2 * TOKENS * PRICE_PER_TOKEN);
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    let extra = 25;
+    assert!(
+        node.submit_transaction(pocc.reserve(&client_key, 0, "valid", cost + extra, TOKENS))
+            .is_ok()
+    );
+    wait("escrow", || node.get_escrow("valid").is_some());
+    assert_eq!(
+        node.get_account(&client).unwrap().balance,
+        CLIENT_BALANCE - FEE - cost - extra
+    );
     let owner_before = node.get_account(&pocc.owner_address()).unwrap().balance;
 
     let mempool = node.mempool();
@@ -136,12 +158,26 @@ fn test_only_authorized_paid_worker_signed_receipts_settle() {
     pocc.sign(&mut unconfirmed);
     insert(unconfirmed);
     insert(pocc.receipt("wash-trade", &pocc.owner_address(), TOKENS));
-    // Beyond what the client allowed (the allowance covers two valid receipts' cost).
+    // More tokens than the escrow covers. No second lock, so it cannot reserve.
     insert(pocc.receipt("over-allowance", &client, 3 * TOKENS));
+    // Signed over a proof hash that is not the receipt anchor.
+    let mut unsealed = pocc.receipt("unsealed-anchor", &client, TOKENS);
+    unsealed.proof_hash = "not-the-anchor".into();
+    unsealed.sign_with(&pocc.coordinator, pocc.network);
+    unsealed.sign_as_worker(&pocc.worker_owner, pocc.network);
+    insert(unsealed);
     // The valid one.
     insert(pocc.receipt("valid", &client, TOKENS));
 
-    wait("valid receipt settled", || node.is_task_settled("valid"));
+    wait("valid receipt anchored", || node.has_task("valid"));
+    assert!(
+        !node.is_task_settled("valid"),
+        "payment waits for finalization"
+    );
+    assert_eq!(
+        node.get_account(&pocc.owner_address()).unwrap().balance,
+        owner_before
+    );
     // A few more blocks give every other candidate its chance (and eviction).
     let height = node.highest_committed_height().unwrap();
     wait("more blocks", || {
@@ -159,52 +195,67 @@ fn test_only_authorized_paid_worker_signed_receipts_settle() {
         "unconfirmed",
         "wash-trade",
         "over-allowance",
+        "unsealed-anchor",
     ] {
-        assert!(!node.is_task_settled(task), "{task} settled");
+        assert!(!node.has_task(task), "{task} anchored");
     }
     assert!(
         node.get_worker("ghost-worker").is_none(),
         "no worker is created by a receipt"
     );
 
-    // Exactly one job paid: tokens × price from the client (minus its allowance fee) to the
-    // worker's owner, out of the client's allowance.
-    let cost = TOKENS * PRICE_PER_TOKEN;
+    close_epoch_0(&node, &pocc, 0);
+    wait("valid receipt settled", || node.is_task_settled("valid"));
+
+    // The unused prepay comes back. The worker is paid the job cost plus the whole compute
+    // pool; capacity was not measured, so that 40% rolls into the next epoch.
     assert_eq!(
         node.get_account(&client).unwrap().balance,
-        CLIENT_BALANCE - 1 - cost
+        CLIENT_BALANCE - FEE - cost
     );
-    assert_eq!(node.allowance(&client, &address(&pocc.coordinator)), cost);
+    assert_eq!(
+        node.get_escrow("valid").unwrap().status,
+        miraset_chain::core::types::EscrowStatus::Settled
+    );
     assert_eq!(
         node.get_account(&pocc.owner_address()).unwrap().balance,
-        owner_before + cost
+        owner_before + cost + COMPUTE_POOL
     );
     let worker = node.get_worker(&pocc.worker_id).unwrap();
-    assert_eq!((worker.completed_tasks, worker.epoch_tokens), (1, TOKENS));
-    let epoch = node.get_current_epoch().unwrap();
+    assert_eq!((worker.completed_tasks, worker.epoch_tokens), (1, 0));
+    let epoch = node.get_epoch(0).unwrap();
     assert_eq!((epoch.total_receipts, epoch.total_tokens), (1, TOKENS));
+    assert_eq!(
+        node.get_current_epoch().unwrap().reward_budget,
+        common::pocc::EPOCH_REWARD_BUDGET + (common::pocc::EPOCH_REWARD_BUDGET - COMPUTE_POOL)
+    );
 }
 
 #[test]
 fn test_a_settled_task_is_never_paid_twice() {
     let mut pocc = Pocc::new("worker-replay", 163);
-    let client = address(&key(152));
+    let client_key = key(152);
+    let client = address(&client_key);
     let node = start(&mut pocc, &client);
     assert!(node.submit_transaction(pocc.register(0)).is_ok());
     wait("worker registered", || {
         node.get_worker(&pocc.worker_id).is_some()
     });
-    allow(&node, &pocc, &key(152), 1_000);
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    assert!(
+        node.submit_transaction(pocc.reserve(&client_key, 0, "job-1", cost, TOKENS))
+            .is_ok()
+    );
+    wait("escrow", || node.get_escrow("job-1").is_some());
 
-    // Two differently priced receipts for one task in the same mempool, and a third after the
-    // first settles: one payment only.
+    // Two receipts for one task: the second is a replay once the first is anchored.
     let mempool = node.mempool();
     assert!(
         mempool
             .insert_receipt(pocc.receipt("job-1", &client, TOKENS))
             .is_ok()
     );
-    wait("first settlement", || node.is_task_settled("job-1"));
+    wait("first anchor", || node.has_task("job-1"));
     assert!(
         mempool
             .insert_receipt(pocc.receipt("job-1", &client, TOKENS + 1))
@@ -214,13 +265,15 @@ fn test_a_settled_task_is_never_paid_twice() {
     wait("more blocks", || {
         node.highest_committed_height().unwrap() >= height + 5
     });
+    assert_eq!(mempool.receipt_count(), 0, "the replay was evicted");
 
+    close_epoch_0(&node, &pocc, 0);
+    assert!(node.is_task_settled("job-1"));
     assert_eq!(
         node.get_account(&client).unwrap().balance,
-        CLIENT_BALANCE - 1 - TOKENS * PRICE_PER_TOKEN
+        CLIENT_BALANCE - FEE - cost
     );
     assert_eq!(node.get_worker(&pocc.worker_id).unwrap().completed_tasks, 1);
-    assert_eq!(mempool.receipt_count(), 0, "the replay was evicted");
 }
 
 #[test]
@@ -293,9 +346,10 @@ fn test_an_epoch_cannot_close_early() {
     assert!(started > 1_700_000_000, "epoch 0 start {started}");
 }
 
-/// Review H2 (TODO 8.5.1): a coordinator can charge a client only what the client allowed.
+/// Receipts need a prepaid escrow. The allowance module is unchanged: a coordinator is named
+/// by address, and a zero allowance is deleted.
 #[test]
-fn test_receipts_need_the_clients_allowance() {
+fn test_receipts_need_prepaid_escrow_and_allowances_stay_explicit() {
     let mut pocc = Pocc::new("worker-allowance", 167);
     let client_key = key(157);
     let client = address(&client_key);
@@ -305,7 +359,7 @@ fn test_receipts_need_the_clients_allowance() {
         node.get_worker(&pocc.worker_id).is_some()
     });
 
-    // No allowance: refused at admission and by execution.
+    // No escrow: refused at admission and by execution.
     let unallowed = pocc.receipt("no-allowance", &client, TOKENS);
     assert!(node.submit_receipt(unallowed.clone()).is_err());
     assert!(node.mempool().insert_receipt(unallowed).is_ok());
@@ -370,12 +424,17 @@ fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
     wait("worker registered", || {
         node.get_worker(&pocc.worker_id).is_some()
     });
-    allow(&node, &pocc, &key(155), 1_000);
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    assert!(
+        node.submit_transaction(pocc.reserve(&key(155), 0, "before-unbond", cost, TOKENS))
+            .is_ok()
+    );
+    wait("escrow", || node.get_escrow("before-unbond").is_some());
     assert!(
         node.submit_receipt(pocc.receipt("before-unbond", &client, TOKENS))
             .is_ok()
     );
-    wait("receipt settled", || node.is_task_settled("before-unbond"));
+    wait("receipt anchored", || node.has_task("before-unbond"));
 
     let unbond = miraset_chain::core::types::WorkerBondAction::Unbond {
         worker_id: pocc.worker_id.clone(),
@@ -415,9 +474,145 @@ fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
     let closed = node.get_epoch(0).unwrap().distribution.unwrap();
     assert_eq!(closed.worker_rewards.get(&pocc.worker_id), Some(&0));
     assert_eq!(closed.undistributed, common::pocc::EPOCH_REWARD_BUDGET);
-    // The owner gets the unbonded bond back at the close, and no reward.
+    // The owner gets the job cost and the unbonded bond back at the close, and no protocol reward.
     assert_eq!(
         node.get_account(&pocc.owner_address()).unwrap().balance,
-        owner_before + miraset_chain::core::types::MIN_WORKER_BOND
+        owner_before + cost + miraset_chain::core::types::MIN_WORKER_BOND
+    );
+    assert!(node.is_task_settled("before-unbond"));
+}
+
+/// An unproven challenge does nothing. A coordinator retract is proven (SOW §8.3): the bond
+/// loses the 10% base, the job is not paid, and the whole prepay is refunded.
+#[test]
+fn test_upheld_challenge_refunds_escrow_and_slashes_ten_percent() {
+    use miraset_chain::core::types::{ChallengeReason, EscrowStatus, MIN_WORKER_BOND};
+
+    let mut pocc = Pocc::new("worker-challenge", 170);
+    let client_key = key(171);
+    let client = address(&client_key);
+    let coordinator = address(&pocc.coordinator);
+    let stranger = key(172);
+    let stranger_addr = address(&stranger);
+    let node = start_with(
+        &mut pocc,
+        &client,
+        &[
+            (coordinator.as_str(), 1_000),
+            (stranger_addr.as_str(), 1_000),
+        ],
+    );
+    assert!(node.submit_transaction(pocc.register(0)).is_ok());
+    wait("worker registered", || {
+        node.get_worker(&pocc.worker_id).is_some()
+    });
+    let owner_after_register = node.get_account(&pocc.owner_address()).unwrap().balance;
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    let extra = 15;
+    assert!(
+        node.submit_transaction(pocc.reserve(&client_key, 0, "disputed", cost + extra, TOKENS))
+            .is_ok()
+    );
+    wait("escrow", || node.get_escrow("disputed").is_some());
+    assert!(
+        node.submit_receipt(pocc.receipt("disputed", &client, TOKENS))
+            .is_ok()
+    );
+    wait("anchored", || node.has_task("disputed"));
+
+    assert!(
+        node.submit_transaction(pocc.challenge(
+            &stranger,
+            0,
+            "disputed",
+            ChallengeReason::HashMismatch
+        ))
+        .is_ok()
+    );
+    let height = node.highest_committed_height().unwrap();
+    wait("spurious challenge evicted", || {
+        node.highest_committed_height().unwrap() >= height + 2 && node.mempool().tx_count() == 0
+    });
+    assert_eq!(
+        node.get_worker(&pocc.worker_id).unwrap().stake,
+        MIN_WORKER_BOND
+    );
+
+    assert!(
+        node.submit_transaction(pocc.challenge(
+            &pocc.coordinator,
+            0,
+            "disputed",
+            ChallengeReason::CoordinatorRetract
+        ))
+        .is_ok()
+    );
+    let penalty = MIN_WORKER_BOND / 10;
+    wait("slashed", || {
+        node.get_worker(&pocc.worker_id).map(|w| w.stake) == Some(MIN_WORKER_BOND - penalty)
+    });
+    assert!(!node.get_worker(&pocc.worker_id).unwrap().active);
+
+    close_epoch_0(&node, &pocc, 0);
+    assert!(!node.is_task_settled("disputed"));
+    assert_eq!(
+        node.get_escrow("disputed").unwrap().status,
+        EscrowStatus::Refunded
+    );
+    assert_eq!(
+        node.get_account(&client).unwrap().balance,
+        CLIENT_BALANCE - FEE
+    );
+    assert_eq!(
+        node.get_account(&pocc.owner_address()).unwrap().balance,
+        owner_after_register
+    );
+    assert_eq!(node.get_worker(&pocc.worker_id).unwrap().completed_tasks, 0);
+    let closed = node.get_epoch(0).unwrap().distribution.unwrap();
+    assert_eq!(closed.undistributed, common::pocc::EPOCH_REWARD_BUDGET);
+}
+
+/// A signed epoch snapshot turns the 40% capacity pool on. Registration VRAM does not.
+#[test]
+fn test_signed_capacity_snapshot_pays_the_capacity_pool() {
+    let mut pocc = Pocc::new("worker-capacity", 169);
+    let client_key = key(159);
+    let client = address(&client_key);
+    let node = start(&mut pocc, &client);
+    assert!(node.submit_transaction(pocc.register(0)).is_ok());
+    wait("worker registered", || {
+        node.get_worker(&pocc.worker_id).is_some()
+    });
+    assert!(
+        node.submit_transaction(pocc.report_capacity(1, 0, 10_000, 80))
+            .is_ok()
+    );
+    wait("capacity snapshot", || {
+        node.get_worker(&pocc.worker_id)
+            .is_some_and(|w| w.capacity_reported && w.measured_vram_gib == 80)
+    });
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    assert!(
+        node.submit_transaction(pocc.reserve(&client_key, 0, "measured", cost, TOKENS))
+            .is_ok()
+    );
+    wait("escrow", || node.get_escrow("measured").is_some());
+    assert!(
+        node.submit_receipt(pocc.receipt("measured", &client, TOKENS))
+            .is_ok()
+    );
+    wait("anchored", || node.has_task("measured"));
+    let owner_before = node.get_account(&pocc.owner_address()).unwrap().balance;
+
+    close_epoch_0(&node, &pocc, 0);
+    let closed = node.get_epoch(0).unwrap().distribution.unwrap();
+    assert_eq!(
+        closed.worker_rewards.get(&pocc.worker_id),
+        Some(&common::pocc::EPOCH_REWARD_BUDGET)
+    );
+    assert_eq!(closed.undistributed, 0);
+    assert_eq!(
+        node.get_account(&pocc.owner_address()).unwrap().balance,
+        owner_before + cost + common::pocc::EPOCH_REWARD_BUDGET
     );
 }

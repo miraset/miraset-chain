@@ -69,8 +69,8 @@ pub fn worker_id(run_id: u64, stream: usize) -> String {
     format!("lg-{run_id:016x}-worker-{stream:03}")
 }
 
-/// A receipt for `RECEIPT_TOKENS` paid by `client_address`, priced at `price_per_token`, signed
-/// by the coordinator and by the worker's owner key.
+/// A receipt for `RECEIPT_TOKENS` paid by `client_address`, priced at `price_per_token`, anchored
+/// to `epoch_id` and signed by the coordinator and by the worker's owner key.
 pub fn signed_receipt(
     network: NetworkId,
     coordinator: &PqSigningKey,
@@ -79,10 +79,15 @@ pub fn signed_receipt(
     client_address: &str,
     worker_id: &str,
     price_per_token: u64,
+    epoch_id: u64,
 ) -> ComputeReceipt {
     let cost = RECEIPT_TOKENS.saturating_mul(price_per_token);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
     let mut receipt = ComputeReceipt::new(
-        task_id,
+        task_id.clone(),
         client_address,
         worker_id,
         "loadgen-coordinator",
@@ -92,9 +97,40 @@ pub fn signed_receipt(
         cost,
         cost,
     );
+    receipt.epoch_id = epoch_id;
+    receipt.worker_pubkey = worker_owner.public_key().to_hex();
+    receipt.request_hash = format!("req:{task_id}");
+    receipt.response_stream_hash = format!("resp:{task_id}");
+    receipt.price_per_token = price_per_token;
+    receipt.timestamp_start = now;
+    receipt.timestamp_end = now;
+    receipt.seal_anchor();
     receipt.sign_with(coordinator, network);
     receipt.sign_as_worker(worker_owner, network);
     receipt
+}
+
+/// Escrow that covers [`signed_receipt`] for the same task, model, and worker.
+pub fn escrow_for_receipt(
+    client: &PqSigningKey,
+    network: NetworkId,
+    nonce: u64,
+    task_id: &str,
+    worker_id: &str,
+    price_per_token: u64,
+) -> Transaction {
+    let cost = RECEIPT_TOKENS.saturating_mul(price_per_token);
+    let action = crate::core::types::EscrowReserve {
+        job_id: task_id.to_string(),
+        max_tokens: RECEIPT_TOKENS,
+        model_id: "loadgen-model".into(),
+        request_hash: format!("req:{task_id}"),
+        assigned_worker: worker_id.to_string(),
+    };
+    let mut tx = Transaction::new(address(client), nonce, "system:escrow", cost, TRANSFER_FEE);
+    tx.payload = action.to_bytes().expect("escrow payload");
+    tx.sign_with(client, network, true);
+    tx
 }
 
 #[cfg(test)]
@@ -174,7 +210,9 @@ mod tests {
             &address(&sender),
             "w",
             2,
+            0,
         );
+        assert_eq!(receipt.proof_hash, receipt.anchor_hex());
         assert!(
             receipt
                 .verify_signature(NET_A, coordinator.public_key())

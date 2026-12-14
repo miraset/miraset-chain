@@ -11,11 +11,7 @@ use miraset_chain::node::{
 };
 
 mod common;
-use common::pocc::{EPOCH_REWARD_BUDGET, Pocc, address, wait_epoch_over};
-
-fn pocc_coordinator(pocc: &Pocc) -> String {
-    address(&pocc.coordinator)
-}
+use common::pocc::{COMPUTE_POOL, EPOCH_REWARD_BUDGET, Pocc, wait_epoch_over};
 use miraset_chain::storage::MemKVStore;
 
 /// The chain transactions are signed for: `NodeConfig`'s default chain id.
@@ -97,27 +93,26 @@ fn test_single_node_genesis_and_query() {
     let owner_before = node.get_account(&pocc.owner_address()).unwrap().balance;
     let mut commit_rx = node.subscribe_commits();
 
-    // Alice allows the coordinator to charge her (nonce 0), sends a transfer (nonce 1), and
-    // pays a receipt for 150 tokens (cost 150 x 2 = 300).
+    // Alice locks escrow for 150 tokens (cost 300, nonce 0) and sends a transfer (nonce 1).
     assert!(
-        node.submit_transaction(pocc.allow(&alice_key, 0, 1_000))
+        node.submit_transaction(pocc.reserve(&alice_key, 0, "compute_task_001", 300, 150))
             .is_ok()
     );
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 1000, 50);
     tx.sign_with(&alice_key, node.network_id(), true);
     assert!(node.submit_transaction(tx).is_ok());
-    wait_until(CONSENSUS_TIMEOUT, || {
-        node.allowance(&alice_addr, &pocc_coordinator(&pocc)) == 1_000
-    });
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.get_escrow("compute_task_001").is_some()
+    }));
     assert!(
         node.submit_receipt(pocc.receipt("compute_task_001", &alice_addr, 150))
             .is_ok()
     );
 
-    wait_until(CONSENSUS_TIMEOUT, || {
-        node.is_task_settled("compute_task_001")
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.has_task("compute_task_001")
             && node.get_account("bob").map(|a| a.balance) == Some(1_500)
-    });
+    }));
 
     // Commit events carry the committed payload counts. Commit events read block data back from
     // the KV store, so this also guards the `block_data` compat override.
@@ -132,17 +127,26 @@ fn test_single_node_genesis_and_query() {
     assert_eq!((committed_txs, committed_receipts), (2, 1));
     assert_eq!(node.mempool().tx_count(), 0);
 
-    // REWARDS §6: the client pays tokens x price and the worker's owner receives exactly that.
-    assert!(node.is_task_settled("compute_task_001"));
-    let worker = node.get_worker(&pocc.worker_id).expect("worker");
-    assert_eq!((worker.completed_tasks, worker.epoch_tokens), (1, 150));
-    // 10_000 - allowance fee(1) - transfer(1000 + 50) - job cost(300) = 8_649; the allowance
-    // shrinks by the cost.
+    // The lock is the payment: 10_000 - escrow fee(1) - transfer(1000 + 50) - prepay(300).
+    assert!(!node.is_task_settled("compute_task_001"));
     assert_eq!(node.get_account(&alice_addr).unwrap().balance, 8_649);
-    assert_eq!(node.allowance(&alice_addr, &pocc_coordinator(&pocc)), 700);
     assert_eq!(
         node.get_account(&pocc.owner_address()).unwrap().balance,
-        owner_before + 300
+        owner_before
+    );
+
+    wait_epoch_over(&node);
+    assert!(node.submit_transaction(pocc.close_epoch(0, 0)).is_ok());
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.is_task_settled("compute_task_001")
+    }));
+    let worker = node.get_worker(&pocc.worker_id).expect("worker");
+    assert_eq!(worker.completed_tasks, 1);
+    assert_eq!(node.get_epoch(0).unwrap().total_tokens, 150);
+    // Job cost plus the 60% compute pool. Capacity was not measured.
+    assert_eq!(
+        node.get_account(&pocc.owner_address()).unwrap().balance,
+        owner_before + 300 + COMPUTE_POOL
     );
     assert_eq!(node.get_account("bob").unwrap().balance, 1_500);
 }
@@ -185,12 +189,14 @@ fn test_three_validator_cluster_consensus() {
     register_worker(&nodes[0], &pocc);
     assert!(
         nodes[0]
-            .submit_transaction(pocc.allow(&alice_key, 0, 1_000))
+            .submit_transaction(pocc.reserve(&alice_key, 0, "task_cluster_01", 50, 25))
             .is_ok()
     );
-    wait_until(CONSENSUS_TIMEOUT, || {
-        nodes[0].allowance(&alice_addr, &pocc_coordinator(&pocc)) == 1_000
-    });
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        nodes
+            .iter()
+            .all(|n| n.get_escrow("task_cluster_01").is_some())
+    }));
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 5_000, 100);
     tx.sign_with(&alice_key, nodes[0].network_id(), true);
     assert!(nodes[0].submit_transaction(tx).is_ok());
@@ -200,13 +206,18 @@ fn test_three_validator_cluster_consensus() {
             .is_ok()
     );
 
-    // 50_000 - allowance fee(1) - transfer(5_000 + 100) - job cost(25 x 2) = 44_849
-    wait_until(CONSENSUS_TIMEOUT, || {
+    // 50_000 - escrow fee(1) - transfer(5_000 + 100) - prepay(50) = 44_849
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
         nodes.iter().all(|n| {
-            n.is_task_settled("task_cluster_01")
+            n.has_task("task_cluster_01")
                 && n.get_account(&alice_addr).map(|a| a.balance) == Some(44_849)
         })
-    });
+    }));
+    wait_epoch_over(&nodes[0]);
+    assert!(nodes[0].submit_transaction(pocc.close_epoch(0, 0)).is_ok());
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        nodes.iter().all(|n| n.is_task_settled("task_cluster_01"))
+    }));
     for node in &nodes {
         assert!(node.is_task_settled("task_cluster_01"));
         assert_eq!(node.get_account(&alice_addr).unwrap().balance, 44_849);
@@ -246,19 +257,19 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     // 10_000 - bond(500) - fee(10) = 9_490
     assert_eq!(node.get_account(&owner).unwrap().balance, 9_490);
 
-    // 2. Partial unbond of 100.
+    // 2. Unbond 470, leaving 30 staked so the 10% penalty reaches into unbonding.
     let unbond_action = miraset_chain::core::types::WorkerBondAction::Unbond {
         worker_id: "gpu_worker_pro".to_string(),
-        amount: 100,
+        amount: 470,
     };
     let mut unbond_tx = Transaction::new_worker_bond(&owner, 1, 10, unbond_action).unwrap();
     unbond_tx.sign_with(&pocc.worker_owner, pocc.network, true);
     assert!(node.submit_transaction(unbond_tx).is_ok());
-    wait_until(CONSENSUS_TIMEOUT, || {
-        node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(400)
-    });
-    // Two-step unbond: 100 is unbonding (still slashable) and not yet paid; only the fee left.
-    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().unbonding, 100);
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(30)
+    }));
+    // Two-step unbond: 470 is unbonding (still slashable) and not yet paid; only the fee left.
+    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().unbonding, 470);
     assert_eq!(node.get_account(&owner).unwrap().balance, 9_480);
 
     let slash = |slash_amount| miraset_chain::core::types::WorkerBondAction::Slash {
@@ -280,44 +291,55 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     wait_until(CONSENSUS_TIMEOUT, || {
         node.highest_committed_height().unwrap() >= height + 5
     });
-    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().stake, 400);
+    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().stake, 30);
 
-    // 4. Governance slashes 10% (40).
-    let mut slash_tx =
+    // 4. A caller-supplied amount that is not the 10% base is rejected.
+    let mut wrong =
         Transaction::new_worker_bond(pocc.governance_address(), 0, 5, slash(40)).unwrap();
+    wrong.sign_with(&pocc.governance, pocc.network, true);
+    assert!(node.submit_transaction(wrong).is_ok());
+    let height = node.highest_committed_height().unwrap();
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.highest_committed_height().unwrap() >= height + 3 && node.mempool().tx_count() == 0
+    }));
+    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().stake, 30);
+
+    // 5. Zero means the normative penalty: 10% of stake + unbonding = 50, of which 20 comes
+    // out of the bond that is still unbonding.
+    let mut slash_tx =
+        Transaction::new_worker_bond(pocc.governance_address(), 0, 5, slash(0)).unwrap();
     slash_tx.sign_with(&pocc.governance, pocc.network, true);
     assert!(node.submit_transaction(slash_tx).is_ok());
-    wait_until(CONSENSUS_TIMEOUT, || {
-        node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(360)
-    });
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.get_worker("gpu_worker_pro").map(|w| w.unbonding) == Some(450)
+    }));
     let worker = node.get_worker("gpu_worker_pro").unwrap();
-    assert_eq!(worker.stake, 360);
-    assert!(worker.active);
+    assert_eq!(
+        (worker.stake, worker.unbonding, worker.active),
+        (0, 450, false)
+    );
 
-    // 5. Unbonding does not escape a slash (review H1): a 380 slash takes the 360 stake and 20
-    // of the 100 still unbonding; it is clamped instead of failing.
+    // 6. A larger caller amount is still not a slash.
     let mut big =
         Transaction::new_worker_bond(pocc.governance_address(), 1, 5, slash(380)).unwrap();
     big.sign_with(&pocc.governance, pocc.network, true);
     assert!(node.submit_transaction(big).is_ok());
-    wait_until(CONSENSUS_TIMEOUT, || {
-        node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(0)
-    });
-    let worker = node.get_worker("gpu_worker_pro").unwrap();
-    assert_eq!(
-        (worker.stake, worker.unbonding, worker.active),
-        (0, 80, false)
-    );
+    let height = node.highest_committed_height().unwrap();
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.highest_committed_height().unwrap() >= height + 3
+            && node.get_worker("gpu_worker_pro").unwrap().unbonding == 450
+            && node.mempool().tx_count() == 0
+    }));
 
-    // 6. Closing the epoch pays the remaining 80 to the owner.
+    // 7. Closing the epoch pays the remaining 450 to the owner.
     wait_epoch_over(&node);
     let before = node.get_account(&owner).unwrap().balance;
-    assert!(node.submit_transaction(pocc.close_epoch(2, 0)).is_ok());
-    wait_until(CONSENSUS_TIMEOUT, || {
+    assert!(node.submit_transaction(pocc.close_epoch(1, 0)).is_ok());
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
         node.get_current_epoch().map(|e| e.epoch_id) == Some(1)
-    });
+    }));
     assert_eq!(node.get_worker("gpu_worker_pro").unwrap().unbonding, 0);
-    assert_eq!(node.get_account(&owner).unwrap().balance, before + 80);
+    assert_eq!(node.get_account(&owner).unwrap().balance, before + 450);
 }
 
 #[test]
@@ -328,29 +350,26 @@ fn test_epoch_token_accumulation_and_system_rollover() {
     let node = start_single(10, &mut pocc, &[(client.as_str(), 5_000)]);
     register_worker(&node, &pocc);
     assert!(
-        node.submit_transaction(pocc.allow(&client_key, 0, 5_000))
+        node.submit_transaction(pocc.reserve(&client_key, 0, "task_epoch_001", 2_000, 1000))
             .is_ok()
     );
-    wait_until(CONSENSUS_TIMEOUT, || {
-        node.allowance(&client, &pocc_coordinator(&pocc)) == 5_000
-    });
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
+        node.get_escrow("task_epoch_001").is_some()
+    }));
 
-    // 1. A receipt for 1000 tokens.
+    // 1. A receipt for 1000 tokens is anchored now and counted at finalization.
     assert!(
         node.submit_receipt(pocc.receipt("task_epoch_001", &client, 1000))
             .is_ok()
     );
-    wait_until(CONSENSUS_TIMEOUT, || {
+    assert!(wait_until(CONSENSUS_TIMEOUT, || {
         node.get_current_epoch().map(|e| e.total_receipts) == Some(1)
-    });
-    assert_eq!(
-        node.get_worker("epoch_worker_1").unwrap().epoch_tokens,
-        1000
-    );
+    }));
+    assert_eq!(node.get_worker("epoch_worker_1").unwrap().epoch_tokens, 0);
     let epoch = node.get_current_epoch().unwrap();
     assert_eq!(
         (epoch.epoch_id, epoch.total_tokens, epoch.reward_budget),
-        (0, 1000, EPOCH_REWARD_BUDGET)
+        (0, 0, EPOCH_REWARD_BUDGET)
     );
 
     // 2. Anyone but governance cannot close the epoch (closing mints the budget).
@@ -377,9 +396,10 @@ fn test_epoch_token_accumulation_and_system_rollover() {
     });
 
     // 60% of the budget is the compute pool; the only worker earned all of it. Capacity is not
-    // measured, so the 40% capacity pool rolls over into epoch 1.
-    let compute_pool = EPOCH_REWARD_BUDGET * 6_000 / 10_000;
+    // measured, so the 40% capacity pool rolls over into epoch 1. The job cost is paid here too.
+    let compute_pool = COMPUTE_POOL;
     let finalized = node.get_epoch(0).expect("finalized epoch 0");
+    assert_eq!(finalized.total_tokens, 1000);
     assert_eq!(
         finalized.status,
         miraset_chain::core::types::EpochStatus::Finalized
@@ -395,7 +415,7 @@ fn test_epoch_token_accumulation_and_system_rollover() {
     );
     assert_eq!(
         node.get_account(&pocc.owner_address()).unwrap().balance,
-        owner_before + compute_pool
+        owner_before + 2_000 + compute_pool
     );
 
     let next = node.get_current_epoch().unwrap();

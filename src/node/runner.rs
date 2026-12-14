@@ -20,8 +20,8 @@ use crate::app::chain_app::block_budget::BlockBudget;
 use crate::consensus::SafetyHalt;
 use crate::core::key_rotation::is_rotation;
 use crate::core::types::{
-    AccountState, BlockPayload, CommitEvent, ComputeReceipt, EpochInfo, NetworkId, ProtocolParams,
-    Transaction, WorkerInfo, compute_state_commitment,
+    AccountState, BlockPayload, CommitEvent, ComputeReceipt, EpochInfo, JobEscrow, NetworkId,
+    ProtocolParams, Transaction, WorkerInfo, compute_state_commitment,
 };
 use crate::mempool::Mempool;
 use crate::node::admission::{self, AdmissionError};
@@ -556,7 +556,8 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             .unwrap_or(0)
     }
 
-    /// Whether the current epoch has lasted `epoch_seconds` of committed block time.
+    /// Whether the current epoch has lasted `epoch_seconds` and every submitted receipt has
+    /// left its challenge window (SOW §8).
     pub fn epoch_may_close(&self) -> bool {
         let Some(epoch) = self.get_current_epoch() else {
             return false;
@@ -564,7 +565,8 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         let end = epoch
             .start_timestamp
             .saturating_add(self.protocol_params().epoch_seconds);
-        self.committed_time_ms() / 1000 >= end
+        let now = self.committed_time_ms() / 1000;
+        now >= end && (epoch.pending_finalize_at == 0 || now >= epoch.pending_finalize_at)
     }
 
     /// Genesis protocol parameters from committed state (defaults if absent). Unreadable ones
@@ -597,12 +599,27 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         EpochInfo::from_bytes(&raw).ok()
     }
 
-    /// Check if a compute task has been settled on-chain.
-    pub fn is_task_settled(&self, task_id: &str) -> bool {
+    /// Prepaid escrow for `job_id`, if the client locked one.
+    pub fn get_escrow(&self, job_id: &str) -> Option<JobEscrow> {
+        let snapshot = self.block_tree_camera().snapshot();
+        let raw = snapshot.committed_app_state(&MirasetApp::escrow_key(job_id))?;
+        JobEscrow::from_bytes(&raw).ok()
+    }
+
+    /// Whether a task has been anchored, challenged, settled, or refunded.
+    pub fn has_task(&self, task_id: &str) -> bool {
         let snapshot = self.block_tree_camera().snapshot();
         snapshot
             .committed_app_state(&MirasetApp::task_key(task_id))
             .is_some()
+    }
+
+    /// Check if a compute task has been settled on-chain (paid at finalization).
+    pub fn is_task_settled(&self, task_id: &str) -> bool {
+        let snapshot = self.block_tree_camera().snapshot();
+        snapshot
+            .committed_app_state(&MirasetApp::task_key(task_id))
+            .is_some_and(|raw| raw.as_slice() == b"settled")
     }
 
     /// Read the hash of the highest committed block.
@@ -726,20 +743,29 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             }
             let params = self.protocol_params();
             let worker = self.get_worker(&receipt.worker_id);
-            let client = (!receipt.client_address.is_empty())
-                .then(|| self.get_account(&receipt.client_address))
-                .flatten();
             let worker_key = worker
                 .as_ref()
                 .and_then(|w| self.registered_key(&w.owner_address));
+            let escrow = self.get_escrow(&receipt.task_id);
+            let epoch = self
+                .get_current_epoch()
+                .ok_or(AdmissionError::Invalid("no current epoch"))?;
+            // Wall clock, not only the last committed block: a receipt is built before the
+            // block that anchors it. Execution still rejects one dated after its block.
+            let now_secs = self.committed_time_ms() / 1000;
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             let ctx = admission::ReceiptContext {
                 network: self.network_id,
                 params: &params,
-                task_settled: self.is_task_settled(&receipt.task_id),
+                task_known: self.has_task(&receipt.task_id),
                 worker: worker.as_ref(),
-                client: client.as_ref(),
-                allowance: self.allowance(&receipt.client_address, &receipt.coordinator),
+                escrow: escrow.as_ref(),
                 worker_key: worker_key.as_ref(),
+                epoch: &epoch,
+                now_secs: now_secs.max(wall),
             };
             admission::check_receipt(&receipt, &ctx)?;
             // Both signatures verified above, against these keys: block production and
@@ -753,10 +779,10 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             let task_id = receipt.task_id.clone();
             self.mempool.insert_receipt(receipt)?;
             self.mempool.signature_cache().insert_verified(verified);
-            // Same race as for transactions: the task may have settled meanwhile.
-            if self.is_task_settled(&task_id) {
+            // Same race as for transactions: the task may have been anchored meanwhile.
+            if self.has_task(&task_id) {
                 self.mempool.remove_receipt(&task_id);
-                return Err(AdmissionError::Replay("task already settled"));
+                return Err(AdmissionError::Replay("task already submitted"));
             }
             Ok(())
         })

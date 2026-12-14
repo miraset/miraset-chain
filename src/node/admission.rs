@@ -9,8 +9,9 @@
 
 use crate::core::key_rotation::{is_rotation, rotation_target};
 use crate::core::types::{
-    AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams,
-    Transaction, WorkerBondAction, WorkerInfo,
+    AccountState, AllowanceAction, ChallengeAction, ComputeReceipt, EpochInfo, EscrowReserve,
+    EscrowStatus, JobEscrow, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
+    WorkerBondAction, WorkerInfo, submit_window_open,
 };
 use crate::crypto::PqPublicKey;
 use crate::mempool::InsertError;
@@ -117,6 +118,33 @@ pub fn check_system_transaction(
     registered: Option<&PqPublicKey>,
 ) -> Result<(), AdmissionError> {
     match tx.recipient.as_str() {
+        "system:escrow" => {
+            if tx.amount == 0 {
+                return Err(AdmissionError::Invalid("escrow locks a non-zero prepay"));
+            }
+            let action: EscrowReserve = serde_json::from_slice(&tx.payload)
+                .map_err(|_| AdmissionError::Invalid("malformed escrow"))?;
+            if action.job_id.is_empty()
+                || action.max_tokens == 0
+                || action.model_id.is_empty()
+                || action.request_hash.is_empty()
+                || action.assigned_worker.is_empty()
+            {
+                return Err(AdmissionError::Invalid("escrow is missing job fields"));
+            }
+            Ok(())
+        }
+        "system:challenge" => {
+            if tx.amount != 0 {
+                return Err(AdmissionError::Invalid("challenge carries no amount"));
+            }
+            let action: ChallengeAction = serde_json::from_slice(&tx.payload)
+                .map_err(|_| AdmissionError::Invalid("malformed challenge"))?;
+            if action.task_id.is_empty() {
+                return Err(AdmissionError::Invalid("challenge names no task"));
+            }
+            Ok(())
+        }
         "system:allowance" => {
             if tx.amount != 0 {
                 return Err(AdmissionError::Invalid("allowance carries no amount"));
@@ -167,7 +195,14 @@ pub fn check_system_transaction(
                 WorkerBondAction::Slash { .. } if tx.amount != 0 => {
                     Err(AdmissionError::Invalid("slash carries no amount"))
                 }
+                WorkerBondAction::Slash { reason, .. } if reason.is_empty() => {
+                    Err(AdmissionError::Invalid("slash requires a reason"))
+                }
                 WorkerBondAction::Slash { .. } => Ok(()),
+                WorkerBondAction::ReportCapacity { .. } if tx.amount != 0 => {
+                    Err(AdmissionError::Invalid("capacity report carries no amount"))
+                }
+                WorkerBondAction::ReportCapacity { .. } => Ok(()),
             }
         }
         _ if is_rotation(tx) => {
@@ -192,21 +227,24 @@ pub struct ReceiptContext<'a> {
     /// The network the node runs: receipts must be signed for it.
     pub network: NetworkId,
     pub params: &'a ProtocolParams,
-    pub task_settled: bool,
+    /// The task was already anchored or settled.
+    pub task_known: bool,
     /// The committed worker the receipt names, if registered.
     pub worker: Option<&'a WorkerInfo>,
-    /// The committed client account the receipt names, if it exists.
-    pub client: Option<&'a AccountState>,
-    /// What the client has allowed the receipt's coordinator to charge it (committed).
-    pub allowance: u64,
+    /// Prepaid escrow for this job, if the client locked one.
+    pub escrow: Option<&'a JobEscrow>,
     /// The public key registered for the worker's owner address (committed), if any.
     pub worker_key: Option<&'a PqPublicKey>,
+    /// Current accounting epoch.
+    pub epoch: &'a EpochInfo,
+    /// Committed chain time, unix seconds.
+    pub now_secs: u64,
 }
 
-/// Check a compute receipt against the settlement rules (TODO 8.5.1, see `ComputeReceipt`):
-/// authorized coordinator, task not settled, registered and bonded worker, client confirmation
-/// and payment `tokens × price` within the client's committed balance, then the coordinator and
-/// worker signatures.
+/// Check a compute receipt against the submit rules (SOW §6.3, §8, REWARDS §6):
+/// authorized coordinator, task not yet anchored, registered and bonded worker, client
+/// confirmation, `tokens × price`, the receipt anchor, and a covering prepaid escrow, then the
+/// coordinator and worker signatures. Payment itself waits for finalization.
 pub fn check_receipt(
     receipt: &ComputeReceipt,
     ctx: &ReceiptContext<'_>,
@@ -218,8 +256,8 @@ pub fn check_receipt(
         .params
         .coordinator_key(&receipt.coordinator)
         .ok_or(AdmissionError::Invalid("coordinator is not authorized"))?;
-    if ctx.task_settled {
-        return Err(AdmissionError::Replay("task already settled"));
+    if ctx.task_known {
+        return Err(AdmissionError::Replay("task already submitted"));
     }
     let worker = ctx
         .worker
@@ -258,22 +296,48 @@ pub fn check_receipt(
             "client_cost and worker_reward must equal tokens x price_per_token",
         ));
     }
-    if cost > ctx.allowance {
+    if receipt.price_per_token != ctx.params.price_per_token
+        || receipt.epoch_id != ctx.epoch.epoch_id
+    {
         return Err(AdmissionError::Invalid(
-            "client has not allowed this coordinator to charge the cost",
+            "receipt price or epoch does not match the current epoch",
         ));
     }
-    if cost > ctx.client.map_or(0, |account| account.balance) {
+    if !submit_window_open(ctx.params, ctx.epoch.start_timestamp, ctx.now_secs) {
+        return Err(AdmissionError::Invalid("submit window is closed"));
+    }
+    let worker_key = ctx.worker_key.ok_or(AdmissionError::Invalid(
+        "worker owner has no registered public key",
+    ))?;
+    if receipt.request_hash.is_empty()
+        || receipt.response_stream_hash.is_empty()
+        || receipt.worker_pubkey != worker_key.to_hex()
+        || receipt.timestamp_start == 0
+        || receipt.timestamp_end < receipt.timestamp_start
+        || receipt.timestamp_end > ctx.now_secs
+        || receipt.timestamp_start < ctx.epoch.start_timestamp
+        || receipt.proof_hash != receipt.anchor_hex()
+    {
         return Err(AdmissionError::Invalid(
-            "insufficient committed client balance",
+            "receipt anchor is missing epoch, time, or job hash fields",
         ));
+    }
+    let escrow = ctx
+        .escrow
+        .filter(|escrow| escrow.status == EscrowStatus::Open)
+        .ok_or(AdmissionError::Invalid("job has no open prepaid escrow"))?;
+    if escrow.client != receipt.client_address
+        || escrow.amount < cost
+        || receipt.tokens_computed > escrow.max_tokens
+        || escrow.model_id != receipt.model_hash
+        || escrow.request_hash != receipt.request_hash
+        || escrow.assigned_worker != receipt.worker_id
+    {
+        return Err(AdmissionError::Invalid("escrow does not cover this job"));
     }
     receipt
         .verify_signature(ctx.network, &coordinator_key)
         .map_err(AdmissionError::Invalid)?;
-    let worker_key = ctx.worker_key.ok_or(AdmissionError::Invalid(
-        "worker owner has no registered public key",
-    ))?;
     receipt
         .verify_worker_signature(worker_key, ctx.network)
         .map_err(AdmissionError::Invalid)
@@ -337,41 +401,79 @@ mod tests {
             owner_address: address(&key(WORKER_OWNER)),
             endpoint: String::new(),
             unbonding: 0,
+            capacity_reported: false,
+            capacity_epoch: 0,
+            measured_uptime_bps: 0,
+            measured_vram_gib: 0,
+            penalty_marked: false,
+            penalized_epoch: 0,
         }
     }
 
-    /// 5 tokens at price 2: cost 10, signed by the coordinator and the worker.
+    const EPOCH_START: u64 = 1_000;
+    const NOW: u64 = 1_200;
+
+    fn test_epoch() -> EpochInfo {
+        EpochInfo::new(0, EPOCH_START, 1_000)
+    }
+
+    /// 5 tokens at price 2: cost 10, anchored and signed by the coordinator and the worker.
     fn signed_receipt() -> ComputeReceipt {
+        let owner = key(WORKER_OWNER);
         let mut receipt =
             ComputeReceipt::new("task-1", "client", "worker-1", "coord", "m", "p", 5, 10, 10);
+        receipt.epoch_id = 0;
+        receipt.worker_pubkey = owner.public_key().to_hex();
+        receipt.request_hash = "req".into();
+        receipt.response_stream_hash = "resp".into();
+        receipt.price_per_token = PRICE;
+        receipt.timestamp_start = 1_100;
+        receipt.timestamp_end = 1_150;
+        receipt.seal_anchor();
         receipt.sign_with(&key(COORDINATOR), CHAIN);
-        receipt.sign_as_worker(&key(WORKER_OWNER), CHAIN);
+        receipt.sign_as_worker(&owner, CHAIN);
         receipt
     }
 
     fn resign(mut receipt: ComputeReceipt) -> ComputeReceipt {
+        receipt.seal_anchor();
         receipt.sign_with(&key(COORDINATOR), CHAIN);
         receipt.sign_as_worker(&key(WORKER_OWNER), CHAIN);
         receipt
     }
 
+    fn covering_escrow(receipt: &ComputeReceipt, amount: u64) -> JobEscrow {
+        JobEscrow {
+            client: receipt.client_address.clone(),
+            amount,
+            max_tokens: receipt.tokens_computed.max(1),
+            model_id: receipt.model_hash.clone(),
+            request_hash: receipt.request_hash.clone(),
+            assigned_worker: receipt.worker_id.clone(),
+            status: EscrowStatus::Open,
+        }
+    }
+
     fn check(
         receipt: &ComputeReceipt,
-        settled: bool,
+        known: bool,
         worker: Option<&WorkerInfo>,
-        client: Option<&AccountState>,
+        escrow_amount: Option<u64>,
     ) -> Result<(), AdmissionError> {
         let params = params();
+        let epoch = test_epoch();
+        let escrow = escrow_amount.map(|amount| covering_escrow(receipt, amount));
         check_receipt(
             receipt,
             &ReceiptContext {
                 network: CHAIN,
                 params: &params,
-                task_settled: settled,
+                task_known: known,
                 worker,
-                client,
-                allowance: client.map_or(0, |c| c.balance),
+                escrow: escrow.as_ref(),
                 worker_key: Some(key(WORKER_OWNER).public_key()),
+                epoch: &epoch,
+                now_secs: NOW,
             },
         )
     }
@@ -517,23 +619,20 @@ mod tests {
 
     #[test]
     fn test_valid_receipt_is_admitted_and_replay_is_refused() {
-        let (w, funded) = (worker(), account(100, 0));
+        let w = worker();
+        assert_eq!(check(&signed_receipt(), false, Some(&w), Some(10)), Ok(()));
         assert_eq!(
-            check(&signed_receipt(), false, Some(&w), Some(&funded)),
-            Ok(())
-        );
-        assert_eq!(
-            check(&signed_receipt(), true, Some(&w), Some(&funded)),
-            Err(AdmissionError::Replay("task already settled"))
+            check(&signed_receipt(), true, Some(&w), Some(10)),
+            Err(AdmissionError::Replay("task already submitted"))
         );
     }
 
     #[test]
     fn test_receipts_from_unauthorized_coordinators_or_unsigned_by_the_worker_are_invalid() {
-        let (w, funded) = (worker(), account(100, 0));
+        let w = worker();
         let invalid = |r: &ComputeReceipt| {
             matches!(
-                check(r, false, Some(&w), Some(&funded)),
+                check(r, false, Some(&w), Some(10)),
                 Err(AdmissionError::Invalid(_))
             )
         };
@@ -561,41 +660,40 @@ mod tests {
 
     #[test]
     fn test_receipts_need_a_bonded_worker_and_a_paying_client() {
-        let funded = account(100, 0);
         let w = worker();
-        let invalid =
-            |r: &ComputeReceipt, worker: Option<&WorkerInfo>, client: Option<&AccountState>| {
-                matches!(
-                    check(r, false, worker, client),
-                    Err(AdmissionError::Invalid(_))
-                )
-            };
+        let invalid = |r: &ComputeReceipt, worker: Option<&WorkerInfo>, escrow: Option<u64>| {
+            matches!(
+                check(r, false, worker, escrow),
+                Err(AdmissionError::Invalid(_))
+            )
+        };
         // Unknown or unbonded worker.
-        assert!(invalid(&signed_receipt(), None, Some(&funded)));
+        assert!(invalid(&signed_receipt(), None, Some(10)));
         let unbonded = WorkerInfo {
             stake: MIN_WORKER_BOND - 1,
             active: false,
             ..worker()
         };
-        assert!(invalid(&signed_receipt(), Some(&unbonded), Some(&funded)));
+        assert!(invalid(&signed_receipt(), Some(&unbonded), Some(10)));
         // Cost not equal to tokens x price, in either field.
         let mut cheap = signed_receipt();
         cheap.client_cost = 9;
-        assert!(invalid(&resign(cheap), Some(&w), Some(&funded)));
+        assert!(invalid(&resign(cheap), Some(&w), Some(10)));
         let mut generous = signed_receipt();
         generous.worker_reward = 11;
-        assert!(invalid(&resign(generous), Some(&w), Some(&funded)));
-        // No client, unconfirmed delivery, client cannot pay, worker paying itself.
+        assert!(invalid(&resign(generous), Some(&w), Some(10)));
+        // No client, unconfirmed delivery, escrow short of the cost, worker paying itself.
         let mut no_client = signed_receipt();
         no_client.client_address.clear();
-        assert!(invalid(&resign(no_client), Some(&w), Some(&funded)));
+        assert!(invalid(&resign(no_client), Some(&w), Some(10)));
         let mut unconfirmed = signed_receipt();
         unconfirmed.client_confirmed = false;
-        assert!(invalid(&resign(unconfirmed), Some(&w), Some(&funded)));
-        assert!(invalid(&signed_receipt(), Some(&w), Some(&account(9, 0))));
+        assert!(invalid(&resign(unconfirmed), Some(&w), Some(10)));
+        assert!(invalid(&signed_receipt(), Some(&w), Some(9)));
+        assert!(invalid(&signed_receipt(), Some(&w), None));
         let mut wash = signed_receipt();
         wash.client_address = w.owner_address.clone();
-        assert!(invalid(&resign(wash), Some(&w), Some(&funded)));
+        assert!(invalid(&resign(wash), Some(&w), Some(10)));
     }
 
     #[test]
@@ -675,19 +773,19 @@ mod tests {
 
     #[test]
     fn test_zero_token_and_uppercase_client_receipts_are_invalid() {
-        let (w, funded) = (worker(), account(100, 0));
+        let w = worker();
         let mut empty = signed_receipt();
         empty.tokens_computed = 0;
         empty.client_cost = 0;
         empty.worker_reward = 0;
         assert!(matches!(
-            check(&resign(empty), false, Some(&w), Some(&funded)),
+            check(&resign(empty), false, Some(&w), Some(10)),
             Err(AdmissionError::Invalid(_))
         ));
         let mut upper = signed_receipt();
         upper.client_address = "CLIENT".into();
         assert!(matches!(
-            check(&resign(upper), false, Some(&w), Some(&funded)),
+            check(&resign(upper), false, Some(&w), Some(10)),
             Err(AdmissionError::Invalid(_))
         ));
     }
@@ -773,25 +871,47 @@ mod tests {
     }
 
     #[test]
-    fn test_receipt_above_the_clients_allowance_is_invalid() {
-        let (w, funded) = (worker(), account(100, 0));
+    fn test_receipt_above_the_prepaid_escrow_is_invalid() {
+        let w = worker();
         let owner = key(WORKER_OWNER);
         let params = params();
-        let ctx = |allowance| ReceiptContext {
-            network: CHAIN,
-            params: &params,
-            task_settled: false,
-            worker: Some(&w),
-            client: Some(&funded),
-            allowance,
-            worker_key: Some(owner.public_key()),
-        };
-        // Cost 10: an allowance of 9 is not enough, 10 is.
+        let epoch = test_epoch();
+        let receipt = signed_receipt();
+        // Cost 10: an escrow of 9 does not cover it, 10 does.
+        let short = covering_escrow(&receipt, 9);
+        let enough = covering_escrow(&receipt, 10);
         assert!(matches!(
-            check_receipt(&signed_receipt(), &ctx(9)),
+            check_receipt(
+                &receipt,
+                &ReceiptContext {
+                    network: CHAIN,
+                    params: &params,
+                    task_known: false,
+                    worker: Some(&w),
+                    escrow: Some(&short),
+                    worker_key: Some(owner.public_key()),
+                    epoch: &epoch,
+                    now_secs: NOW,
+                }
+            ),
             Err(AdmissionError::Invalid(_))
         ));
-        assert_eq!(check_receipt(&signed_receipt(), &ctx(10)), Ok(()));
+        assert_eq!(
+            check_receipt(
+                &receipt,
+                &ReceiptContext {
+                    network: CHAIN,
+                    params: &params,
+                    task_known: false,
+                    worker: Some(&w),
+                    escrow: Some(&enough),
+                    worker_key: Some(owner.public_key()),
+                    epoch: &epoch,
+                    now_secs: NOW,
+                }
+            ),
+            Ok(())
+        );
     }
 
     /// A transaction without its key is admitted against the committed key of its sender, and
@@ -833,24 +953,28 @@ mod tests {
     /// key, is refused.
     #[test]
     fn test_receipt_needs_the_worker_owners_committed_key() {
-        let (w, funded) = (worker(), account(100, 0));
+        let w = worker();
         let params = params();
+        let epoch = test_epoch();
+        let receipt = signed_receipt();
+        let escrow = covering_escrow(&receipt, 10);
         let stranger = key(79);
         let ctx = |worker_key| ReceiptContext {
             network: CHAIN,
             params: &params,
-            task_settled: false,
+            task_known: false,
             worker: Some(&w),
-            client: Some(&funded),
-            allowance: 100,
+            escrow: Some(&escrow),
             worker_key,
+            epoch: &epoch,
+            now_secs: NOW,
         };
         assert!(matches!(
-            check_receipt(&signed_receipt(), &ctx(None)),
+            check_receipt(&receipt, &ctx(None)),
             Err(AdmissionError::Invalid(_))
         ));
         assert!(matches!(
-            check_receipt(&signed_receipt(), &ctx(Some(stranger.public_key()))),
+            check_receipt(&receipt, &ctx(Some(stranger.public_key()))),
             Err(AdmissionError::Invalid(_))
         ));
     }

@@ -26,6 +26,9 @@ pub const DOMAIN_RECEIPT_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:SIGN:v4";
 /// v4: the worker's hybrid signature, by the key registered for the worker's owner address.
 pub const DOMAIN_RECEIPT_WORKER_SIGN_V4: &[u8] = b"MIRASET:RECEIPT:WORKER:v4";
 pub const DOMAIN_RECEIPT_COMMIT_V1: &[u8] = b"MIRASET:RECEIPT:COMMIT:v1";
+/// Domain of the SOW §6.3 receipt anchor: `receipt_hash = H(receipt_payload)`.
+/// Signatures are not inside the preimage (they authorize it); the payload fields are.
+pub const DOMAIN_RECEIPT_ANCHOR_V1: &[u8] = b"MIRASET:RECEIPT:ANCHOR:v1";
 /// Domain of a receipt's entry in the per-node verified-signature cache
 /// (`ComputeReceipt::verified_digest`). Never signed and never stored in a block.
 pub const DOMAIN_RECEIPT_VERIFIED_V1: &[u8] = b"MIRASET:RECEIPT:VERIFIED:v1";
@@ -153,6 +156,106 @@ pub const MIN_WORKER_BOND: u64 = 100;
 /// Base slashing penalty for worker receipt or delivery fraud (ADR-0007: 10% base).
 pub const WORKER_BASE_SLASH_BPS: u64 = 1000; // 10.00%
 
+/// Normative slash of the slashable bond (`stake + unbonding`), in basis points.
+///
+/// The applied rate is `min(WORKER_BASE_SLASH_BPS, max_slash_bps)`: governance may cap the
+/// penalty below the 10% base (SOW §5.3) and may not raise it by supplying an amount.
+/// `None` when the bond is zero or the rate rounds to zero.
+pub fn worker_slash_amount(stake: u64, unbonding: u64, max_slash_bps: u64) -> Option<u64> {
+    if max_slash_bps == 0 || max_slash_bps > 10_000 {
+        return None;
+    }
+    let bps = WORKER_BASE_SLASH_BPS.min(max_slash_bps);
+    let bond = stake.checked_add(unbonding)?;
+    if bond == 0 {
+        return None;
+    }
+    let amount = u64::try_from((bond as u128).checked_mul(bps as u128)? / 10_000).ok()?;
+    (amount > 0).then_some(amount)
+}
+
+/// Whether submit and challenge are successive phases of one epoch (SOW §8.1).
+///
+/// When `submit + challenge` fits in `epoch_seconds`, receipts close at the end of the submit
+/// window and challenges run until `submit + challenge`. Shorter test epochs keep a per-receipt
+/// challenge deadline so a receipt can still be disputed before it is finalized.
+pub fn settlement_windows_are_global(params: &ProtocolParams) -> bool {
+    params
+        .submit_window_seconds
+        .saturating_add(params.challenge_window_seconds)
+        <= params.epoch_seconds
+}
+
+/// Receipts are accepted while the epoch's submit window is open (SOW §8.1).
+pub fn submit_window_open(params: &ProtocolParams, epoch_start: u64, now_secs: u64) -> bool {
+    now_secs < epoch_start.saturating_add(params.submit_window_seconds)
+}
+
+/// A submitted receipt can be challenged at `now_secs` (SOW §8.1, §8.3).
+pub fn challenge_window_open(
+    params: &ProtocolParams,
+    epoch_start: u64,
+    submitted_at: u64,
+    now_secs: u64,
+) -> bool {
+    if now_secs < submitted_at {
+        return false;
+    }
+    if settlement_windows_are_global(params) {
+        let open = epoch_start.saturating_add(params.submit_window_seconds);
+        let close = open.saturating_add(params.challenge_window_seconds);
+        now_secs >= open && now_secs < close
+    } else {
+        now_secs < submitted_at.saturating_add(params.challenge_window_seconds)
+    }
+}
+
+/// Earliest unix second at which a receipt submitted at `submitted_at` may be finalized.
+pub fn receipt_finalize_deadline(
+    params: &ProtocolParams,
+    epoch_start: u64,
+    submitted_at: u64,
+) -> u64 {
+    if settlement_windows_are_global(params) {
+        epoch_start
+            .saturating_add(params.submit_window_seconds)
+            .saturating_add(params.challenge_window_seconds)
+    } else {
+        submitted_at.saturating_add(params.challenge_window_seconds)
+    }
+}
+
+/// SHA-256 hex of the SOW §6.3 receipt payload (epoch, time, and the job/response hashes).
+#[allow(clippy::too_many_arguments)]
+pub fn receipt_anchor_hex(
+    job_id: &str,
+    epoch_id: u64,
+    worker_pubkey: &str,
+    model_id: &str,
+    request_hash: &str,
+    response_stream_hash: &str,
+    output_tokens: u64,
+    price_per_token: u64,
+    timestamp_start: u64,
+    timestamp_end: u64,
+) -> String {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(DOMAIN_RECEIPT_ANCHOR_V1);
+    write_length_prefixed(&mut bytes, job_id.as_bytes());
+    bytes.extend_from_slice(&epoch_id.to_be_bytes());
+    write_length_prefixed(&mut bytes, worker_pubkey.as_bytes());
+    write_length_prefixed(&mut bytes, model_id.as_bytes());
+    write_length_prefixed(&mut bytes, request_hash.as_bytes());
+    write_length_prefixed(&mut bytes, response_stream_hash.as_bytes());
+    bytes.extend_from_slice(&output_tokens.to_be_bytes());
+    bytes.extend_from_slice(&price_per_token.to_be_bytes());
+    bytes.extend_from_slice(&timestamp_start.to_be_bytes());
+    bytes.extend_from_slice(&timestamp_end.to_be_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize())
+}
+
 /// Actions that a worker or governance/coordinator can execute for worker stake bonds (ADR-0007).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerBondAction {
@@ -166,10 +269,24 @@ pub enum WorkerBondAction {
     /// Unbond stake (returns unbonded amount to worker owner account).
     Unbond { worker_id: String, amount: u64 },
     /// Slash worker bond due to verified fault or challenge (ADR-0007).
+    ///
+    /// `slash_amount` is not the penalty. Execution burns the normative 10% base, capped by
+    /// `ProtocolParams::max_slash_bps`. A non-zero `slash_amount` that is not that penalty is
+    /// rejected. Zero means "apply the normative penalty".
     Slash {
         worker_id: String,
         slash_amount: u64,
         reason: String,
+    },
+    /// Signed epoch capacity snapshot (SOW §6.1 / §7 `ResourceSnapshot`).
+    ///
+    /// Uptime and available VRAM for `epoch_id`. Registration VRAM is not a measurement:
+    /// only this snapshot scores the capacity pool (REWARDS §3, §5.2).
+    ReportCapacity {
+        worker_id: String,
+        epoch_id: u64,
+        uptime_bps: u64,
+        vram_gib: u64,
     },
 }
 
@@ -510,11 +627,14 @@ fn decode_hex_field(field: &str, error: &'static str) -> Result<Vec<u8>, &'stati
 ///   is registered with at least `MIN_WORKER_BOND`;
 /// - the task was not settled before;
 /// - it names a client account that confirmed delivery, and
-///   `client_cost == worker_reward == tokens_computed × price_per_token`; the chain debits the
-///   client and credits the worker's owner exactly that amount.
+///   `client_cost == worker_reward == tokens_computed × price_per_token`;
+/// - `proof_hash` is the SOW §6.3 anchor over the job, epoch, timestamps, and request/response
+///   hashes (`receipt_anchor_hex`);
+/// - a prepaid job escrow covers the cost (REWARDS §6).
 ///
-/// Settlement is immediate; the SOW §8 challenge window is not implemented (disputes use
-/// governance slashing).
+/// Inclusion anchors the receipt and reserves escrow. Payment waits for the challenge window
+/// and epoch finalization (SOW §8): unchallenged jobs pay the worker from escrow and refund
+/// the unused prepay; a proven challenge refunds the escrow and slashes the bond.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputeReceipt {
     #[serde(default = "default_protocol_version")]
@@ -553,6 +673,37 @@ pub struct ComputeReceipt {
     /// the worker's owner.
     #[serde(default)]
     pub worker_signature: String,
+    /// Accounting epoch this job belongs to (SOW §6.3 `epoch_id`).
+    #[serde(default)]
+    pub epoch_id: u64,
+    /// Worker owner public key, hex (SOW §6.3 `worker_pubkey`). Must be the registered key.
+    #[serde(default)]
+    pub worker_pubkey: String,
+    /// Hash of the prompt and parameters; the prompt stays off-chain (SOW §6.3).
+    #[serde(default)]
+    pub request_hash: String,
+    /// Hash of the streamed output or the final output (SOW §6.3 `response_stream_hash`).
+    #[serde(default)]
+    pub response_stream_hash: String,
+    /// Token price copied into the anchor; must equal the genesis parameter.
+    #[serde(default)]
+    pub price_per_token: u64,
+    /// Job start, unix seconds (SOW §6.3 `timestamp_start`).
+    #[serde(default)]
+    pub timestamp_start: u64,
+    /// Job end, unix seconds (SOW §6.3 `timestamp_end`).
+    #[serde(default)]
+    pub timestamp_end: u64,
+}
+
+fn write_anchor_fields(receipt: &ComputeReceipt, buf: &mut Vec<u8>) {
+    buf.extend_from_slice(&receipt.epoch_id.to_be_bytes());
+    write_length_prefixed(buf, receipt.worker_pubkey.as_bytes());
+    write_length_prefixed(buf, receipt.request_hash.as_bytes());
+    write_length_prefixed(buf, receipt.response_stream_hash.as_bytes());
+    buf.extend_from_slice(&receipt.price_per_token.to_be_bytes());
+    buf.extend_from_slice(&receipt.timestamp_start.to_be_bytes());
+    buf.extend_from_slice(&receipt.timestamp_end.to_be_bytes());
 }
 
 impl ComputeReceipt {
@@ -584,7 +735,35 @@ impl ComputeReceipt {
             signature: String::new(),
             coordinator: String::new(),
             worker_signature: String::new(),
+            epoch_id: 0,
+            worker_pubkey: String::new(),
+            request_hash: String::new(),
+            response_stream_hash: String::new(),
+            price_per_token: 0,
+            timestamp_start: 0,
+            timestamp_end: 0,
         }
+    }
+
+    /// SOW §6.3 anchor of this receipt's job, epoch, time, and hash fields.
+    pub fn anchor_hex(&self) -> String {
+        receipt_anchor_hex(
+            &self.task_id,
+            self.epoch_id,
+            &self.worker_pubkey,
+            &self.model_hash,
+            &self.request_hash,
+            &self.response_stream_hash,
+            self.tokens_computed,
+            self.price_per_token,
+            self.timestamp_start,
+            self.timestamp_end,
+        )
+    }
+
+    /// Set `proof_hash` to [`Self::anchor_hex`]. Call before signing.
+    pub fn seal_anchor(&mut self) {
+        self.proof_hash = self.anchor_hex();
     }
 
     /// Bytes the coordinator signs for network `network`: domain, network id, then the receipt's
@@ -610,6 +789,7 @@ impl ComputeReceipt {
         bytes.extend_from_slice(&self.client_cost.to_be_bytes());
         bytes.extend_from_slice(&self.worker_reward.to_be_bytes());
         bytes.push(u8::from(self.client_confirmed));
+        write_anchor_fields(self, &mut bytes);
         bytes
     }
 
@@ -641,6 +821,7 @@ impl ComputeReceipt {
         buf.extend_from_slice(&self.client_cost.to_be_bytes());
         buf.extend_from_slice(&self.worker_reward.to_be_bytes());
         buf.push(u8::from(self.client_confirmed));
+        write_anchor_fields(self, &mut buf);
         let (signature, worker_signature) = if with_signatures {
             (
                 decode_hex_field(&self.signature, "invalid hex in signature")?,
@@ -682,6 +863,13 @@ impl ComputeReceipt {
             1 => true,
             _ => return Err("noncanonical boolean value in receipt"),
         };
+        let epoch_id = read_u64(&mut input)?;
+        let worker_pubkey = read_length_prefixed_string(&mut input)?;
+        let request_hash = read_length_prefixed_string(&mut input)?;
+        let response_stream_hash = read_length_prefixed_string(&mut input)?;
+        let price_per_token = read_u64(&mut input)?;
+        let timestamp_start = read_u64(&mut input)?;
+        let timestamp_end = read_u64(&mut input)?;
         let signature = hex::encode(read_length_prefixed_bytes(&mut input)?);
         let coordinator = read_length_prefixed_string(&mut input)?;
         let worker_signature = hex::encode(read_length_prefixed_bytes(&mut input)?);
@@ -704,6 +892,13 @@ impl ComputeReceipt {
             signature,
             coordinator,
             worker_signature,
+            epoch_id,
+            worker_pubkey,
+            request_hash,
+            response_stream_hash,
+            price_per_token,
+            timestamp_start,
+            timestamp_end,
         })
     }
 
@@ -824,6 +1019,166 @@ impl AllowanceAction {
     }
 }
 
+/// Prepaid job escrow (SOW §7 `InferenceJob.escrow_amount`, REWARDS §6).
+///
+/// `tx.amount` is the amount locked out of the client's balance. Settlement pays the verified
+/// job cost from this lock and refunds the rest; a proven challenge refunds all of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowReserve {
+    pub job_id: String,
+    pub max_tokens: u64,
+    pub model_id: String,
+    pub request_hash: String,
+    pub assigned_worker: String,
+}
+
+impl EscrowReserve {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+}
+
+/// Lifecycle of a prepaid job escrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EscrowStatus {
+    /// Funds are locked and no receipt has reserved them.
+    Open,
+    /// A receipt anchored this job; funds stay locked until finalization.
+    Reserved,
+    /// Job cost was paid to the worker and any remainder refunded.
+    Settled,
+    /// The job was challenged; the full prepay was refunded.
+    Refunded,
+}
+
+/// On-chain escrow record for one job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobEscrow {
+    pub client: String,
+    pub amount: u64,
+    pub max_tokens: u64,
+    pub model_id: String,
+    pub request_hash: String,
+    pub assigned_worker: String,
+    pub status: EscrowStatus,
+}
+
+impl JobEscrow {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+}
+
+/// Why a submitted receipt is disputed (SOW §8.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChallengeReason {
+    /// Anchored `proof_hash` is not the hash of the receipt fields.
+    HashMismatch,
+    /// A required signature does not verify.
+    InvalidSignature,
+    /// Token count, price, or escrow max is inconsistent.
+    TokenInconsistency,
+    /// Worker, model, request hash, or client does not match the escrowed job.
+    AssignmentMismatch,
+    /// The coordinator who co-signed the receipt withdraws it during the window.
+    CoordinatorRetract,
+}
+
+/// Challenge a submitted receipt during the challenge window (SOW §8.3).
+///
+/// Anyone may file one. It is upheld only when the reason is true of the stored job, so an
+/// unsupported allegation does not freeze payment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeAction {
+    pub task_id: String,
+    pub reason: ChallengeReason,
+}
+
+impl ChallengeAction {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+}
+
+/// Receipt recorded at submission and settled, or refunded, at epoch finalization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJob {
+    pub task_id: String,
+    pub client: String,
+    pub worker_id: String,
+    pub owner: String,
+    pub coordinator: String,
+    pub tokens: u64,
+    pub cost: u64,
+    pub model_id: String,
+    pub request_hash: String,
+    pub response_stream_hash: String,
+    pub epoch_id: u64,
+    pub timestamp_start: u64,
+    pub timestamp_end: u64,
+    pub price_per_token: u64,
+    pub worker_pubkey: String,
+    pub proof_hash: String,
+    /// Unix seconds of the block that anchored the receipt.
+    pub submitted_at: u64,
+    pub challenged: bool,
+}
+
+impl PendingJob {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+
+    pub fn anchor_hex(&self) -> String {
+        receipt_anchor_hex(
+            &self.task_id,
+            self.epoch_id,
+            &self.worker_pubkey,
+            &self.model_id,
+            &self.request_hash,
+            &self.response_stream_hash,
+            self.tokens,
+            self.price_per_token,
+            self.timestamp_start,
+            self.timestamp_end,
+        )
+    }
+}
+
+/// Whether `reason` is proven for this submitted job (SOW §8.3). Unproven challenges do nothing.
+pub fn challenge_upheld(
+    job: &PendingJob,
+    escrow: &JobEscrow,
+    reason: &ChallengeReason,
+    challenger_is_receipt_coordinator: bool,
+) -> bool {
+    match reason {
+        ChallengeReason::HashMismatch => job.proof_hash != job.anchor_hex(),
+        ChallengeReason::InvalidSignature => false,
+        ChallengeReason::TokenInconsistency => {
+            job.tokens == 0
+                || job.price_per_token == 0
+                || job.cost != job.tokens.saturating_mul(job.price_per_token)
+                || job.tokens > escrow.max_tokens
+        }
+        ChallengeReason::AssignmentMismatch => {
+            job.worker_id != escrow.assigned_worker
+                || job.model_id != escrow.model_id
+                || job.request_hash != escrow.request_hash
+                || job.client != escrow.client
+        }
+        ChallengeReason::CoordinatorRetract => challenger_is_receipt_coordinator,
+    }
+}
+
 /// Default pacemaker epoch length in views (TODO 8.5.2 F2; owner decision 2026-11-12).
 pub const DEFAULT_CONSENSUS_EPOCH_LENGTH: u32 = 1;
 /// Largest pacemaker epoch length a genesis may set: a failed view can wait up to
@@ -871,6 +1226,16 @@ pub struct ProtocolParams {
     /// several KB, and fees scale with the bytes validators store (vault ADR-0018).
     #[serde(default)]
     pub fee_per_byte: u64,
+    /// How long workers may anchor receipts after the epoch starts (REWARDS §2.1, e.g. 40 min).
+    #[serde(default = "default_submit_window_seconds")]
+    pub submit_window_seconds: u64,
+    /// How long a submitted receipt can be challenged (REWARDS §2.1, e.g. 10–20 min).
+    #[serde(default = "default_challenge_window_seconds")]
+    pub challenge_window_seconds: u64,
+    /// Cap on the worker slash, in basis points. The applied penalty is
+    /// `min(10%, max_slash_bps)` of the slashable bond (ADR-0007, SOW §5.3).
+    #[serde(default = "default_max_slash_bps")]
+    pub max_slash_bps: u64,
 }
 
 fn default_consensus_epoch_length() -> u32 {
@@ -889,6 +1254,18 @@ fn default_epoch_seconds() -> u64 {
     3_600
 }
 
+fn default_submit_window_seconds() -> u64 {
+    40 * 60
+}
+
+fn default_challenge_window_seconds() -> u64 {
+    15 * 60
+}
+
+fn default_max_slash_bps() -> u64 {
+    WORKER_BASE_SLASH_BPS
+}
+
 impl Default for ProtocolParams {
     fn default() -> Self {
         Self {
@@ -900,6 +1277,9 @@ impl Default for ProtocolParams {
             consensus_epoch_length: default_consensus_epoch_length(),
             fee_base: 0,
             fee_per_byte: 0,
+            submit_window_seconds: default_submit_window_seconds(),
+            challenge_window_seconds: default_challenge_window_seconds(),
+            max_slash_bps: default_max_slash_bps(),
         }
     }
 }
@@ -1021,6 +1401,15 @@ impl ProtocolParams {
         }
         if self.epoch_seconds == 0 {
             return Err("epoch_seconds must be positive".into());
+        }
+        if self.submit_window_seconds == 0 {
+            return Err("submit_window_seconds must be positive".into());
+        }
+        if self.challenge_window_seconds == 0 {
+            return Err("challenge_window_seconds must be positive".into());
+        }
+        if self.max_slash_bps == 0 || self.max_slash_bps > 10_000 {
+            return Err("max_slash_bps must be in 1..=10000".into());
         }
         if !(1..=MAX_CONSENSUS_EPOCH_LENGTH).contains(&self.consensus_epoch_length) {
             return Err(format!(
@@ -1433,6 +1822,24 @@ pub struct WorkerInfo {
     /// the owner when the current epoch closes (TODO 8.5.1), so unbonding cannot outrun a slash.
     #[serde(default)]
     pub unbonding: u64,
+    /// A signed capacity snapshot for `capacity_epoch` is on record (REWARDS §3.1–3.2).
+    #[serde(default)]
+    pub capacity_reported: bool,
+    /// Epoch the snapshot applies to.
+    #[serde(default)]
+    pub capacity_epoch: u64,
+    /// Measured uptime for `capacity_epoch`, in basis points.
+    #[serde(default)]
+    pub measured_uptime_bps: u64,
+    /// Measured available VRAM for `capacity_epoch`, in GiB.
+    #[serde(default)]
+    pub measured_vram_gib: u64,
+    /// A proven challenge or governance slash zeroed this worker's compute score for
+    /// `penalized_epoch` (REWARDS §8: `P_i = 0`).
+    #[serde(default)]
+    pub penalty_marked: bool,
+    #[serde(default)]
+    pub penalized_epoch: u64,
 }
 
 impl WorkerInfo {
@@ -1673,6 +2080,10 @@ pub struct EpochInfo {
     /// Finalized distribution (if finalized).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distribution: Option<EpochRewardDistribution>,
+    /// Unix second before which this epoch's submitted receipts must not be finalized.
+    /// Zero when nothing is awaiting the challenge window.
+    #[serde(default)]
+    pub pending_finalize_at: u64,
 }
 
 impl EpochInfo {
@@ -1685,6 +2096,7 @@ impl EpochInfo {
             total_receipts: 0,
             reward_budget,
             distribution: None,
+            pending_finalize_at: 0,
         }
     }
 
@@ -1974,6 +2386,12 @@ mod tests {
             owner_address: "owner_a".to_string(),
             endpoint: "10.0.0.1:8000".to_string(),
             unbonding: 0,
+            capacity_reported: false,
+            capacity_epoch: 0,
+            measured_uptime_bps: 0,
+            measured_vram_gib: 0,
+            penalty_marked: false,
+            penalized_epoch: 0,
         };
 
         let w2 = WorkerInfo {
@@ -1988,6 +2406,12 @@ mod tests {
             owner_address: "owner_b".to_string(),
             endpoint: "10.0.0.2:8000".to_string(),
             unbonding: 0,
+            capacity_reported: false,
+            capacity_epoch: 0,
+            measured_uptime_bps: 0,
+            measured_vram_gib: 0,
+            penalty_marked: false,
+            penalized_epoch: 0,
         };
 
         let total_budget = 3000; // 1800 compute, 1200 capacity
@@ -2393,5 +2817,130 @@ mod tests {
             params.coordinator_key(&key(1).address()).as_ref(),
             Some(key(1).public_key())
         );
+    }
+
+    #[test]
+    fn test_receipt_anchor_binds_epoch_time_and_hashes() {
+        let mut receipt =
+            ComputeReceipt::new("job", "client", "worker", "coord", "model", "", 4, 8, 8);
+        receipt.epoch_id = 3;
+        receipt.worker_pubkey = "aa".into();
+        receipt.request_hash = "req".into();
+        receipt.response_stream_hash = "resp".into();
+        receipt.price_per_token = 2;
+        receipt.timestamp_start = 10;
+        receipt.timestamp_end = 12;
+        receipt.seal_anchor();
+        let sealed = receipt.proof_hash.clone();
+        assert_eq!(sealed, receipt.anchor_hex());
+
+        receipt.epoch_id = 4;
+        assert_ne!(receipt.anchor_hex(), sealed);
+        receipt.epoch_id = 3;
+        receipt.response_stream_hash = "other".into();
+        assert_ne!(receipt.anchor_hex(), sealed);
+        receipt.response_stream_hash = "resp".into();
+        receipt.timestamp_end = 13;
+        assert_ne!(receipt.anchor_hex(), sealed);
+        receipt.timestamp_end = 12;
+        assert_eq!(receipt.anchor_hex(), sealed);
+    }
+
+    #[test]
+    fn test_worker_slash_is_ten_percent_and_cannot_exceed_the_cap() {
+        assert_eq!(worker_slash_amount(400, 100, 1_000), Some(50));
+        assert_eq!(worker_slash_amount(30, 470, 1_000), Some(50));
+        // Governance may cap below the 10% base, not above it.
+        assert_eq!(worker_slash_amount(1_000, 0, 500), Some(50));
+        assert_eq!(worker_slash_amount(1_000, 0, 10_000), Some(100));
+        assert_eq!(worker_slash_amount(0, 0, 1_000), None);
+        assert_eq!(worker_slash_amount(100, 0, 0), None);
+    }
+
+    #[test]
+    fn test_short_epochs_challenge_per_receipt_and_production_windows_are_global() {
+        let mut params = ProtocolParams::default();
+        assert!(settlement_windows_are_global(&params));
+        assert!(submit_window_open(&params, 1_000, 1_000));
+        assert!(!submit_window_open(
+            &params,
+            1_000,
+            1_000 + params.submit_window_seconds
+        ));
+        assert!(!challenge_window_open(&params, 1_000, 1_100, 1_100));
+        assert!(challenge_window_open(
+            &params,
+            1_000,
+            1_100,
+            1_000 + params.submit_window_seconds
+        ));
+
+        params.epoch_seconds = 1;
+        params.submit_window_seconds = 3_600;
+        params.challenge_window_seconds = 6;
+        assert!(!settlement_windows_are_global(&params));
+        assert!(challenge_window_open(&params, 1_000, 1_050, 1_055));
+        assert!(!challenge_window_open(&params, 1_000, 1_050, 1_056));
+        assert_eq!(receipt_finalize_deadline(&params, 1_000, 1_050), 1_056);
+    }
+
+    #[test]
+    fn test_only_a_proven_challenge_is_upheld() {
+        let escrow = JobEscrow {
+            client: "client".into(),
+            amount: 10,
+            max_tokens: 5,
+            model_id: "model".into(),
+            request_hash: "req".into(),
+            assigned_worker: "worker".into(),
+            status: EscrowStatus::Reserved,
+        };
+        let job = PendingJob {
+            task_id: "job".into(),
+            client: escrow.client.clone(),
+            worker_id: escrow.assigned_worker.clone(),
+            owner: "owner".into(),
+            coordinator: "coordinator".into(),
+            tokens: 5,
+            cost: 10,
+            model_id: escrow.model_id.clone(),
+            request_hash: escrow.request_hash.clone(),
+            response_stream_hash: "resp".into(),
+            epoch_id: 0,
+            timestamp_start: 1,
+            timestamp_end: 2,
+            price_per_token: 2,
+            worker_pubkey: "aa".into(),
+            proof_hash: String::new(),
+            submitted_at: 2,
+            challenged: false,
+        };
+        let mut matching = job.clone();
+        matching.proof_hash = matching.anchor_hex();
+        assert!(!challenge_upheld(
+            &matching,
+            &escrow,
+            &ChallengeReason::HashMismatch,
+            false
+        ));
+        assert!(!challenge_upheld(
+            &matching,
+            &escrow,
+            &ChallengeReason::CoordinatorRetract,
+            false
+        ));
+        assert!(challenge_upheld(
+            &matching,
+            &escrow,
+            &ChallengeReason::CoordinatorRetract,
+            true
+        ));
+        // An empty proof is not the anchor, so the hash mismatch is proven.
+        assert!(challenge_upheld(
+            &job,
+            &escrow,
+            &ChallengeReason::HashMismatch,
+            false
+        ));
     }
 }

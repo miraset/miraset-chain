@@ -9,8 +9,8 @@ use super::http::{HttpError, RpcClient};
 use super::tracker::{Kind, Tracker, lock};
 use super::workload::{self, TRANSFER_AMOUNT, TRANSFER_FEE};
 use crate::core::types::{
-    AccountState, AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams,
-    Transaction, WorkerBondAction,
+    AccountState, AllowanceAction, ComputeReceipt, EpochInfo, MIN_WORKER_BOND, NetworkId,
+    ProtocolParams, Transaction, WorkerBondAction,
 };
 use crate::crypto::PqSigningKey;
 use crate::rpc::{AllowanceResponse, ApiResponse, HealthResponse, TaskSettlementResponse};
@@ -198,9 +198,18 @@ pub struct ReceiptStream {
     /// Owner key of this stream's registered worker; signs every receipt as the worker.
     pub worker_owner: PqSigningKey,
     pub price_per_token: u64,
-    /// Funded client accounts that allowed the coordinator to charge them, used in turn.
-    pub clients: Vec<String>,
+    /// Funded client keys, used in turn. Each receipt locks escrow from the chosen client.
+    pub clients: Vec<PqSigningKey>,
     pub worker_id: String,
+}
+
+async fn current_epoch_id(client: &RpcClient, node_url: &str) -> u64 {
+    let url = format!("{node_url}/v1/epochs/current");
+    let response: ApiResponse<EpochInfo> = match client.get_json(&url).await {
+        Ok(response) => response,
+        Err(_) => return 0,
+    };
+    response.data.map(|epoch| epoch.epoch_id).unwrap_or(0)
 }
 
 /// Whether task `task_id` is settled, if readable.
@@ -218,7 +227,9 @@ pub async fn run_receipts(
     lag: Arc<Lag>,
 ) {
     let url = format!("{}/v1/receipts", generator.node_url);
+    let tx_url = format!("{}/v1/transactions", generator.node_url);
     let mut seq: u64 = 0;
+    let mut nonces = vec![0u64; stream.clients.len()];
     let mut retry: Option<Retry<ComputeReceipt>> = None;
     let mut next = Instant::now();
     while let Some(tick) = next_tick(&mut next, &generator, &lag).await {
@@ -232,16 +243,66 @@ pub async fn run_receipts(
                 (item, scheduled, true)
             }
             None => {
-                let client_address = &stream.clients[seq as usize % stream.clients.len()];
+                let client_index = seq as usize % stream.clients.len();
+                let client_key = &stream.clients[client_index];
                 let task_id = workload::task_id(stream.run_id, stream.index, seq);
+                let escrow = workload::escrow_for_receipt(
+                    client_key,
+                    stream.network,
+                    nonces[client_index],
+                    &task_id,
+                    &stream.worker_id,
+                    stream.price_per_token,
+                );
+                let locked = match client.post_json(&tx_url, &escrow).await {
+                    Ok(status) if status.is_success() => true,
+                    Ok(status) => {
+                        lock(&tracker).record_rejected(
+                            Kind::Receipt,
+                            tick,
+                            format!("escrow status {}", status.as_u16()),
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        lock(&tracker).record_rejected(Kind::Receipt, tick, "escrow transport");
+                        false
+                    }
+                };
+                if !locked {
+                    seq += 1;
+                    continue;
+                }
+                let payer = workload::address(client_key);
+                let next_nonce = nonces[client_index] + 1;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut escrow_ready = false;
+                while Instant::now() < deadline {
+                    if committed_nonce(&client, &generator.chain_url, &payer)
+                        .await
+                        .is_some_and(|nonce| nonce >= next_nonce)
+                    {
+                        escrow_ready = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if !escrow_ready {
+                    lock(&tracker).record_rejected(Kind::Receipt, tick, "escrow not committed");
+                    seq += 1;
+                    continue;
+                }
+                nonces[client_index] = next_nonce;
+                let epoch = current_epoch_id(&client, &generator.chain_url).await;
                 let item = workload::signed_receipt(
                     stream.network,
                     &stream.coordinator,
                     &stream.worker_owner,
                     task_id,
-                    client_address,
+                    &payer,
                     &stream.worker_id,
                     stream.price_per_token,
+                    epoch,
                 );
                 (item, tick, false)
             }

@@ -5,8 +5,8 @@
 #![allow(dead_code)]
 
 use miraset_chain::core::types::{
-    AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
-    WorkerBondAction,
+    AllowanceAction, ChallengeAction, ChallengeReason, ComputeReceipt, EscrowReserve,
+    MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction, WorkerBondAction,
 };
 use miraset_chain::crypto::PqSigningKey;
 
@@ -16,8 +16,14 @@ pub const PRICE_PER_TOKEN: u64 = 2;
 pub const EPOCH_REWARD_BUDGET: u64 = 6_944;
 /// Short epochs so tests can close one; production default is 3600.
 pub const EPOCH_SECONDS: u64 = 1;
+/// Longer than the test epoch, so challenge deadlines are per receipt (SOW §8.1).
+pub const SUBMIT_WINDOW_SECONDS: u64 = 3_600;
+/// Long enough for the next block to carry a challenge; short enough for tests to finalize.
+pub const CHALLENGE_WINDOW_SECONDS: u64 = 6;
 /// Fee on fixture transactions.
 pub const FEE: u64 = 1;
+/// 60% of [`EPOCH_REWARD_BUDGET`], what one active worker earns when capacity is unmeasured.
+pub const COMPUTE_POOL: u64 = EPOCH_REWARD_BUDGET * 6_000 / 10_000;
 
 pub fn key(seed: u8) -> PqSigningKey {
     PqSigningKey::from_seed(&[seed; 32])
@@ -30,6 +36,21 @@ pub fn address(key: &PqSigningKey) -> String {
 /// The hex public key of `key`, as genesis lists protocol authorities.
 pub fn public_hex(key: &PqSigningKey) -> String {
     key.public_key().to_hex()
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn request_hash(task_id: &str) -> String {
+    format!("req:{task_id}")
+}
+
+pub fn response_hash(task_id: &str) -> String {
+    format!("resp:{task_id}")
 }
 
 /// Coordinator (seed 200), governance (201) and one worker whose owner is seed 202.
@@ -66,6 +87,9 @@ impl Pocc {
             price_per_token: PRICE_PER_TOKEN,
             epoch_reward_budget: EPOCH_REWARD_BUDGET,
             epoch_seconds: EPOCH_SECONDS,
+            submit_window_seconds: SUBMIT_WINDOW_SECONDS,
+            challenge_window_seconds: CHALLENGE_WINDOW_SECONDS,
+            max_slash_bps: 1_000,
             ..ProtocolParams::default()
         }
     }
@@ -104,6 +128,7 @@ impl Pocc {
     /// worker, priced at `PRICE_PER_TOKEN`.
     pub fn receipt(&self, task_id: &str, client: &str, tokens: u64) -> ComputeReceipt {
         let cost = tokens * PRICE_PER_TOKEN;
+        let now = now_secs();
         let mut receipt = ComputeReceipt::new(
             task_id,
             client,
@@ -115,14 +140,93 @@ impl Pocc {
             cost,
             cost,
         );
+        receipt.epoch_id = 0;
+        receipt.worker_pubkey = self.worker_owner.public_key().to_hex();
+        receipt.request_hash = request_hash(task_id);
+        receipt.response_stream_hash = response_hash(task_id);
+        receipt.price_per_token = PRICE_PER_TOKEN;
+        receipt.timestamp_start = now;
+        receipt.timestamp_end = now;
         self.sign(&mut receipt);
         receipt
     }
 
-    /// (Re-)sign a receipt as coordinator and worker.
+    /// (Re-)seal the anchor and sign a receipt as coordinator and worker.
     pub fn sign(&self, receipt: &mut ComputeReceipt) {
+        if receipt.worker_pubkey.is_empty() {
+            receipt.worker_pubkey = self.worker_owner.public_key().to_hex();
+        }
+        if receipt.price_per_token == 0 {
+            receipt.price_per_token = PRICE_PER_TOKEN;
+        }
+        if receipt.timestamp_end == 0 {
+            let now = now_secs();
+            receipt.timestamp_start = now;
+            receipt.timestamp_end = now;
+        }
+        receipt.seal_anchor();
         receipt.sign_with(&self.coordinator, self.network);
         receipt.sign_as_worker(&self.worker_owner, self.network);
+    }
+
+    /// Lock `amount` for `task_id`. The receipt must name the same model, request hash, and worker.
+    pub fn reserve(
+        &self,
+        client: &PqSigningKey,
+        nonce: u64,
+        task_id: &str,
+        amount: u64,
+        max_tokens: u64,
+    ) -> Transaction {
+        let action = EscrowReserve {
+            job_id: task_id.to_string(),
+            max_tokens,
+            model_id: "model-hash".into(),
+            request_hash: request_hash(task_id),
+            assigned_worker: self.worker_id.clone(),
+        };
+        let mut tx = Transaction::new(address(client), nonce, "system:escrow", amount, FEE);
+        tx.payload = action.to_bytes().unwrap();
+        tx.sign_with(client, self.network, true);
+        tx
+    }
+
+    /// Dispute `task_id`. Upheld only when `reason` is true of the stored job.
+    pub fn challenge(
+        &self,
+        sender: &PqSigningKey,
+        nonce: u64,
+        task_id: &str,
+        reason: ChallengeReason,
+    ) -> Transaction {
+        let action = ChallengeAction {
+            task_id: task_id.to_string(),
+            reason,
+        };
+        let mut tx = Transaction::new(address(sender), nonce, "system:challenge", 0, FEE);
+        tx.payload = action.to_bytes().unwrap();
+        tx.sign_with(sender, self.network, true);
+        tx
+    }
+
+    /// Owner-signed capacity snapshot for the current test epoch.
+    pub fn report_capacity(
+        &self,
+        nonce: u64,
+        epoch_id: u64,
+        uptime_bps: u64,
+        vram_gib: u64,
+    ) -> Transaction {
+        let action = WorkerBondAction::ReportCapacity {
+            worker_id: self.worker_id.clone(),
+            epoch_id,
+            uptime_bps,
+            vram_gib,
+        };
+        let mut tx =
+            Transaction::new_worker_bond(self.owner_address(), nonce, FEE, action).unwrap();
+        tx.sign_with(&self.worker_owner, self.network, true);
+        tx
     }
 
     /// A governance transaction to a system recipient.

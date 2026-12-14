@@ -225,6 +225,24 @@ impl MirasetApp {
         format!("allowance:{client}:{}", coordinator.to_ascii_lowercase()).into_bytes()
     }
 
+    pub fn escrow_key(job_id: &str) -> Vec<u8> {
+        let mut key = b"escrow:".to_vec();
+        key.extend_from_slice(job_id.as_bytes());
+        key
+    }
+
+    pub fn job_key(task_id: &str) -> Vec<u8> {
+        let mut key = b"job:".to_vec();
+        key.extend_from_slice(task_id.as_bytes());
+        key
+    }
+
+    pub fn epoch_jobs_key(epoch_id: u64) -> Vec<u8> {
+        let mut key = b"jobs:epoch:".to_vec();
+        key.extend_from_slice(&epoch_id.to_be_bytes());
+        key
+    }
+
     pub fn read_allowance<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
         client: &str,
@@ -908,6 +926,12 @@ mod tests {
             owner_address: "o1".to_string(),
             endpoint: String::new(),
             unbonding: 0,
+            capacity_reported: false,
+            capacity_epoch: 0,
+            measured_uptime_bps: 0,
+            measured_vram_gib: 0,
+            penalty_marked: false,
+            penalized_epoch: 0,
         };
         let w2 = WorkerInfo {
             worker_id: "worker_beta".to_string(),
@@ -921,6 +945,12 @@ mod tests {
             owner_address: "o2".to_string(),
             endpoint: String::new(),
             unbonding: 0,
+            capacity_reported: false,
+            capacity_epoch: 0,
+            measured_uptime_bps: 0,
+            measured_vram_gib: 0,
+            penalty_marked: false,
+            penalized_epoch: 0,
         };
         let w3 = WorkerInfo {
             worker_id: "worker_gamma".to_string(),
@@ -934,6 +964,12 @@ mod tests {
             owner_address: "o3".to_string(),
             endpoint: String::new(),
             unbonding: 0,
+            capacity_reported: false,
+            capacity_epoch: 0,
+            measured_uptime_bps: 0,
+            measured_vram_gib: 0,
+            penalty_marked: false,
+            penalized_epoch: 0,
         };
 
         let d1 = cfg

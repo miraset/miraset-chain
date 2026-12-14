@@ -187,18 +187,28 @@ fn test_greedy_selection_keeps_valid_candidates_and_skips_invalid_ones() {
     // whose client did not confirm delivery.
     let pocc = pocc_for(&accounts);
     assert!(mempool.insert_tx(pocc.register(0)).is_ok());
-    // Alice's nonce 5 allows the coordinator to charge her (applied before receipts).
-    assert!(mempool.insert_tx(pocc.allow(&alice, 5, 1_000)).is_ok());
+    // Alice's nonce 5 locks escrow for task-ok (applied before receipts).
+    assert!(
+        mempool
+            .insert_tx(pocc.reserve(&alice, 5, "task-ok", 10, 5))
+            .is_ok()
+    );
+
+    let node = start(&accounts, mempool);
+    // The epoch is dated by the first block. Receipts built before that are older than it.
+    wait(FULL_MEMPOOL_DEADLINE, "epoch dated", || {
+        node.get_current_epoch()
+            .is_some_and(|epoch| epoch.start_timestamp > 0)
+    });
+    let pocc = pocc_for(&accounts);
     let settled = pocc.receipt("task-ok", &alice_addr, 5);
     let mut unconfirmed = pocc.receipt("task-unconfirmed", &alice_addr, 5);
     unconfirmed.client_confirmed = false;
     pocc.sign(&mut unconfirmed);
-    assert!(mempool.insert_receipt(settled).is_ok());
-    assert!(mempool.insert_receipt(unconfirmed).is_ok());
-
-    let node = start(&accounts, mempool);
+    assert!(node.mempool().insert_receipt(settled).is_ok());
+    assert!(node.mempool().insert_receipt(unconfirmed).is_ok());
     wait(FULL_MEMPOOL_DEADLINE, "valid candidates committed", || {
-        node.is_task_settled("task-ok")
+        node.has_task("task-ok")
             && node.get_account(&alice_addr).map(|a| a.nonce) == Some(6)
             && node.get_account(&dave_addr).map(|a| a.nonce) == Some(1)
     });

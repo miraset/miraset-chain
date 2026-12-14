@@ -4,7 +4,7 @@ use miraset_chain::consensus::{
     GuardIdentity, GuardedNetwork, GuardedSigner, OpenMode, SafetyHalt, SigningGuard,
 };
 use miraset_chain::core::types::{
-    AllowanceAction, ComputeReceipt, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
+    ComputeReceipt, EscrowReserve, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
     WorkerBondAction,
 };
 use miraset_chain::crypto::{PqPublicKey, PqSigningKey};
@@ -1077,43 +1077,66 @@ async fn run_devnet_demo() {
     bond_tx.sign_with(&worker_owner_key, network_id, true);
     node.submit_transaction(bond_tx)
         .expect("Worker registration failed");
-    // Alice allows the coordinator to charge her up to 1 000 (her nonce 1; nonce 0 was the
-    // transfer above).
-    let mut allow = Transaction::new(&alice_addr, 1, "system:allowance", 0, 10);
-    allow.payload = AllowanceAction {
-        coordinator: coordinator_key.address(),
-        amount: 1_000,
-    }
-    .to_bytes()
-    .expect("allowance payload");
-    // Alice's key is not committed yet (her transfer is still pending), so carry it again.
-    allow.sign_with(&alice_key, network_id, true);
-    node.submit_transaction(allow)
-        .expect("Allowance submission failed");
-    let coordinator_hex = coordinator_key.address();
     for _ in 0..100 {
-        if node.get_worker("worker_4090").is_some()
-            && node.allowance(&alice_addr, &coordinator_hex) > 0
-        {
+        if node.get_worker("worker_4090").is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Alice locks 500 for the job (nonce 1; nonce 0 was the transfer). Payment waits until
+    // the challenge window closes and the epoch is finalized.
+    let task_id = "inference_task_gpt_oss_1";
+    let model = "sha256:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069";
+    let request_hash = format!("req:{task_id}");
+    let mut escrow = Transaction::new(&alice_addr, 1, "system:escrow", 500, 10);
+    escrow.payload = EscrowReserve {
+        job_id: task_id.into(),
+        max_tokens: 250,
+        model_id: model.into(),
+        request_hash: request_hash.clone(),
+        assigned_worker: "worker_4090".into(),
+    }
+    .to_bytes()
+    .expect("escrow payload");
+    escrow.sign_with(&alice_key, network_id, true);
+    node.submit_transaction(escrow)
+        .expect("Escrow submission failed");
+    for _ in 0..100 {
+        if node.get_escrow(task_id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
     let mut receipt1 = ComputeReceipt::new(
-        "inference_task_gpt_oss_1",
+        task_id,
         &alice_addr,
         "worker_4090",
         "coordinator_east",
-        "sha256:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069",
-        "receipt-anchor:0x892a71f0923058b73a4cf02",
+        model,
+        "receipt-anchor",
         250,
         500,
         500,
     );
+    receipt1.epoch_id = node
+        .get_current_epoch()
+        .map(|epoch| epoch.epoch_id)
+        .unwrap_or(0);
+    receipt1.worker_pubkey = worker_owner_key.public_key().to_hex();
+    receipt1.request_hash = request_hash;
+    receipt1.response_stream_hash = format!("resp:{task_id}");
+    receipt1.price_per_token = 2;
+    receipt1.timestamp_start = now;
+    receipt1.timestamp_end = now;
+    receipt1.seal_anchor();
     receipt1.sign_with(&coordinator_key, network_id);
     receipt1.sign_as_worker(&worker_owner_key, network_id);
     println!(
-        "    - Worker: {} completed task '{}' (250 tokens; Alice pays 500 to the worker's owner)",
+        "    - Worker: {} anchored task '{}' (250 tokens; 500 stays in escrow until finalization)",
         receipt1.worker_id, receipt1.task_id
     );
     node.submit_receipt(receipt1)

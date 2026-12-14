@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
-use common::pocc::Pocc;
+use common::pocc::{Pocc, wait_epoch_over};
 
 fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -57,16 +57,12 @@ fn test_node_consensus_with_durable_redb() {
         node.get_worker("worker_gpu_redb").is_some()
     });
 
-    // Alice allows the coordinator to charge her, then a signed transfer and a 250-token
-    // receipt (cost 500) she pays.
+    // Alice locks the 250-token job (cost 500), then a signed transfer and the receipt.
     assert!(
-        node.submit_transaction(pocc.allow(&alice_key, 0, 500))
+        node.submit_transaction(pocc.reserve(&alice_key, 0, "redb_task_01", 500, 250))
             .is_ok()
     );
-    let coordinator = common::pocc::address(&pocc.coordinator);
-    wait_for("allowance", || {
-        node.allowance(&alice_addr, &coordinator) == 500
-    });
+    wait_for("escrow", || node.get_escrow("redb_task_01").is_some());
     let mut tx = Transaction::new(&alice_addr, 1, "bob", 2_000, 100);
     tx.sign_with(&alice_key, node.network_id(), true);
     assert!(node.submit_transaction(tx).is_ok());
@@ -75,16 +71,18 @@ fn test_node_consensus_with_durable_redb() {
             .is_ok()
     );
     wait_for("transfer and receipt", || {
-        node.is_task_settled("redb_task_01")
-            && node.get_account("bob").map(|a| a.balance) == Some(2_500)
+        node.has_task("redb_task_01") && node.get_account("bob").map(|a| a.balance) == Some(2_500)
     });
+    wait_epoch_over(&node);
+    assert!(node.submit_transaction(pocc.close_epoch(0, 0)).is_ok());
+    wait_for("finalized", || node.is_task_settled("redb_task_01"));
 
-    // Initial 20_000 - allowance fee(1) - transfer(2_000 + 100) - job cost(500) = 17_399
+    // Initial 20_000 - escrow fee(1) - transfer(2_000 + 100) - job cost(500) = 17_399
     assert_eq!(node.get_account(&alice_addr).unwrap().balance, 17_399);
     let worker = node
         .get_worker("worker_gpu_redb")
         .expect("worker not found");
-    assert_eq!((worker.completed_tasks, worker.epoch_tokens), (1, 250));
+    assert_eq!((worker.completed_tasks, worker.epoch_tokens), (1, 0));
 
     let highest_qc_block = node.highest_committed_block();
     assert!(highest_qc_block.is_some());
@@ -111,7 +109,7 @@ fn test_node_consensus_with_durable_redb() {
         .get_worker("worker_gpu_redb")
         .expect("reloaded worker not found");
     assert_eq!(reloaded_worker.completed_tasks, 1);
-    assert_eq!(reloaded_worker.epoch_tokens, 250);
+    assert_eq!(reloaded_worker.epoch_tokens, 0);
 
     drop(node2);
 
