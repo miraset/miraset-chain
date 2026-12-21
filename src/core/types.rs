@@ -1857,6 +1857,39 @@ pub struct WorkerInfo {
     pub penalized_epoch: u64,
 }
 
+/// Slash records kept per worker; older ones are dropped first (bounds state growth).
+pub const MAX_SLASH_HISTORY: usize = 32;
+/// Longest governance slash `reason`, in bytes: it is kept in the slash history.
+pub const MAX_SLASH_REASON_BYTES: usize = 256;
+
+/// Why a worker was penalized.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlashCause {
+    /// `WorkerBondAction::Slash` by a genesis governance key.
+    Governance { reason: String },
+    /// An upheld challenge against one of the worker's receipts (SOW §8.3).
+    Challenge {
+        task_id: String,
+        reason: ChallengeReason,
+    },
+}
+
+/// One applied penalty, recorded in committed state (`slashes:{worker_id}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashRecord {
+    /// Accounting epoch the penalty applied to (`WorkerInfo::penalized_epoch`).
+    pub epoch_id: u64,
+    /// Block proposer time, Unix milliseconds.
+    pub block_time_ms: u64,
+    /// Bond burned; 0 when nothing was left to burn (the compute score is still zeroed).
+    pub amount: u64,
+    /// Active stake and unbonding bond left after the slash.
+    pub stake_after: u64,
+    pub unbonding_after: u64,
+    pub cause: SlashCause,
+}
+
 impl WorkerInfo {
     pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json::to_vec(self)

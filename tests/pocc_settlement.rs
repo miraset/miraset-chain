@@ -482,6 +482,67 @@ fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
     assert!(node.is_task_settled("before-unbond"));
 }
 
+/// With a governance cap so low the 10% penalty rounds to zero, an upheld challenge burns
+/// nothing but still marks the penalty and is recorded with `amount: 0`.
+#[test]
+fn test_upheld_challenge_with_nothing_to_burn_is_recorded_as_zero() {
+    use miraset_chain::core::types::{ChallengeReason, MIN_WORKER_BOND, SlashCause};
+
+    let mut pocc = Pocc::new("worker-zero-slash", 180);
+    let client_key = key(181);
+    let client = address(&client_key);
+    let coordinator = address(&pocc.coordinator);
+    let params = miraset_chain::core::types::ProtocolParams {
+        // MIN_WORKER_BOND * 1 / 10_000 rounds to 0.
+        max_slash_bps: 1,
+        ..pocc.params()
+    };
+    let node = start_params(
+        &mut pocc,
+        &client,
+        &[(coordinator.as_str(), 1_000)],
+        &params,
+    );
+    assert!(node.submit_transaction(pocc.register(0)).is_ok());
+    wait("worker registered", || {
+        node.get_worker(&pocc.worker_id).is_some()
+    });
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    assert!(
+        node.submit_transaction(pocc.reserve(&client_key, 0, "zero", cost, TOKENS))
+            .is_ok()
+    );
+    wait("escrow", || node.get_escrow("zero").is_some());
+    assert!(
+        node.submit_receipt(pocc.receipt("zero", &client, TOKENS))
+            .is_ok()
+    );
+    wait("anchored", || node.has_task("zero"));
+
+    assert!(
+        node.submit_transaction(pocc.challenge(
+            &pocc.coordinator,
+            0,
+            "zero",
+            ChallengeReason::CoordinatorRetract
+        ))
+        .is_ok()
+    );
+    wait("penalty marked", || {
+        node.get_worker(&pocc.worker_id)
+            .is_some_and(|w| w.penalty_marked)
+    });
+    let worker = node.get_worker(&pocc.worker_id).unwrap();
+    assert_eq!(worker.stake, MIN_WORKER_BOND);
+    let slashes = node.get_worker_slashes(&pocc.worker_id).unwrap();
+    assert_eq!(slashes.len(), 1);
+    assert_eq!(
+        (slashes[0].amount, slashes[0].stake_after),
+        (0, MIN_WORKER_BOND)
+    );
+    assert!(matches!(slashes[0].cause, SlashCause::Challenge { .. }));
+}
+
 /// An unproven challenge does nothing. A coordinator retract is proven (SOW §8.3): the bond
 /// loses the 10% base, the job is not paid, and the whole prepay is refunded.
 #[test]
@@ -552,6 +613,18 @@ fn test_upheld_challenge_refunds_escrow_and_slashes_ten_percent() {
         node.get_worker(&pocc.worker_id).map(|w| w.stake) == Some(MIN_WORKER_BOND - penalty)
     });
     assert!(!node.get_worker(&pocc.worker_id).unwrap().active);
+    // Only the upheld challenge is on record, with its task and reason.
+    let slashes = node.get_worker_slashes(&pocc.worker_id).unwrap();
+    assert_eq!(slashes.len(), 1);
+    assert_eq!(slashes[0].amount, penalty);
+    assert_eq!(slashes[0].stake_after, MIN_WORKER_BOND - penalty);
+    assert_eq!(
+        slashes[0].cause,
+        miraset_chain::core::types::SlashCause::Challenge {
+            task_id: "disputed".to_string(),
+            reason: ChallengeReason::CoordinatorRetract,
+        }
+    );
 
     close_epoch_0(&node, &pocc, 0);
     assert!(!node.is_task_settled("disputed"));

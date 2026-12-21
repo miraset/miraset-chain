@@ -10,8 +10,9 @@ use super::signatures::SignatureCheck;
 use crate::core::key_rotation::{is_rotation, rotation_target};
 use crate::core::types::{
     AccountState, AllowanceAction, ChallengeAction, ComputeReceipt, EpochInfo, EpochRewardConfig,
-    EpochStatus, EscrowCancel, EscrowReserve, EscrowStatus, JobEscrow, MIN_WORKER_BOND, NetworkId,
-    PendingJob, ProtocolParams, Transaction, WorkerBondAction, WorkerInfo, challenge_upheld,
+    EpochStatus, EscrowCancel, EscrowReserve, EscrowStatus, JobEscrow, MAX_SLASH_HISTORY,
+    MAX_SLASH_REASON_BYTES, MIN_WORKER_BOND, NetworkId, PendingJob, ProtocolParams, SlashCause,
+    SlashRecord, Transaction, WorkerBondAction, WorkerInfo, challenge_upheld,
     challenge_window_open, compute_state_commitment, receipt_finalize_deadline, submit_window_open,
     worker_slash_amount,
 };
@@ -36,6 +37,8 @@ pub(super) struct BlockExecution {
     /// Shared, so the per-system-call trial copy of this execution does not copy ~2 KB keys.
     local_keys: BTreeMap<String, Arc<PqPublicKey>>,
     local_workers: BTreeMap<String, WorkerInfo>,
+    /// Slash histories changed in this block: worker id -> records, oldest first.
+    local_slashes: BTreeMap<String, Vec<SlashRecord>>,
     local_tasks: BTreeSet<String>,
     /// Allowances changed in this block: `(client, coordinator)` -> remaining.
     local_allowances: BTreeMap<(String, String), u64>,
@@ -74,6 +77,7 @@ impl BlockExecution {
             local_accounts: BTreeMap::new(),
             local_keys: BTreeMap::new(),
             local_workers: BTreeMap::new(),
+            local_slashes: BTreeMap::new(),
             local_tasks: BTreeSet::new(),
             local_allowances: BTreeMap::new(),
             local_escrows: BTreeMap::new(),
@@ -269,6 +273,47 @@ impl BlockExecution {
             .or_else(|| MirasetApp::read_worker(tree, id))
     }
 
+    /// Burn the normative penalty from `worker`, mark its compute score for zeroing in the
+    /// current epoch and append the slash to its history. `amount` is `None` when nothing can
+    /// be burned; the penalty mark and the record (with amount 0) still apply.
+    fn penalize<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        worker: &mut WorkerInfo,
+        amount: Option<u64>,
+        cause: SlashCause,
+    ) {
+        let burned = amount.unwrap_or(0);
+        if amount.is_some() {
+            apply_slash(worker, burned);
+        }
+        worker.penalty_marked = true;
+        worker.penalized_epoch = self.current_epoch.epoch_id;
+        let record = SlashRecord {
+            epoch_id: self.current_epoch.epoch_id,
+            block_time_ms: self.block_time_ms,
+            amount: burned,
+            stake_after: worker.stake,
+            unbonding_after: worker.unbonding,
+            cause,
+        };
+        let history = push_bounded(self.slash_history(tree, &worker.worker_id), record);
+        self.local_slashes.insert(worker.worker_id.clone(), history);
+    }
+
+    fn slash_history<K: KVStore>(
+        &self,
+        tree: &Tree<'_, '_, K>,
+        worker_id: &str,
+    ) -> Vec<SlashRecord> {
+        if let Some(history) = self.local_slashes.get(worker_id) {
+            return history.clone();
+        }
+        tree.app_state(&MirasetApp::slash_history_key(worker_id))
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
     /// Apply one transaction: sender signature, nonce and funds, then its effect. After a
     /// failure (`None`) the state may be partly changed; use [`Self::try_transaction`] to try a
     /// candidate.
@@ -427,7 +472,11 @@ impl BlockExecution {
                 // Only a genesis governance key may slash (TODO 8.5.1); before this anyone could
                 // burn any worker's bond. The amount is the 10% base, capped by governance,
                 // never the caller's number (ADR-0007, SOW §5.3).
-                if !self.params.is_governance(&tx.sender) || tx.amount != 0 || reason.is_empty() {
+                if !self.params.is_governance(&tx.sender)
+                    || tx.amount != 0
+                    || reason.is_empty()
+                    || reason.len() > MAX_SLASH_REASON_BYTES
+                {
                     return None;
                 }
                 let mut worker = self.take_worker(tree, &worker_id)?;
@@ -436,9 +485,12 @@ impl BlockExecution {
                 if slash_amount != 0 && slash_amount != amount {
                     return None;
                 }
-                apply_slash(&mut worker, amount);
-                worker.penalty_marked = true;
-                worker.penalized_epoch = self.current_epoch.epoch_id;
+                self.penalize(
+                    tree,
+                    &mut worker,
+                    Some(amount),
+                    SlashCause::Governance { reason },
+                );
                 self.local_workers.insert(worker_id, worker);
             }
             WorkerBondAction::ReportCapacity {
@@ -560,13 +612,13 @@ impl BlockExecution {
         }
         job.challenged = true;
         if let Some(mut worker) = self.take_worker(tree, &job.worker_id) {
-            if let Some(amount) =
-                worker_slash_amount(worker.stake, worker.unbonding, self.params.max_slash_bps)
-            {
-                apply_slash(&mut worker, amount);
-            }
-            worker.penalty_marked = true;
-            worker.penalized_epoch = self.current_epoch.epoch_id;
+            let amount =
+                worker_slash_amount(worker.stake, worker.unbonding, self.params.max_slash_bps);
+            let cause = SlashCause::Challenge {
+                task_id: job.task_id.clone(),
+                reason: action.reason.clone(),
+            };
+            self.penalize(tree, &mut worker, amount, cause);
             self.local_workers.insert(job.worker_id.clone(), worker);
         }
         self.put(MirasetApp::task_key(&job.task_id), b"challenged".to_vec());
@@ -985,6 +1037,10 @@ impl BlockExecution {
             self.put(MirasetApp::job_key(&task_id), val);
         }
 
+        for (w_id, history) in std::mem::take(&mut self.local_slashes) {
+            let val = serde_json::to_vec(&history).ok()?;
+            self.put(MirasetApp::slash_history_key(&w_id), val);
+        }
         // Apply worker and then account updates in deterministic BTreeMap order
         for (w_id, worker) in std::mem::take(&mut self.local_workers) {
             let val = serde_json::to_vec(&worker).ok()?;
@@ -1037,6 +1093,14 @@ fn has_uppercase(address: &str) -> bool {
     address.bytes().any(|b| b.is_ascii_uppercase())
 }
 
+/// Append `record`, keeping only the newest `MAX_SLASH_HISTORY` entries.
+fn push_bounded(mut history: Vec<SlashRecord>, record: SlashRecord) -> Vec<SlashRecord> {
+    history.push(record);
+    let excess = history.len().saturating_sub(MAX_SLASH_HISTORY);
+    history.drain(..excess);
+    history
+}
+
 /// Burn `amount` from active stake, then from bond still unbonding.
 fn apply_slash(worker: &mut WorkerInfo, amount: u64) {
     let from_stake = amount.min(worker.stake);
@@ -1063,4 +1127,56 @@ fn capacity_scoring_worker(worker: &WorkerInfo, epoch_id: u64) -> WorkerInfo {
         scoring.epoch_tokens = 0;
     }
     scoring
+}
+
+#[cfg(test)]
+mod slash_history_tests {
+    use super::*;
+
+    fn record(epoch_id: u64) -> SlashRecord {
+        SlashRecord {
+            epoch_id,
+            block_time_ms: epoch_id,
+            amount: 1,
+            stake_after: 0,
+            unbonding_after: 0,
+            cause: SlashCause::Governance {
+                reason: "test".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn push_bounded_keeps_the_newest_records_oldest_first() {
+        let mut history = Vec::new();
+        for epoch in 0..(MAX_SLASH_HISTORY as u64 + 5) {
+            history = push_bounded(history, record(epoch));
+        }
+        assert_eq!(history.len(), MAX_SLASH_HISTORY);
+        assert_eq!(history.first().map(|r| r.epoch_id), Some(5));
+        assert_eq!(
+            history.last().map(|r| r.epoch_id),
+            Some(MAX_SLASH_HISTORY as u64 + 4)
+        );
+    }
+
+    #[test]
+    fn push_bounded_below_the_cap_keeps_everything() {
+        let history = push_bounded(vec![record(1)], record(2));
+        assert_eq!(
+            history.iter().map(|r| r.epoch_id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn slash_cause_serializes_with_a_kind_tag() {
+        let json = serde_json::to_value(SlashCause::Challenge {
+            task_id: "t".to_string(),
+            reason: crate::core::types::ChallengeReason::HashMismatch,
+        })
+        .unwrap_or_default();
+        assert_eq!(json["kind"], "challenge");
+        assert_eq!(json["task_id"], "t");
+    }
 }

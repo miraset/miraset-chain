@@ -169,6 +169,13 @@ impl MirasetApp {
         key
     }
 
+    /// Recent slash records of one worker (`Vec<SlashRecord>`, oldest first).
+    pub fn slash_history_key(worker_id: &str) -> Vec<u8> {
+        let mut key = b"slashes:".to_vec();
+        key.extend_from_slice(worker_id.as_bytes());
+        key
+    }
+
     pub fn task_key(task_id: &str) -> Vec<u8> {
         let mut key = b"task:".to_vec();
         key.extend_from_slice(task_id.as_bytes());

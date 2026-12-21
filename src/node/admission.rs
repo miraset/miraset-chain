@@ -209,6 +209,11 @@ pub fn check_system_transaction(
                 WorkerBondAction::Slash { reason, .. } if reason.is_empty() => {
                     Err(AdmissionError::Invalid("slash requires a reason"))
                 }
+                WorkerBondAction::Slash { reason, .. }
+                    if reason.len() > crate::core::types::MAX_SLASH_REASON_BYTES =>
+                {
+                    Err(AdmissionError::Invalid("slash reason too long"))
+                }
                 WorkerBondAction::Slash { .. } => Ok(()),
                 WorkerBondAction::ReportCapacity { .. } if tx.amount != 0 => {
                     Err(AdmissionError::Invalid("capacity report carries no amount"))
@@ -761,6 +766,29 @@ mod tests {
             payload.clone()
         )));
         assert!(!ok(&tx(&governance, "system:worker_registry", 7, payload)));
+        // The reason is kept in the slash history, so its length is capped.
+        let slash_with = |reason: String| {
+            WorkerBondAction::Slash {
+                worker_id: "w".into(),
+                slash_amount: 0,
+                reason,
+            }
+            .to_bytes()
+            .unwrap()
+        };
+        let max = crate::core::types::MAX_SLASH_REASON_BYTES;
+        assert!(ok(&tx(
+            &governance,
+            "system:worker_registry",
+            0,
+            slash_with("r".repeat(max))
+        )));
+        assert!(!ok(&tx(
+            &governance,
+            "system:worker_registry",
+            0,
+            slash_with("r".repeat(max + 1))
+        )));
         assert!(!ok(&tx(
             &stranger,
             "system:worker_registry",

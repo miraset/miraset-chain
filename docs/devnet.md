@@ -252,6 +252,16 @@ override: recover by bringing back newer chain data (a healthy peer's `db backup
 taken before the restore), then restart. Restoring a backup taken at the current tip (as after
 `db backup` of a stopped node) does not roll anything back.
 
+### State-format changes need a coordinated upgrade
+
+Execution changes that add state enter the state commitment, so every validator must run the
+same version. Example: **slash history** (`slashes:<worker_id>`, `GET /v1/workers/{id}/slashes`,
+2026-12-21) writes a record on every governance slash and upheld challenge, and a governance
+slash `reason` longer than 256 bytes is now invalid. A mix of old and new validators computes
+different state roots at the first block with a slash and stops finalizing. A chain whose history
+already contains a slash also fails to replay on the new binary. Upgrade all validators together,
+or reset the devnet (`devnet-init`). There is no activation height.
+
 ## Known limitations
 
 - **Block rate:** a leader proposes an empty block at most once per second (heartbeat) and a

@@ -21,7 +21,7 @@ use crate::consensus::SafetyHalt;
 use crate::core::key_rotation::is_rotation;
 use crate::core::types::{
     AccountState, BlockPayload, CommitEvent, ComputeReceipt, EpochInfo, JobEscrow, NetworkId,
-    ProtocolParams, Transaction, WorkerInfo, compute_state_commitment,
+    ProtocolParams, SlashRecord, Transaction, WorkerInfo, compute_state_commitment,
 };
 use crate::mempool::Mempool;
 use crate::node::admission::{self, AdmissionError};
@@ -583,6 +583,19 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         let snapshot = self.block_tree_camera().snapshot();
         let raw = snapshot.committed_app_state(&MirasetApp::worker_key(worker_id))?;
         WorkerInfo::from_bytes(&raw).ok()
+    }
+
+    /// Recent slash records of a worker from one committed snapshot, oldest first (at most
+    /// `MAX_SLASH_HISTORY`); empty when it was never slashed, `None` when no such worker exists.
+    pub fn get_worker_slashes(&self, worker_id: &str) -> Option<Vec<SlashRecord>> {
+        let snapshot = self.block_tree_camera().snapshot();
+        snapshot.committed_app_state(&MirasetApp::worker_key(worker_id))?;
+        Some(
+            snapshot
+                .committed_app_state(&MirasetApp::slash_history_key(worker_id))
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default(),
+        )
     }
 
     /// Read the currently active accounting epoch from the committed state.

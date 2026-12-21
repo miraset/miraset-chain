@@ -334,6 +334,26 @@ async fn test_rpc_worker_and_block_query() {
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // Its slash history is 404 too, not an empty list.
+    let req = Request::builder()
+        .uri("/v1/workers/unknown_worker/slashes")
+        .method("GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // A registered worker that was never slashed has an empty history.
+    let req = Request::builder()
+        .uri(format!("/v1/workers/{}/slashes", pocc().worker_id))
+        .method("GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let slashes: ApiResponse<Vec<miraset_chain::core::types::SlashRecord>> =
+        serde_json::from_slice(&body).unwrap();
+    assert_eq!(slashes.data, Some(vec![]));
 
     // Query latest block
     let req = Request::builder()

@@ -24,6 +24,7 @@ experimental/devnet-only до прийняття протокольного ADR-
 Ключі стану (формат у `KVStore`):
 - `acc:<address>` → `AccountState{balance, nonce}`
 - `worker:<worker_id>` → `WorkerInfo{stake, completed_tasks, epoch_tokens, owner_address, active, unbonding, vram_gib, uptime_bps, …}`
+- `slashes:<worker_id>` → `Vec<SlashRecord>` (останні 32 slash-и, найстаріший першим; пишеться governance `Slash` і upheld challenge)
 - `task:<task_id>` → `settled` (маркер anti-replay)
 - `allowance:<client>:<coordinator_lower>` → `u64` (залишок дозволу списання; 0 = видалено)
 - `epoch:current`, `epoch:info:<epoch_id>` → `EpochInfo`

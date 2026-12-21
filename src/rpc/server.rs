@@ -243,6 +243,10 @@ where
         .route("/v1/health", get(health_handler))
         .route("/v1/accounts/{address}", get(get_account_handler))
         .route("/v1/workers/{worker_id}", get(get_worker_handler))
+        .route(
+            "/v1/workers/{worker_id}/slashes",
+            get(get_worker_slashes_handler),
+        )
         .route("/v1/epochs/current", get(get_current_epoch_handler))
         .route("/v1/epochs/{epoch_id}", get(get_epoch_handler))
         .route("/v1/tasks/{task_id}", get(get_task_handler))
@@ -471,6 +475,27 @@ where
         Some(worker) => (
             StatusCode::OK,
             Json(ApiResponse::ok(worker).with_meta(meta)),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::err("Worker not found in committed state").with_meta(meta)),
+        ),
+    }
+}
+
+async fn get_worker_slashes_handler<K, N>(
+    State(state): State<RpcState<K, N>>,
+    Path(worker_id): Path<String>,
+) -> impl IntoResponse
+where
+    K: KVStore + Send + Sync + 'static,
+    N: Network + Send + Sync + 'static,
+{
+    let meta = read_meta(&state);
+    match state.node.get_worker_slashes(&worker_id) {
+        Some(slashes) => (
+            StatusCode::OK,
+            Json(ApiResponse::ok(slashes).with_meta(meta)),
         ),
         None => (
             StatusCode::NOT_FOUND,

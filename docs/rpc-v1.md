@@ -29,6 +29,7 @@ document records the engineering contract chosen for the devnet, not a productio
 | `POST /v1/receipts` | submit a `ComputeReceipt` co-signed by a genesis coordinator and the worker, each over `domain ‖ network_id (32 bytes) ‖ version ‖ fields` (`MIRASET:RECEIPT:SIGN:v4` / `MIRASET:RECEIPT:WORKER:v4`; the fields include the coordinator's address; see [Network id](#network-id)) | `202 {status: "pending", id: "<task_id>"}` |
 | `GET /v1/accounts/{address}` | committed balance and nonce | `200`, `404` if absent |
 | `GET /v1/workers/{id}` | committed worker record | `200`, `404` |
+| `GET /v1/workers/{id}/slashes` | the worker's recent slashes, oldest first, at most 32 (`MAX_SLASH_HISTORY`; older ones are dropped): `[{epoch_id, block_time_ms, amount, stake_after, unbonding_after, cause}]`, `cause` = `{kind: "governance", reason}` or `{kind: "challenge", task_id, reason}`; `amount` is 0 when an upheld challenge found nothing left to burn; a governance `reason` is 1–256 bytes. Empty list if never slashed | `200`, `404` if no such worker |
 | `GET /v1/epochs/current`, `/v1/epochs/{id}` | committed epoch | `200`, `404` |
 | `GET /v1/tasks/{task_id}` | `{task_id, settled}`: whether a receipt for the task committed; unknown tasks are `settled: false`, which on a stale node can be a false negative | `200` |
 | `GET /v1/blocks/latest` | `{highest_committed_block, height}` from one snapshot | `200` |

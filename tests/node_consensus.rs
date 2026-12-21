@@ -318,6 +318,26 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
         (worker.stake, worker.unbonding, worker.active),
         (0, 450, false)
     );
+    // The slash is on record; the refused rogue and wrong-amount slashes are not.
+    let slashes = node.get_worker_slashes("gpu_worker_pro").unwrap();
+    assert_eq!(slashes.len(), 1);
+    assert_eq!(
+        (
+            slashes[0].amount,
+            slashes[0].stake_after,
+            slashes[0].unbonding_after,
+            slashes[0].epoch_id
+        ),
+        (50, 0, 450, worker.penalized_epoch)
+    );
+    assert!(slashes[0].block_time_ms > 0);
+    assert_eq!(
+        slashes[0].cause,
+        miraset_chain::core::types::SlashCause::Governance {
+            reason: "task_timeout_delivery_failure".to_string()
+        }
+    );
+    assert_eq!(node.get_worker_slashes("no_such_worker"), None);
 
     // 6. A larger caller amount is still not a slash.
     let mut big =
