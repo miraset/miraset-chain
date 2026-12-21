@@ -319,7 +319,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
         (0, 450, false)
     );
     // The slash is on record; the refused rogue and wrong-amount slashes are not.
-    let slashes = node.get_worker_slashes("gpu_worker_pro").unwrap();
+    let slashes = node.get_worker_slashes("gpu_worker_pro").unwrap().unwrap();
     assert_eq!(slashes.len(), 1);
     assert_eq!(
         (
@@ -337,7 +337,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
             reason: "task_timeout_delivery_failure".to_string()
         }
     );
-    assert_eq!(node.get_worker_slashes("no_such_worker"), None);
+    assert_eq!(node.get_worker_slashes("no_such_worker").unwrap(), None);
 
     // 6. A larger caller amount is still not a slash.
     let mut big =

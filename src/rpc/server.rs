@@ -493,14 +493,21 @@ where
 {
     let meta = read_meta(&state);
     match state.node.get_worker_slashes(&worker_id) {
-        Some(slashes) => (
+        Ok(Some(slashes)) => (
             StatusCode::OK,
             Json(ApiResponse::ok(slashes).with_meta(meta)),
         ),
-        None => (
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(ApiResponse::err("Worker not found in committed state").with_meta(meta)),
         ),
+        Err(error) => {
+            tracing::error!(?worker_id, %error, "stored slash history does not decode");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::err("Slash history unreadable").with_meta(meta)),
+            )
+        }
     }
 }
 

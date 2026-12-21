@@ -586,16 +586,23 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
     }
 
     /// Recent slash records of a worker from one committed snapshot, oldest first (at most
-    /// `MAX_SLASH_HISTORY`); empty when it was never slashed, `None` when no such worker exists.
-    pub fn get_worker_slashes(&self, worker_id: &str) -> Option<Vec<SlashRecord>> {
+    /// `MAX_SLASH_HISTORY`); empty when it was never slashed, `Ok(None)` when no such worker
+    /// exists, `Err` when the stored history does not decode (never shown as empty).
+    pub fn get_worker_slashes(
+        &self,
+        worker_id: &str,
+    ) -> Result<Option<Vec<SlashRecord>>, serde_json::Error> {
         let snapshot = self.block_tree_camera().snapshot();
-        snapshot.committed_app_state(&MirasetApp::worker_key(worker_id))?;
-        Some(
-            snapshot
-                .committed_app_state(&MirasetApp::slash_history_key(worker_id))
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
-                .unwrap_or_default(),
-        )
+        if snapshot
+            .committed_app_state(&MirasetApp::worker_key(worker_id))
+            .is_none()
+        {
+            return Ok(None);
+        }
+        match snapshot.committed_app_state(&MirasetApp::slash_history_key(worker_id)) {
+            Some(raw) => serde_json::from_slice(&raw).map(Some),
+            None => Ok(Some(Vec::new())),
+        }
     }
 
     /// Read the currently active accounting epoch from the committed state.

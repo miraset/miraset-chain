@@ -534,7 +534,7 @@ fn test_upheld_challenge_with_nothing_to_burn_is_recorded_as_zero() {
     });
     let worker = node.get_worker(&pocc.worker_id).unwrap();
     assert_eq!(worker.stake, MIN_WORKER_BOND);
-    let slashes = node.get_worker_slashes(&pocc.worker_id).unwrap();
+    let slashes = node.get_worker_slashes(&pocc.worker_id).unwrap().unwrap();
     assert_eq!(slashes.len(), 1);
     assert_eq!(
         (slashes[0].amount, slashes[0].stake_after),
@@ -614,7 +614,7 @@ fn test_upheld_challenge_refunds_escrow_and_slashes_ten_percent() {
     });
     assert!(!node.get_worker(&pocc.worker_id).unwrap().active);
     // Only the upheld challenge is on record, with its task and reason.
-    let slashes = node.get_worker_slashes(&pocc.worker_id).unwrap();
+    let slashes = node.get_worker_slashes(&pocc.worker_id).unwrap().unwrap();
     assert_eq!(slashes.len(), 1);
     assert_eq!(slashes[0].amount, penalty);
     assert_eq!(slashes[0].stake_after, MIN_WORKER_BOND - penalty);

@@ -301,6 +301,10 @@ impl BlockExecution {
         self.local_slashes.insert(worker.worker_id.clone(), history);
     }
 
+    /// History as this block has left it. An entry that does not decode starts a fresh
+    /// history: rejecting the slash would make the worker unslashable for good, and every
+    /// validator reads the same bytes, so the outcome stays deterministic. The RPC read path
+    /// reports such an entry as an error instead of hiding it.
     fn slash_history<K: KVStore>(
         &self,
         tree: &Tree<'_, '_, K>,
