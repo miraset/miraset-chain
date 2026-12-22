@@ -191,7 +191,10 @@ fn test_transfers_commit_promptly_with_a_crashed_validator() {
 #[test]
 fn test_min_block_interval_limits_blocks_even_with_work() {
     const LIMIT: Duration = Duration::from_millis(500);
-    const SENDERS: u8 = 40;
+    // Enough for work in every view, few enough that a debug build is limited by `LIMIT` and not
+    // by verifying signatures: with 40 senders a block of 200 transfers took 1.3 s to build and
+    // validate on a loaded machine, and the lower bound measured that instead (2026-12-22).
+    const SENDERS: u8 = 8;
     let senders: Vec<PqSigningKey> = (0..SENDERS).map(|i| account(100 + i)).collect();
     let addrs: Vec<String> = senders.iter().map(address).collect();
     let validator = key(60);
