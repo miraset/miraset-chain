@@ -27,6 +27,11 @@ Environment="DATA_DIR=/var/lib/miraset"
 Environment="GUARD=/var/lib/miraset-guard/signing-guard.redb"
 Environment="P2P_ADDR=0.0.0.0:9948"
 Environment="RPC_ADDR=127.0.0.1:8545"
+# Submissions need a token from this file (`miraset-chain rpc-key --name <client>`; install it
+# root:miraset 0640). The unit does not start without it: open submissions are for devnets.
+Environment="RPC_API_KEYS=/etc/miraset/rpc-keys"
+# Reads per second and client; without the flag reads are unlimited.
+Environment="RPC_READ_RATE=50"
 
 ExecStart=/usr/local/bin/miraset-chain start \
     --genesis ${GENESIS} \
@@ -34,11 +39,37 @@ ExecStart=/usr/local/bin/miraset-chain start \
     --data-dir ${DATA_DIR} \
     --signing-guard ${GUARD} \
     --p2p-addr ${P2P_ADDR} \
-    --rpc-addr ${RPC_ADDR}
+    --rpc-addr ${RPC_ADDR} \
+    --rpc-api-keys ${RPC_API_KEYS} \
+    --rpc-read-rate ${RPC_READ_RATE}
 
 Restart=on-failure
 # Do NOT auto-restart after a consensus safety halt, which exits with code 3.
 RestartPreventExitStatus=3
+# SIGTERM drains for 2 s and then joins consensus; leave room before SIGKILL.
+TimeoutStopSec=60
+
+# Sandbox: only the listed paths are writable, no privilege gain, no devices, no home.
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/miraset /var/lib/miraset-guard
 
 [Install]
 WantedBy=multi-user.target

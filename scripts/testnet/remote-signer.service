@@ -1,18 +1,29 @@
-# systemd unit for a MIRASET validator remote signer process.
-# Run this on a dedicated host that holds the validator key. The validator host
-# then connects with --remote-signer unix:/run/miraset/signer.sock and has no
-# --key-file.
+# systemd unit for a MIRASET validator signer process. It holds the validator key and its
+# slashing-protection guard, so the network-facing node process holds no key.
 #
-# Place at /etc/systemd/system/miraset-signer.service, then:
+# It runs on the SAME host as the validator and under the SAME user: the node reaches it over a
+# Unix socket (mode 0600) and the signer refuses any peer with another uid. A Unix socket does
+# not work across hosts, not even on a shared (NFS/SSHFS) directory. This separates the key from
+# the node process; it is not high availability and not a separate key host.
+#
+# Place at /etc/systemd/system/miraset-signer.service. The signer never creates its guard
+# implicitly. When an existing validator moves its key here, stop the validator and copy its
+# current guard to GUARD, never a new one. Only for a key that has never signed on this chain,
+# create the guard once:
+#   sudo install -d -o miraset -g miraset -m 0700 /run/miraset
+#   sudo -u miraset miraset-chain signer --genesis /etc/miraset/genesis.json \
+#     --key-file /var/lib/miraset-signer/node0.key \
+#     --signing-guard /var/lib/miraset-signer/signing-guard.redb \
+#     --socket /run/miraset/signer.sock --init-signing-guard      # Ctrl+C once it is serving
+# then:
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now miraset-signer
-# The validator host must mount /run/miraset via SSHFS/NFS or a shared volume so
-# both units see the same socket path.
+# In miraset-chain.service replace `--key-file ${KEY_FILE}` with
+# `--remote-signer /run/miraset/signer.sock` (a plain path) and add
+# `Requires=miraset-signer.service` and `After=miraset-signer.service`.
 
 [Unit]
 Description=MIRASET Chain remote signer
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
@@ -28,8 +39,12 @@ Environment="KEY_FILE=/var/lib/miraset-signer/node0.key"
 Environment="GUARD=/var/lib/miraset-signer/signing-guard.redb"
 Environment="SOCKET=/run/miraset/signer.sock"
 
-ExecStartPre=/bin/mkdir -p /run/miraset
-ExecStartPre=/bin/chown miraset:miraset /run/miraset
+# Creates /run/miraset and /var/lib/miraset-signer, owned by User=, on every start.
+RuntimeDirectory=miraset
+RuntimeDirectoryMode=0700
+StateDirectory=miraset-signer
+StateDirectoryMode=0700
+
 ExecStart=/usr/local/bin/miraset-chain signer \
     --genesis ${GENESIS} \
     --key-file ${KEY_FILE} \
@@ -37,7 +52,31 @@ ExecStart=/usr/local/bin/miraset-chain signer \
     --socket ${SOCKET}
 
 Restart=on-failure
+# Exit code 3 is a signer safety halt: investigate before restarting.
 RestartPreventExitStatus=3
+
+# Sandbox: only the listed paths are writable, no privilege gain, no devices, no home.
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# Local socket only: the key process has no network at all.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

@@ -1,7 +1,7 @@
 # Example Prometheus scrape configuration for a real-host MIRASET testnet.
 # Place at /etc/prometheus/prometheus.yml or wherever your Prometheus server
 # reads its config. Assumes RPC ports 8545 are reachable from the Prometheus host
-# (over a private network or through the reverse proxy).
+# over a private network: the example nginx proxy does not serve /metrics.
 #
 # For Docker-based measurement see scripts/devnet/observe/prometheus.yml.
 
@@ -21,7 +21,7 @@ scrape_configs:
           - 'node4.example.com:8545'
         labels:
           network: miraset-testnet
-    # If RPC is behind HTTPS/basic auth, uncomment and configure accordingly.
+    # If you put your own TLS in front of the metrics port:
     # scheme: https
     # tls_config:
     #   insecure_skip_verify: false

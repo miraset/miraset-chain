@@ -54,7 +54,7 @@ SVC="${SERVICE_NAME:-miraset-chain}"
 SUDO="${SUDO:-sudo}"
 WINDOW="${PROGRESS_WINDOW:-60}"
 LAG="${MAX_LAG:-5}"
-SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5)
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5)
 [[ -n "${SSH_KEY:-}" ]] && SSH_OPTS+=("-i" "$SSH_KEY")
 
 ALL_RPCS=""
@@ -69,8 +69,10 @@ done
 # ---------------------------------------------------------------------------
 step() { printf '\n=== %s ===\n' "$*"; }
 
-ssh_to() { # $1 = index
-  ssh "${SSH_OPTS[@]}" "${USER}@${HOSTS[$1]}" "$@"
+ssh_to() { # $1 = index, rest = remote command
+  local host="${HOSTS[$1]}"
+  shift
+  ssh "${SSH_OPTS[@]}" "${USER}@${host}" "$@"
 }
 
 rpc_url() { # $1 = index
