@@ -213,10 +213,9 @@ fn test_only_authorized_paid_worker_signed_receipts_settle() {
         node.get_account(&client).unwrap().balance,
         CLIENT_BALANCE - FEE - cost
     );
-    assert_eq!(
-        node.get_escrow("valid").unwrap().status,
-        miraset_chain::core::types::EscrowStatus::Settled
-    );
+    // The job and escrow records are deleted at settlement; the task status is the permanent
+    // on-chain record (owner decision 2026-12-22).
+    assert_eq!(node.task_status("valid").as_deref(), Some("settled"));
     assert_eq!(
         node.get_account(&pocc.owner_address()).unwrap().balance,
         owner_before + cost + COMPUTE_POOL
@@ -547,7 +546,7 @@ fn test_upheld_challenge_with_nothing_to_burn_is_recorded_as_zero() {
 /// loses the 10% base, the job is not paid, and the whole prepay is refunded.
 #[test]
 fn test_upheld_challenge_refunds_escrow_and_slashes_ten_percent() {
-    use miraset_chain::core::types::{ChallengeReason, EscrowStatus, MIN_WORKER_BOND};
+    use miraset_chain::core::types::{ChallengeReason, MIN_WORKER_BOND};
 
     let mut pocc = Pocc::new("worker-challenge", 170);
     let client_key = key(171);
@@ -628,10 +627,7 @@ fn test_upheld_challenge_refunds_escrow_and_slashes_ten_percent() {
 
     close_epoch_0(&node, &pocc, 0);
     assert!(!node.is_task_settled("disputed"));
-    assert_eq!(
-        node.get_escrow("disputed").unwrap().status,
-        EscrowStatus::Refunded
-    );
+    assert_eq!(node.task_status("disputed").as_deref(), Some("refunded"));
     assert_eq!(
         node.get_account(&client).unwrap().balance,
         CLIENT_BALANCE - FEE
@@ -740,10 +736,8 @@ fn test_unused_open_escrow_is_refunded_or_cancellable() {
     );
 
     close_epoch_0(&node, &pocc, 0);
-    assert_eq!(
-        node.get_escrow("orphan").unwrap().status,
-        EscrowStatus::Refunded
-    );
+    // The refunded orphan escrow's record is deleted; its balance return is asserted below.
+    assert!(node.get_escrow("orphan").is_none());
     assert_eq!(
         node.get_account(&client).unwrap().balance,
         CLIENT_BALANCE - 2 * FEE - FEE

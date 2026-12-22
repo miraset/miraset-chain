@@ -26,16 +26,12 @@ use std::sync::Arc;
 
 const WORKER_IDS_KEY: &[u8] = b"workers:all_ids";
 
-/// What closing an epoch writes for its jobs and escrows: tens of thousands of records that no
-/// later item of the block changes. Kept apart so that trial copies of [`BlockExecution`] share
-/// them.
+/// What closing an epoch writes: the task statuses of settled jobs. Kept apart so that trial
+/// copies of [`BlockExecution`] share them.
 #[derive(Clone, Default)]
 pub(super) struct ClosedRecords {
     /// State writes, unless the block's own updates hold the key.
     writes: BTreeMap<Vec<u8>, Vec<u8>>,
-    /// Records a close visits but leaves as they are. The state commitment covers them (that is
-    /// consensus), but writing the same bytes to the state again would be wasted work.
-    unchanged: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 /// State a block has changed so far. `None` from an `apply_*` method means the item is invalid
@@ -940,7 +936,6 @@ impl BlockExecution {
             timestamp_start: receipt.timestamp_start,
             timestamp_end: receipt.timestamp_end,
             price_per_token: receipt.price_per_token,
-            worker_pubkey: receipt.worker_pubkey.clone(),
             proof_hash: receipt.proof_hash.clone(),
             submitted_at: now_secs,
             challenged: false,
@@ -976,10 +971,15 @@ impl BlockExecution {
         while cursor < end {
             if cursor < job_count {
                 let id = self.index_id(tree, epoch_id, cursor, true)?;
-                self.settle_job(tree, &id, epoch_id)?;
+                if self.settle_job(tree, &id, epoch_id)? {
+                    self.delete_settled_records(&id, true, epoch_id, cursor);
+                }
             } else {
-                let id = self.index_id(tree, epoch_id, cursor - job_count, false)?;
-                self.refund_escrow(tree, &id, epoch_id)?;
+                let seq = cursor - job_count;
+                let id = self.index_id(tree, epoch_id, seq, false)?;
+                if self.refund_escrow(tree, &id, epoch_id)? {
+                    self.delete_settled_records(&id, false, epoch_id, seq);
+                }
             }
             cursor = cursor.checked_add(1)?;
         }
@@ -993,38 +993,38 @@ impl BlockExecution {
 
     /// Pay an unchallenged job from its escrow and refund the rest; refund a challenged job in
     /// full. Verified tokens are counted only here (REWARDS §3.3), so a challenge still excludes
-    /// them. Records that do not need settlement are left as they are.
+    /// them. Returns whether the job reached a final state: the close then deletes the job and
+    /// escrow records and keeps only the task status (owner decision 2026-12-22). Records that
+    /// do not need settlement are left as they are.
     fn settle_job<K: KVStore>(
         &mut self,
         tree: &Tree<'_, '_, K>,
         task_id: &str,
         epoch_id: u64,
-    ) -> Option<()> {
-        let job_key = MirasetApp::job_key(task_id);
-        let (job, stored) = match self.local_jobs.get(task_id) {
-            Some(job) => (job.clone(), None),
+    ) -> Option<bool> {
+        let job = match self.local_jobs.get(task_id) {
+            Some(job) => job.clone(),
             None => {
-                let Some(raw) = tree.app_state(&job_key) else {
-                    return Some(());
+                let Some(raw) = tree.app_state(&MirasetApp::job_key(task_id)) else {
+                    return Some(false);
                 };
                 let Ok(job) = PendingJob::from_bytes(&raw) else {
-                    return Some(());
+                    return Some(false);
                 };
-                (job, Some(raw))
+                job
             }
         };
         if job.epoch_id != epoch_id {
-            return Some(());
+            return Some(false);
         }
-        let Some(mut escrow) = self.escrow(tree, task_id) else {
-            return Some(());
+        let Some(escrow) = self.escrow(tree, task_id) else {
+            return Some(false);
         };
         if escrow.status != EscrowStatus::Reserved {
-            return Some(());
+            return Some(false);
         }
         if job.challenged {
             self.credit(&job.client, tree, escrow.amount)?;
-            escrow.status = EscrowStatus::Refunded;
             self.put_closed(MirasetApp::task_key(task_id), b"refunded".to_vec());
         } else {
             self.credit(&job.owner, tree, job.cost)?;
@@ -1032,7 +1032,6 @@ impl BlockExecution {
             if refund > 0 {
                 self.credit(&job.client, tree, refund)?;
             }
-            escrow.status = EscrowStatus::Settled;
             if let Some(mut worker) = self.take_worker(tree, &job.worker_id) {
                 let penalized = worker.penalty_marked && worker.penalized_epoch == epoch_id;
                 if !penalized {
@@ -1045,42 +1044,51 @@ impl BlockExecution {
             }
             self.put_closed(MirasetApp::task_key(task_id), b"settled".to_vec());
         }
-        self.close_escrow(task_id, &escrow)?;
-        // Not changed by the close. A job this block did change is in `local_jobs` already.
-        if let Some(raw) = stored {
-            Arc::make_mut(&mut self.closed)
-                .unchanged
-                .insert(job_key, raw);
-        }
         self.epoch_modified = true;
-        Some(())
+        Some(true)
     }
 
     /// Return an Open prepay that never received a receipt (REWARDS §6 value conservation).
+    /// Returns whether the escrow is final: the close then deletes its record and index entry.
+    /// A missing record is final already (the job walk deleted it); a Reserved escrow whose job
+    /// is missing is inconsistent and is kept.
     fn refund_escrow<K: KVStore>(
         &mut self,
         tree: &Tree<'_, '_, K>,
         job_id: &str,
         epoch_id: u64,
-    ) -> Option<()> {
-        let Some(mut escrow) = self.escrow(tree, job_id) else {
-            return Some(());
+    ) -> Option<bool> {
+        let Some(escrow) = self.escrow(tree, job_id) else {
+            return Some(true);
         };
-        if escrow.status != EscrowStatus::Open || escrow.epoch_id != epoch_id {
-            return Some(());
+        if escrow.epoch_id != epoch_id {
+            return Some(false);
         }
-        self.credit(&escrow.client, tree, escrow.amount)?;
-        escrow.status = EscrowStatus::Refunded;
-        self.close_escrow(job_id, &escrow)?;
-        Some(())
+        match escrow.status {
+            EscrowStatus::Open => {
+                self.credit(&escrow.client, tree, escrow.amount)?;
+                self.epoch_modified = true;
+                Some(true)
+            }
+            EscrowStatus::Settled | EscrowStatus::Refunded => Some(true),
+            EscrowStatus::Reserved => Some(false),
+        }
     }
 
-    /// Record the final state of an escrow of the epoch being closed.
-    fn close_escrow(&mut self, job_id: &str, escrow: &JobEscrow) -> Option<()> {
-        self.local_escrows.remove(job_id);
-        let value = serde_json::to_vec(escrow).ok()?;
-        self.put_closed(MirasetApp::escrow_key(job_id), value);
-        Some(())
+    /// Delete the records of a settled job or escrow and its index entry. The task status
+    /// written at settlement is the permanent on-chain record (owner decision 2026-12-22), and
+    /// it keeps replay protection: a receipt names its epoch and `job_known` reads the status.
+    fn delete_settled_records(&mut self, task_id: &str, jobs: bool, epoch_id: u64, seq: u64) {
+        let entry_key = if jobs {
+            MirasetApp::epoch_job_entry_key(epoch_id, seq)
+        } else {
+            MirasetApp::epoch_escrow_entry_key(epoch_id, seq)
+        };
+        self.delete(entry_key);
+        self.local_jobs.remove(task_id);
+        self.delete(MirasetApp::job_key(task_id));
+        self.local_escrows.remove(task_id);
+        self.delete(MirasetApp::escrow_key(task_id));
     }
 
     fn escrow<K: KVStore>(&self, tree: &Tree<'_, '_, K>, job_id: &str) -> Option<JobEscrow> {
@@ -1250,20 +1258,12 @@ impl BlockExecution {
                 self.updates.insert(key, value);
             }
         }
-        // The commitment covers every write, every deletion (as an empty value) and the records
-        // a close left unchanged.
+        // The commitment covers every write and every deletion (as an empty value).
         let refs: Vec<(&[u8], &[u8])> = self
             .updates
             .inserts()
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .chain(self.updates.deletes().map(|k| (k.as_slice(), &[][..])))
-            .chain(
-                closed
-                    .unchanged
-                    .iter()
-                    .filter(|(k, _)| self.updates.get_insert(k).is_none())
-                    .map(|(k, v)| (k.as_slice(), v.as_slice())),
-            )
             .collect();
         let state_root = compute_state_commitment(&refs);
         self.updates

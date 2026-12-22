@@ -66,7 +66,13 @@ fn job(index: usize) -> (String, Option<PendingJob>, JobEscrow) {
         max_tokens: 50,
         model_id: "model".into(),
         request_hash: format!("req-{index}"),
-        assigned_worker: worker_id.clone(),
+        // Job 1's escrow names a different worker, so its assignment mismatch is provable and the
+        // challenge tests can uphold one (HashMismatch needs the receipt key, not stored).
+        assigned_worker: if index == 1 {
+            "worker-other".into()
+        } else {
+            worker_id.clone()
+        },
         status: match (has_receipt, index % 2) {
             (true, _) => EscrowStatus::Reserved,
             (false, 0) => EscrowStatus::Open,
@@ -90,7 +96,6 @@ fn job(index: usize) -> (String, Option<PendingJob>, JobEscrow) {
         timestamp_start: EPOCH_START,
         timestamp_end: EPOCH_START + 1,
         price_per_token: 2,
-        worker_pubkey: "ab".repeat(1985),
         proof_hash: "cd".repeat(32),
         submitted_at: EPOCH_START + 2,
         challenged: index % 9 == 4,
@@ -286,11 +291,11 @@ fn closing_an_epoch_writes_exactly_the_recorded_state() {
     let (root, state) = execute(vec![close_tx()]);
     assert_eq!(
         root,
-        "7a4612bb7c56d193fb07d7721129623f8467985edbe4702a1c44981497ad31b7"
+        "f7f7c002f16646e90c9702db71fbba662018baa3e5d6b959d7be1166325cf3f7"
     );
     assert_eq!(
         state,
-        "bb1f988f796f4017af969f84362373164d695d9f37f34f2eae0307d780b402ac"
+        "af6dc65b243d76983b81772aef1cdc0d2b788b5d4fa9266871002b2c10b159fb"
     );
 }
 
@@ -301,7 +306,7 @@ fn closing_an_epoch_between_other_job_calls_writes_exactly_the_recorded_state() 
     let client = key(3);
     let challenge = ChallengeAction {
         task_id: job(1).0,
-        reason: ChallengeReason::HashMismatch,
+        reason: ChallengeReason::AssignmentMismatch,
     };
     let cancel = EscrowCancel { job_id: job(14).0 };
     let (root, state) = execute(vec![
@@ -325,11 +330,11 @@ fn closing_an_epoch_between_other_job_calls_writes_exactly_the_recorded_state() 
     ]);
     assert_eq!(
         root,
-        "301c149bc5c21b9bf47d2b59ed93b19b6b6e78a5c62b87771d7e451a9689321d"
+        "28fe96b8538f64409ba16d1659d214606af1656cb08a979d8726d00073528bf4"
     );
     assert_eq!(
         state,
-        "6a2b913f9cd735c079890773571f0735525f489f7e40f1e3d807139588c73e68"
+        "7bd123b6666e49dca9c270485c09503a4b7d2ff2e9510aac866c2795fe625660"
     );
 }
 

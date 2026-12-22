@@ -1136,7 +1136,6 @@ pub struct PendingJob {
     pub timestamp_start: u64,
     pub timestamp_end: u64,
     pub price_per_token: u64,
-    pub worker_pubkey: String,
     pub proof_hash: String,
     /// Unix seconds of the block that anchored the receipt.
     pub submitted_at: u64,
@@ -1151,21 +1150,6 @@ impl PendingJob {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
     }
-
-    pub fn anchor_hex(&self) -> String {
-        receipt_anchor_hex(
-            &self.task_id,
-            self.epoch_id,
-            &self.worker_pubkey,
-            &self.model_id,
-            &self.request_hash,
-            &self.response_stream_hash,
-            self.tokens,
-            self.price_per_token,
-            self.timestamp_start,
-            self.timestamp_end,
-        )
-    }
 }
 
 /// Whether `reason` is proven for this submitted job (SOW §8.3). Unproven challenges do nothing.
@@ -1176,7 +1160,11 @@ pub fn challenge_upheld(
     challenger_is_receipt_coordinator: bool,
 ) -> bool {
     match reason {
-        ChallengeReason::HashMismatch => job.proof_hash != job.anchor_hex(),
+        // The stored job no longer carries the worker public key (owner decision 2026-12-22),
+        // so the receipt anchor cannot be recomputed here. Admission already bound `proof_hash`
+        // to the anchor of a receipt signed by the registered worker key, and the stored fields
+        // are copied from that receipt, so a mismatch is not provable from the job record.
+        ChallengeReason::HashMismatch => false,
         ChallengeReason::InvalidSignature => false,
         ChallengeReason::TokenInconsistency => {
             job.tokens == 0
@@ -3002,37 +2990,30 @@ mod tests {
             timestamp_start: 1,
             timestamp_end: 2,
             price_per_token: 2,
-            worker_pubkey: "aa".into(),
             proof_hash: String::new(),
             submitted_at: 2,
             challenged: false,
         };
-        let mut matching = job.clone();
-        matching.proof_hash = matching.anchor_hex();
+        // HashMismatch is not provable from the stored job: recomputing the anchor needs the
+        // receipt's worker key, which the record no longer carries. Admission binds the anchor
+        // to the registered key instead.
         assert!(!challenge_upheld(
-            &matching,
-            &escrow,
-            &ChallengeReason::HashMismatch,
-            false
-        ));
-        assert!(!challenge_upheld(
-            &matching,
-            &escrow,
-            &ChallengeReason::CoordinatorRetract,
-            false
-        ));
-        assert!(challenge_upheld(
-            &matching,
-            &escrow,
-            &ChallengeReason::CoordinatorRetract,
-            true
-        ));
-        // An empty proof is not the anchor, so the hash mismatch is proven.
-        assert!(challenge_upheld(
             &job,
             &escrow,
             &ChallengeReason::HashMismatch,
             false
+        ));
+        assert!(!challenge_upheld(
+            &job,
+            &escrow,
+            &ChallengeReason::CoordinatorRetract,
+            false
+        ));
+        assert!(challenge_upheld(
+            &job,
+            &escrow,
+            &ChallengeReason::CoordinatorRetract,
+            true
         ));
     }
 }
