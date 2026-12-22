@@ -47,8 +47,9 @@ impl WorkerInfo {
     }
 
     /// Move `amount` of the stake to the unbonding bond. It stays slashable until `current_epoch`
-    /// has settled: until then a challenge can still prove a fault in work it backed.
-    pub(crate) fn begin_unbonding(&mut self, amount: u64, current_epoch: u64) -> Option<()> {
+    /// has settled: until then a challenge can still prove a fault in work it backed. Returns
+    /// whether this is the first bond to wait for that settlement; `None` changes nothing.
+    pub(crate) fn begin_unbonding(&mut self, amount: u64, current_epoch: u64) -> Option<bool> {
         let stake = self.stake.checked_sub(amount)?;
         let unbonding = self.unbonding.checked_add(amount)?;
         let earlier_this_epoch = if self.unbonding_epoch == current_epoch {
@@ -61,7 +62,7 @@ impl WorkerInfo {
         self.stake = stake;
         self.unbonding = unbonding;
         self.set_active(self.active && stake >= MIN_WORKER_BOND, current_epoch);
-        Some(())
+        Some(earlier_this_epoch == 0 && amount > 0)
     }
 
     /// Take out the bond whose unbonding began in `epoch_id` or before it.
@@ -115,8 +116,10 @@ mod tests {
     #[test]
     fn a_burn_takes_stake_then_the_oldest_unbonding_part() {
         let mut worker = worker(MIN_WORKER_BOND + 30);
-        worker.begin_unbonding(10, 0).unwrap();
-        worker.begin_unbonding(20, 1).unwrap();
+        assert_eq!(worker.begin_unbonding(4, 0), Some(true));
+        assert_eq!(worker.begin_unbonding(6, 0), Some(false));
+        assert_eq!(worker.begin_unbonding(0, 1), Some(false));
+        assert_eq!(worker.begin_unbonding(20, 1), Some(true));
         worker.burn_bond(MIN_WORKER_BOND + 5, 1);
         assert_eq!((worker.stake, worker.unbonding), (0, 25));
         assert!(!worker.active);

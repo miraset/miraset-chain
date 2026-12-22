@@ -142,7 +142,7 @@ fn seed_with_close_budget<K: KVStore>(
 
     let mut batch = BlockTreeWriteBatch::new_unsafe();
     let mut put = |key: Vec<u8>, value: Vec<u8>| batch.set_committed_app_state(&key, &value);
-    let (mut job_ids, mut escrow_ids) = (Vec::new(), Vec::new());
+    let (mut receipts, mut escrow_ids) = (0, Vec::<String>::new());
     for index in 0..jobs {
         let (id, pending, escrow) = job(index);
         put(
@@ -152,35 +152,24 @@ fn seed_with_close_budget<K: KVStore>(
         if let Some(pending) = pending {
             put(MirasetApp::job_key(&id), pending.to_bytes().unwrap());
             put(MirasetApp::task_key(&id), b"submitted".to_vec());
-            job_ids.push(id.clone());
+            receipts += 1;
         }
         escrow_ids.push(id);
     }
-    for (seq, id) in job_ids.iter().enumerate() {
-        put(
-            MirasetApp::epoch_job_entry_key(0, seq as u64),
-            id.as_bytes().to_vec(),
-        );
+    // Workers 1 and 2 have bond waiting for the epoch.
+    let unbonds = (1..WORKERS).map(|i| worker(i).worker_id).collect();
+    for (index_key, ids) in [
+        (MirasetApp::epoch_escrows_key(0), escrow_ids),
+        (MirasetApp::epoch_unbonds_key(0), unbonds),
+    ] {
+        for (seq, id) in ids.iter().enumerate() {
+            put(
+                MirasetApp::index_entry_key(&index_key, seq as u64),
+                id.as_bytes().to_vec(),
+            );
+        }
+        put(index_key, (ids.len() as u64).to_be_bytes().to_vec());
     }
-    put(
-        MirasetApp::epoch_jobs_key(0),
-        (job_ids.len() as u64).to_be_bytes().to_vec(),
-    );
-    for (seq, id) in escrow_ids.iter().enumerate() {
-        put(
-            MirasetApp::epoch_escrow_entry_key(0, seq as u64),
-            id.as_bytes().to_vec(),
-        );
-    }
-    put(
-        MirasetApp::epoch_escrows_key(0),
-        (escrow_ids.len() as u64).to_be_bytes().to_vec(),
-    );
-    let worker_ids: Vec<String> = (0..WORKERS).map(|i| worker(i).worker_id).collect();
-    put(
-        b"workers:all_ids".to_vec(),
-        serde_json::to_vec(&worker_ids).unwrap(),
-    );
     for index in 0..WORKERS {
         let worker = worker(index);
         put(
@@ -189,7 +178,7 @@ fn seed_with_close_budget<K: KVStore>(
         );
     }
     let mut epoch = EpochInfo::new(0, EPOCH_START, 1_000_000);
-    epoch.total_receipts = job_ids.len() as u64;
+    epoch.total_receipts = receipts;
     put(MirasetApp::current_epoch_key(), epoch.to_bytes().unwrap());
     put(
         MirasetApp::chain_time_key(),
@@ -259,17 +248,9 @@ fn state_digest<K: KVStore>(
             MirasetApp::task_key(&id),
         ]);
     }
-    keys.extend([
-        MirasetApp::epoch_jobs_key(0),
-        MirasetApp::epoch_escrows_key(0),
-    ]);
-    let receipt_jobs = (0..jobs).filter(|index| index % 11 != 3).count();
-    for seq in 0..receipt_jobs {
-        keys.insert(MirasetApp::epoch_job_entry_key(0, seq as u64));
-    }
-    for seq in 0..jobs {
-        keys.insert(MirasetApp::epoch_escrow_entry_key(0, seq as u64));
-    }
+    let tasks = MirasetApp::epoch_escrows_key(0);
+    keys.extend((0..jobs).map(|seq| MirasetApp::index_entry_key(&tasks, seq as u64)));
+    keys.insert(tasks);
     let mut batch = BlockTreeWriteBatch::new_unsafe();
     batch.apply_app_state_updates(updates);
     tree.write(batch);
@@ -292,11 +273,11 @@ fn closing_an_epoch_writes_exactly_the_recorded_state() {
     let (root, state) = execute(vec![close_tx()]);
     assert_eq!(
         root,
-        "fd28d5c5dce9d3b54298b2999cc275644aec3b97a7acdd27e42cd1cc6aaec9e3"
+        "b6d827be02f8d2c08ee1a4fc5d0479654a44f42cb59ae1733da6eb1cac0c9b50"
     );
     assert_eq!(
         state,
-        "bb90391b97c7a6318277f685f1c130b043c39e934152a64d9725bd1f1dd5715a"
+        "8a2f6aabbb68240f747e022e77a97b0cc7fe2e8f4e3b2004e02b2c22854bcc90"
     );
 }
 
@@ -331,11 +312,11 @@ fn closing_an_epoch_between_other_job_calls_writes_exactly_the_recorded_state() 
     ]);
     assert_eq!(
         root,
-        "14b6ea2b55a330ab0d3114f590a8242542dcbc4620f7ecfe461a942634789bd5"
+        "0a93d798eeb8adc756447cc5774bb0c732fa04289727bfc022be7733de531161"
     );
     assert_eq!(
         state,
-        "ef3bf392f12ef6789193c5b7c310f7f20838109633702ff6cee126d8fe2950c0"
+        "5ed41c68811efb4dcfde0c0ffdb139da73f39a7c556aeab1805df281a551a63e"
     );
 }
 
@@ -382,9 +363,8 @@ fn execute_block<K: KVStore>(
 fn a_large_close_settles_in_batches_while_the_next_epoch_is_open() {
     const N: u64 = 50;
     let mut tree = seed_with_close_budget(MemKVStore::new(), JOBS, N);
-    // The job index holds the jobs with a receipt, the escrow index every job.
-    let receipt_jobs = (0..JOBS).filter(|index| index % 11 != 3).count() as u64;
-    let total = receipt_jobs + JOBS as u64;
+    // Every task, every worker (each has a settled task) and the two that are unbonding.
+    let total = (JOBS + WORKERS + WORKERS - 1) as u64;
     let mut time = CLOSE_MS;
 
     let mut closed = execute_block(&mut tree, vec![close_tx()], time);

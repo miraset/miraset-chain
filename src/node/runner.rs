@@ -618,11 +618,22 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         EpochInfo::from_bytes(&raw).ok()
     }
 
-    /// Read a specific historical or active epoch from the committed state.
+    /// Read a specific historical or active epoch from the committed state, with the reward of
+    /// each worker it paid.
     pub fn get_epoch(&self, epoch_id: u64) -> Option<EpochInfo> {
         let snapshot = self.block_tree_camera().snapshot();
         let raw = snapshot.committed_app_state(&MirasetApp::epoch_key(epoch_id))?;
-        EpochInfo::from_bytes(&raw).ok()
+        let mut epoch = EpochInfo::from_bytes(&raw).ok()?;
+        if let Some(distribution) = &mut epoch.distribution {
+            let index_key = MirasetApp::epoch_workers_key(epoch_id);
+            let workers = MirasetApp::index_len(snapshot.committed_app_state(&index_key));
+            distribution.worker_rewards = (0..workers)
+                .map(|seq| MirasetApp::index_entry_key(&index_key, seq))
+                .filter_map(|key| snapshot.committed_app_state(&key))
+                .filter_map(|entry| MirasetApp::parse_worker_reward(&entry))
+                .collect();
+        }
+        Some(epoch)
     }
 
     /// Prepaid escrow for `job_id`, if the client locked one.

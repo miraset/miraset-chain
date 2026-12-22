@@ -1245,10 +1245,11 @@ pub struct ProtocolParams {
     /// `min(10%, max_slash_bps)` of the slashable bond (ADR-0007, SOW §5.3).
     #[serde(default = "default_max_slash_bps")]
     pub max_slash_bps: u64,
-    /// Records an epoch close settles per block while the epoch is `Closing` (owner decision
-    /// 2026-12-22: 10 000, about 27 blocks for an hour at the planned 74 receipts/s; re-measure
-    /// on the slowest validator before mainnet). Bounding the per-block work is what keeps a
-    /// close inside the view time for any epoch size.
+    /// Records a closed epoch settles per block (owner decision 2026-12-22: 10 000; re-measure on
+    /// the slowest validator before mainnet). A task is one record, whatever became of it, and
+    /// so is each worker to pay or to return bond to: an hour of the planned 74 tasks/s is
+    /// 266 400 records, 27 blocks. Bounding the work per block keeps a settlement inside the view
+    /// time for any epoch size.
     #[serde(default = "default_close_records_per_block")]
     pub close_records_per_block: u64,
 }
@@ -1832,9 +1833,13 @@ pub struct WorkerInfo {
     /// Historical uptime in basis points (e.g. 9850 = 98.50%) in [0, 10000].
     #[serde(default = "default_uptime_bps")]
     pub uptime_bps: u64,
-    /// Accumulated verified output tokens in current epoch.
+    /// Verified output tokens settled for the epoch being settled that earn a reward; zero
+    /// again once it is paid.
     #[serde(default)]
     pub epoch_tokens: u64,
+    /// The latest epoch in whose settlement a task of this worker settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_epoch: Option<u64>,
     /// Owner/operator address holding the bond and receiving withdrawals.
     #[serde(default)]
     pub owner_address: String,
@@ -1972,6 +1977,9 @@ pub struct EpochRewardDistribution {
     pub total_reward: u64,
     pub compute_pool: u64,
     pub capacity_pool: u64,
+    /// Reward per worker with a settled task, 0 if a penalty or leaving forfeited it. The chain
+    /// state holds them one per entry (`MirasetApp::epoch_workers_key`), so this map is empty in
+    /// the stored epoch; `MirasetNode::get_epoch` and the RPC fill it.
     pub worker_rewards: std::collections::BTreeMap<String, u64>,
     /// Part of `total_reward` not paid to any worker (no tokens, no measured capacity); it
     /// rolls over to the next epoch.
@@ -1980,6 +1988,20 @@ pub struct EpochRewardDistribution {
 }
 
 impl EpochRewardConfig {
+    /// The compute and capacity pools of `total_budget`.
+    pub fn split(&self, total_budget: u64) -> Result<(u64, u64), &'static str> {
+        if self.compute_split_bps.checked_add(self.capacity_split_bps) != Some(10_000) {
+            return Err("invalid reward pool split bps (must sum to 10000)");
+        }
+        let compute_pool =
+            u64::try_from((total_budget as u128 * self.compute_split_bps as u128) / 10000)
+                .map_err(|_| "compute pool overflow")?;
+        let capacity_pool = total_budget
+            .checked_sub(compute_pool)
+            .ok_or("capacity pool underflow")?;
+        Ok((compute_pool, capacity_pool))
+    }
+
     /// Checked deterministic PoCC reward distribution across workers sorted by `worker_id`
     /// (PRD R04, ADR-0004, REWARDS.md).
     pub fn try_distribute(
@@ -1987,19 +2009,10 @@ impl EpochRewardConfig {
         total_budget: u64,
         workers: &[WorkerInfo],
     ) -> Result<EpochRewardDistribution, &'static str> {
-        if self.compute_split_bps.checked_add(self.capacity_split_bps) != Some(10_000) {
-            return Err("invalid reward pool split bps (must sum to 10000)");
-        }
         if self.vram_cap_gib == 0 {
             return Err("vram_cap_gib must be non-zero");
         }
-
-        let compute_pool =
-            u64::try_from((total_budget as u128 * self.compute_split_bps as u128) / 10000)
-                .map_err(|_| "compute pool overflow")?;
-        let capacity_pool = total_budget
-            .checked_sub(compute_pool)
-            .ok_or("capacity pool underflow")?;
+        let (compute_pool, capacity_pool) = self.split(total_budget)?;
 
         // Sort workers deterministically by worker_id so remainder rounding is independent of input order.
         let mut sorted_workers: Vec<&WorkerInfo> = workers.iter().collect();
@@ -2165,10 +2178,23 @@ pub struct EpochInfo {
     /// Zero when nothing is awaiting the challenge window.
     #[serde(default)]
     pub pending_finalize_at: u64,
-    /// Records settled so far while `status == Closing`: the walk covers the epoch's job index
-    /// first, then its escrow index. Zero unless closing.
+    /// Records settled since the epoch closed: its tasks, then the workers its settled tasks
+    /// belong to, then the workers whose bond waited for it (`chain_app/settlement.rs`).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub close_cursor: u64,
+    /// The settled tokens that share the compute pool: of `total_tokens`, those of workers that
+    /// were bonded when the epoch closed.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub eligible_tokens: u64,
+    /// Of `eligible_tokens`, those already rewarded, and what they were paid.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rewarded_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rewards_paid: u64,
+    /// Records the settlement had to leave as they were because they are missing, unreadable or
+    /// inconsistent. Always zero unless the state is damaged.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unsettled_records: u64,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -2187,6 +2213,10 @@ impl EpochInfo {
             distribution: None,
             pending_finalize_at: 0,
             close_cursor: 0,
+            eligible_tokens: 0,
+            rewarded_tokens: 0,
+            rewards_paid: 0,
+            unsettled_records: 0,
         }
     }
 

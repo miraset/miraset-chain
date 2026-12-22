@@ -13,7 +13,8 @@
 use super::MirasetApp;
 use super::execution::{BlockExecution, Tree};
 use crate::core::types::{
-    EpochInfo, EpochRewardConfig, EpochStatus, EscrowStatus, PendingJob, Transaction, WorkerInfo,
+    EpochInfo, EpochRewardConfig, EpochRewardDistribution, EpochStatus, EscrowStatus, JobEscrow,
+    PendingJob, Transaction,
 };
 use hotstuff_rs::block_tree::pluggables::KVStore;
 
@@ -52,208 +53,248 @@ impl BlockExecution {
         Some(())
     }
 
-    /// Settle the closing epoch's next records, jobs first and then escrows, at most
-    /// `close_records_per_block` (owner decision 2026-12-22). Every block calls this after its
-    /// payload, including empty blocks; the block that reaches the end finalizes the epoch.
+    /// Settle the closing epoch's next records, at most `close_records_per_block` (owner decision
+    /// 2026-12-22). Every block calls this after its payload, including empty blocks; the block
+    /// that settles the last record finalizes the epoch.
+    ///
+    /// The records are the epoch's tasks, then the workers those tasks belong to, then the
+    /// workers whose bond waited for the epoch, so an epoch settles in
+    /// `⌈(tasks + workers + unbonding workers) / close_records_per_block⌉` blocks. Each step
+    /// changes a few entries, and no step depends on how many workers are registered.
+    ///
+    /// A record that cannot settle is left as it is and counted. Refusing the block instead would
+    /// stop the chain, since every following block would meet the same record.
     pub(super) fn advance_epoch_close<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>) -> Option<()> {
         let Some(mut epoch) = self.closing_epoch.take() else {
             return Some(());
         };
-        let epoch_id = epoch.epoch_id;
-        let job_count = self.index_count(tree, MirasetApp::epoch_jobs_key(epoch_id));
-        let escrow_count = self.index_count(tree, MirasetApp::epoch_escrows_key(epoch_id));
-        let total = job_count.checked_add(escrow_count)?;
-        let end = epoch
-            .close_cursor
-            .saturating_add(self.params.close_records_per_block)
-            .min(total);
-        while epoch.close_cursor < end {
+        let index = EpochIndexes::of(epoch.epoch_id);
+        let tasks = self.index_len(tree, &index.tasks);
+        let unbonds = self.index_len(tree, &index.unbonds);
+        for _ in 0..self.params.close_records_per_block {
             let cursor = epoch.close_cursor;
-            if cursor < job_count {
-                let id = self.index_id(tree, epoch_id, cursor, true)?;
-                if self.settle_job(tree, &id, &mut epoch)? {
-                    self.delete_settled_records(&id, true, epoch_id, cursor);
-                }
+            let settled = if let Some(seq) = position_in(cursor, 0, tasks) {
+                self.settle_task(tree, &index, seq, &mut epoch)
             } else {
-                let seq = cursor - job_count;
-                let id = self.index_id(tree, epoch_id, seq, false)?;
-                if self.refund_escrow(tree, &id, epoch_id)? {
-                    self.delete_settled_records(&id, false, epoch_id, seq);
+                // The settled tasks above filled this index; it is complete now.
+                let workers = self.index_len(tree, &index.workers);
+                if let Some(seq) = position_in(cursor, tasks, workers) {
+                    self.reward_worker(tree, &index, seq, &mut epoch)
+                } else if let Some(seq) =
+                    position_in(cursor, tasks.saturating_add(workers), unbonds)
+                {
+                    self.release_bond(tree, &index, seq, epoch.epoch_id)
+                } else {
+                    break;
                 }
+            };
+            if settled.is_none() {
+                epoch.unsettled_records = epoch.unsettled_records.saturating_add(1);
             }
-            epoch.close_cursor = cursor.checked_add(1)?;
+            epoch.close_cursor = cursor.saturating_add(1);
         }
-        if epoch.close_cursor >= total {
-            self.finalize_epoch(tree, &mut epoch)?;
+        let workers = self.index_len(tree, &index.workers);
+        let records = tasks.saturating_add(workers).saturating_add(unbonds);
+        if epoch.close_cursor >= records {
+            self.finalize_epoch(&index, &mut epoch)?;
         }
         self.closing_epoch = Some(epoch);
         self.closing_modified = true;
         Some(())
     }
 
-    /// Pay the epoch's rewards, release the bond that waited for it and pass its unpaid budget
-    /// to the current epoch.
-    fn finalize_epoch<K: KVStore>(
-        &mut self,
-        tree: &Tree<'_, '_, K>,
-        epoch: &mut EpochInfo,
-    ) -> Option<()> {
-        let epoch_id = epoch.epoch_id;
-        let workers = self.all_workers(tree);
-        // Capacity scores use signed epoch snapshots, not registration defaults (REWARDS §3).
-        // The 40% pool is paused (owner decision 2026-12-22, vault ADR-0025): self-reported
-        // uptime and VRAM must not earn capacity rewards until the benchmark and test tasks
-        // exist, so `capacity_measured` stays false and the pool rolls over (§5.2).
-        let scoring: Vec<WorkerInfo> = workers
-            .iter()
-            .map(|worker| scoring_worker(worker, epoch_id))
-            .collect();
-        let distribution = EpochRewardConfig::default()
-            .try_distribute(epoch.reward_budget, &scoring)
-            .ok()?;
-
-        for mut worker in workers {
-            let reward = distribution.worker_rewards.get(&worker.worker_id);
-            let reward = reward.copied().unwrap_or(0);
-            worker.rewards_accumulated = worker.rewards_accumulated.checked_add(reward)?;
-            worker.epoch_tokens = 0;
-            worker.capacity_reported &= worker.capacity_epoch > epoch_id;
-            let released = worker.release_unbonding(epoch_id);
-            self.credit(&worker.owner_address, tree, reward.checked_add(released)?)?;
-            self.local_workers.insert(worker.worker_id.clone(), worker);
-        }
-
-        // Unpaid budget (no tokens, unmeasured capacity) rolls over (REWARDS §5.2-5.3, MVP).
+    /// Record what the epoch paid and pass its unpaid budget to the current epoch.
+    fn finalize_epoch(&mut self, index: &EpochIndexes, epoch: &mut EpochInfo) -> Option<()> {
+        let (compute_pool, capacity_pool) = reward_pools(epoch)?;
+        // Nothing pays the capacity pool, so all of it is in here: it is paused (owner decision
+        // 2026-12-22, vault ADR-0025), since self-reported uptime and VRAM must not earn rewards
+        // until the benchmark and test tasks exist. Where it goes instead is open; it now rolls
+        // over with the rest (REWARDS §5.2-5.3), and this is the place to change that.
+        let undistributed = epoch.reward_budget.checked_sub(epoch.rewards_paid)?;
         self.current_epoch.reward_budget = self
             .current_epoch
             .reward_budget
-            .checked_add(distribution.undistributed)?;
+            .checked_add(undistributed)?;
         self.epoch_modified = true;
         epoch.status = EpochStatus::Finalized;
-        epoch.distribution = Some(distribution);
+        epoch.distribution = Some(EpochRewardDistribution {
+            total_reward: epoch.reward_budget,
+            compute_pool,
+            capacity_pool,
+            worker_rewards: std::collections::BTreeMap::new(),
+            undistributed,
+        });
+        self.delete(index.tasks.clone());
+        self.delete(index.unbonds.clone());
         Some(())
     }
 
-    /// Every registered worker as this block has left it, by id.
-    fn all_workers<K: KVStore>(&self, tree: &Tree<'_, '_, K>) -> Vec<WorkerInfo> {
-        let mut workers: std::collections::BTreeMap<String, WorkerInfo> =
-            MirasetApp::read_all_registered_workers(tree)
-                .into_iter()
-                .map(|worker| (worker.worker_id.clone(), worker))
-                .collect();
-        workers.extend(self.local_workers.clone());
-        workers.into_values().collect()
+    /// Bring one task to its final state and delete its records. The task status stays: it is
+    /// the permanent on-chain record (owner decision 2026-12-22) and refuses a replay.
+    fn settle_task<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        index: &EpochIndexes,
+        seq: u64,
+        epoch: &mut EpochInfo,
+    ) -> Option<()> {
+        let id = String::from_utf8(self.index_entry(tree, &index.tasks, seq)?).ok()?;
+        let escrow = self.escrow(tree, &id)?;
+        match escrow.status {
+            // Never got a receipt: the prepay returns (REWARDS §6 value conservation).
+            EscrowStatus::Open => self.credit_all(tree, &[(&escrow.client, escrow.amount)])?,
+            EscrowStatus::Reserved => self.settle_job(tree, &id, &escrow, epoch)?,
+            // Cancelled by its client, who has the prepay back.
+            EscrowStatus::Refunded | EscrowStatus::Settled => {}
+        }
+        self.delete(MirasetApp::index_entry_key(&index.tasks, seq));
+        self.local_escrows.remove(&id);
+        self.delete(MirasetApp::escrow_key(&id));
+        if escrow.status == EscrowStatus::Reserved {
+            self.local_jobs.remove(&id);
+            self.delete(MirasetApp::job_key(&id));
+        }
+        Some(())
     }
 
     /// Pay an unchallenged job from its escrow and refund the rest; refund a challenged job in
-    /// full. Verified tokens are counted only here (REWARDS §3.3), so a challenge still excludes
-    /// them. Returns whether the job reached a final state: the close then deletes the job and
-    /// escrow records and keeps only the task status (owner decision 2026-12-22). Records that
-    /// do not need settlement are left as they are.
+    /// full. Tokens are counted only here (REWARDS §3.3), so a challenge still excludes them.
     fn settle_job<K: KVStore>(
         &mut self,
         tree: &Tree<'_, '_, K>,
         task_id: &str,
+        escrow: &JobEscrow,
         epoch: &mut EpochInfo,
-    ) -> Option<bool> {
-        let Some(job) = self.job(tree, task_id) else {
-            return Some(false);
-        };
-        let Some(escrow) = self.escrow(tree, task_id) else {
-            return Some(false);
-        };
-        if job.epoch_id != epoch.epoch_id || escrow.status != EscrowStatus::Reserved {
-            return Some(false);
-        }
+    ) -> Option<()> {
+        let job = self.job(tree, task_id)?;
         let status = if job.challenged {
-            self.credit(&job.client, tree, escrow.amount)?;
+            self.credit_all(tree, &[(&job.client, escrow.amount)])?;
             "refunded"
         } else {
-            self.credit(&job.owner, tree, job.cost)?;
-            self.credit(&job.client, tree, escrow.amount.checked_sub(job.cost)?)?;
-            self.count_tokens(tree, &job, epoch)?;
+            let refund = escrow.amount.checked_sub(job.cost)?;
+            let total_tokens = epoch.total_tokens.checked_add(job.tokens)?;
+            self.credit_all(tree, &[(&job.owner, job.cost), (&job.client, refund)])?;
+            self.count_tokens(tree, &job, epoch, total_tokens);
             "settled"
         };
         self.put(MirasetApp::task_key(task_id), status.as_bytes().to_vec());
-        Some(true)
+        Some(())
     }
 
-    /// Count a paid job for its worker's compute score, unless a penalty zeroed that score.
+    /// Count a paid job for its worker, and for the worker's compute score unless a penalty or
+    /// leaving before the epoch closed forfeited it. `total_tokens` is the epoch's new total,
+    /// which bounds every other count here.
     fn count_tokens<K: KVStore>(
         &mut self,
         tree: &Tree<'_, '_, K>,
         job: &PendingJob,
         epoch: &mut EpochInfo,
-    ) -> Option<()> {
-        let Some(mut worker) = self.take_worker(tree, &job.worker_id) else {
-            return Some(());
+        total_tokens: u64,
+    ) {
+        let Some(mut worker) = self.worker(tree, &job.worker_id) else {
+            return;
         };
-        if !worker.is_penalized_in(epoch.epoch_id) {
-            worker.epoch_tokens = worker.epoch_tokens.checked_add(job.tokens)?;
-            epoch.total_tokens = epoch.total_tokens.checked_add(job.tokens)?;
+        let epoch_id = epoch.epoch_id;
+        if worker.settled_epoch != Some(epoch_id) {
+            worker.settled_epoch = Some(epoch_id);
+            worker.epoch_tokens = 0;
+            let entry = MirasetApp::worker_reward_entry(&job.worker_id, 0);
+            // `None` only past 2^64 entries.
+            let _ = self.push_index(tree, &MirasetApp::epoch_workers_key(epoch_id), entry);
         }
-        worker.completed_tasks = worker.completed_tasks.checked_add(1)?;
+        if !worker.is_penalized_in(epoch_id) {
+            epoch.total_tokens = total_tokens;
+            if worker.active_at_end_of(epoch_id) {
+                worker.epoch_tokens = worker.epoch_tokens.saturating_add(job.tokens);
+                epoch.eligible_tokens = epoch.eligible_tokens.saturating_add(job.tokens);
+            }
+        }
+        worker.completed_tasks = worker.completed_tasks.saturating_add(1);
         self.local_workers.insert(job.worker_id.clone(), worker);
+    }
+
+    /// Pay a worker its share of the compute pool, by eligible tokens. Shares are differences of
+    /// a running total, so together they are exactly the pool, whatever the rounding.
+    fn reward_worker<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        index: &EpochIndexes,
+        seq: u64,
+        epoch: &mut EpochInfo,
+    ) -> Option<()> {
+        let entry = self.index_entry(tree, &index.workers, seq)?;
+        let (worker_id, _) = MirasetApp::parse_worker_reward(&entry)?;
+        let mut worker = self.worker(tree, &worker_id)?;
+        let tokens = std::mem::take(&mut worker.epoch_tokens);
+        if tokens > 0 {
+            let (pool, _) = reward_pools(epoch)?;
+            let rewarded = epoch.rewarded_tokens.checked_add(tokens)?;
+            let reward = share(pool, rewarded, epoch.eligible_tokens)?.checked_sub(share(
+                pool,
+                epoch.rewarded_tokens,
+                epoch.eligible_tokens,
+            )?)?;
+            let rewards_paid = epoch.rewards_paid.checked_add(reward)?;
+            worker.rewards_accumulated = worker.rewards_accumulated.checked_add(reward)?;
+            self.credit_all(tree, &[(&worker.owner_address, reward)])?;
+            epoch.rewarded_tokens = rewarded;
+            epoch.rewards_paid = rewards_paid;
+            self.put(
+                MirasetApp::index_entry_key(&index.workers, seq),
+                MirasetApp::worker_reward_entry(&worker_id, reward),
+            );
+        }
+        self.local_workers.insert(worker_id, worker);
         Some(())
     }
 
-    /// Return an Open prepay that never received a receipt (REWARDS §6 value conservation).
-    /// Returns whether the escrow is final: the close then deletes its record and index entry.
-    /// A missing record is final already (the job walk deleted it); a Reserved escrow whose job
-    /// is missing is inconsistent and is kept.
-    fn refund_escrow<K: KVStore>(
+    /// Pay a worker's owner the bond that waited for this epoch.
+    fn release_bond<K: KVStore>(
         &mut self,
         tree: &Tree<'_, '_, K>,
-        job_id: &str,
+        index: &EpochIndexes,
+        seq: u64,
         epoch_id: u64,
-    ) -> Option<bool> {
-        let Some(escrow) = self.escrow(tree, job_id) else {
-            return Some(true);
-        };
-        if escrow.epoch_id != epoch_id {
-            return Some(false);
-        }
-        match escrow.status {
-            EscrowStatus::Open => {
-                self.credit(&escrow.client, tree, escrow.amount)?;
-                Some(true)
-            }
-            EscrowStatus::Settled | EscrowStatus::Refunded => Some(true),
-            EscrowStatus::Reserved => Some(false),
-        }
-    }
-
-    /// Delete the records of a settled job or escrow and its index entry. The task status
-    /// written at settlement is the permanent on-chain record (owner decision 2026-12-22), and
-    /// it keeps replay protection: a receipt names its epoch and `job_known` reads the status.
-    fn delete_settled_records(&mut self, task_id: &str, jobs: bool, epoch_id: u64, seq: u64) {
-        let entry_key = if jobs {
-            MirasetApp::epoch_job_entry_key(epoch_id, seq)
-        } else {
-            MirasetApp::epoch_escrow_entry_key(epoch_id, seq)
-        };
-        self.delete(entry_key);
-        self.local_jobs.remove(task_id);
-        self.delete(MirasetApp::job_key(task_id));
-        self.local_escrows.remove(task_id);
-        self.delete(MirasetApp::escrow_key(task_id));
+    ) -> Option<()> {
+        let worker_id = String::from_utf8(self.index_entry(tree, &index.unbonds, seq)?).ok()?;
+        let mut worker = self.worker(tree, &worker_id)?;
+        let released = worker.release_unbonding(epoch_id);
+        self.credit_all(tree, &[(&worker.owner_address, released)])?;
+        self.local_workers.insert(worker_id, worker);
+        self.delete(MirasetApp::index_entry_key(&index.unbonds, seq));
+        Some(())
     }
 }
 
-/// `worker` as the rewards of `epoch_id` see it. Registration VRAM and the default uptime do not
-/// count; a proven dispute zeros the compute score for that epoch (REWARDS §5.2, §8).
-fn scoring_worker(worker: &WorkerInfo, epoch_id: u64) -> WorkerInfo {
-    let mut scoring = worker.clone();
-    scoring.active = worker.active_at_end_of(epoch_id);
-    if worker.capacity_reported && worker.capacity_epoch == epoch_id {
-        scoring.uptime_bps = worker.measured_uptime_bps;
-        scoring.vram_gib = worker.measured_vram_gib;
-    } else {
-        scoring.uptime_bps = 0;
-        scoring.vram_gib = 0;
+/// Keys of the indexes a settlement walks.
+struct EpochIndexes {
+    tasks: Vec<u8>,
+    workers: Vec<u8>,
+    unbonds: Vec<u8>,
+}
+
+impl EpochIndexes {
+    fn of(epoch_id: u64) -> Self {
+        Self {
+            tasks: MirasetApp::epoch_escrows_key(epoch_id),
+            workers: MirasetApp::epoch_workers_key(epoch_id),
+            unbonds: MirasetApp::epoch_unbonds_key(epoch_id),
+        }
     }
-    if worker.is_penalized_in(epoch_id) {
-        scoring.epoch_tokens = 0;
-    }
-    scoring
+}
+
+/// `cursor`'s position in the `len` records that begin at `start`, if it is among them.
+fn position_in(cursor: u64, start: u64, len: u64) -> Option<u64> {
+    cursor.checked_sub(start).filter(|seq| *seq < len)
+}
+
+/// The compute and capacity pools of the epoch's budget (REWARDS §2).
+fn reward_pools(epoch: &EpochInfo) -> Option<(u64, u64)> {
+    EpochRewardConfig::default().split(epoch.reward_budget).ok()
+}
+
+/// `pool × part / whole`, rounded down.
+fn share(pool: u64, part: u64, whole: u64) -> Option<u64> {
+    let product = u128::from(pool).checked_mul(u128::from(part))?;
+    u64::try_from(product.checked_div(u128::from(whole))?).ok()
 }

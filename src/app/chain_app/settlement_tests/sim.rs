@@ -41,6 +41,8 @@ pub(super) struct Sim {
     accounts: Vec<String>,
     workers: BTreeSet<String>,
     jobs: BTreeSet<String>,
+    /// Every key any block wrote.
+    written: BTreeSet<Vec<u8>>,
     genesis_supply: u64,
     fees: u64,
     burned: u64,
@@ -97,6 +99,7 @@ impl Sim {
             accounts,
             workers: BTreeSet::new(),
             jobs: BTreeSet::new(),
+            written: BTreeSet::new(),
             genesis_supply,
             fees: 0,
             burned: 0,
@@ -249,6 +252,8 @@ impl Sim {
         let Some((updates, _)) = executed else {
             return false;
         };
+        self.written
+            .extend(updates.inserts().map(|(key, _)| key.clone()));
         let mut batch = BlockTreeWriteBatch::new_unsafe();
         batch.apply_app_state_updates(&updates);
         self.tree.write(batch);
@@ -280,6 +285,24 @@ impl Sim {
             self.block(vec![], vec![]);
         }
         panic!("epoch {epoch_id} never finalized");
+    }
+
+    /// Damage the committed state: replace or delete the value of `key`.
+    pub(super) fn overwrite(&mut self, key: &[u8], value: Option<&[u8]>) {
+        let mut updates = AppStateUpdates::new();
+        match value {
+            Some(value) => updates.insert(key.to_vec(), value.to_vec()),
+            None => updates.delete(key.to_vec()),
+        }
+        let mut batch = BlockTreeWriteBatch::new_unsafe();
+        batch.apply_app_state_updates(&updates);
+        self.tree.write(batch);
+    }
+
+    /// Every state key that holds a value now.
+    pub(super) fn keys(&self) -> BTreeSet<Vec<u8>> {
+        let live = |key: &&Vec<u8>| self.raw(key).is_some();
+        self.written.iter().filter(live).cloned().collect()
     }
 
     pub(super) fn raw(&self, key: &[u8]) -> Option<Vec<u8>> {

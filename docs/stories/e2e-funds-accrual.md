@@ -62,7 +62,7 @@ recipient = `system:worker_registry`. Виконання (`execution.rs:268-306`
 - `worker.active = stake >= MIN_WORKER_BOND` (`MIN_WORKER_BOND = 100 MIR` = 100 000 000 базових одиниць);
 - `owner_address = tx.sender` (адреса = хеш гібридного ключа власника; перша tx власника
   несе публічний ключ і реєструє його в `pk:<address>`, з 2026-12-05);
-- `vram_gib`/`endpoint` оновлюються; id додається до `workers:all_ids`.
+- `vram_gib`/`endpoint` оновлюються.
 Сендер платить `bond_amount + fee` (checked_sub, `execution.rs:308-319`).
 
 ### Крок 2. Дозвіл на списання (allowance)

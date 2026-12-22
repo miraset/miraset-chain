@@ -193,32 +193,6 @@ impl MirasetApp {
         key
     }
 
-    pub fn read_all_registered_workers<K: KVStore>(
-        tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
-    ) -> Vec<WorkerInfo> {
-        let key = b"workers:all_ids".to_vec();
-        let ids: Vec<String> = tree
-            .app_state(&key)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let mut workers = Vec::new();
-        for id in ids {
-            if let Some(w) = Self::read_worker(tree, &id) {
-                workers.push(w);
-            }
-        }
-        workers
-    }
-
-    fn add_worker_id(worker_ids: &mut Vec<String>, worker_id: &str) -> bool {
-        if worker_ids.iter().any(|id| id == worker_id) {
-            return false;
-        }
-
-        worker_ids.push(worker_id.to_string());
-        true
-    }
-
     /// Timestamp (Unix ms) of the latest block on this branch (TODO 8.5.1).
     pub fn chain_time_key() -> Vec<u8> {
         b"chain:time_ms".to_vec()
@@ -249,31 +223,50 @@ impl MirasetApp {
         key
     }
 
-    pub fn epoch_jobs_key(epoch_id: u64) -> Vec<u8> {
-        let mut key = b"jobs:epoch:".to_vec();
-        key.extend_from_slice(&epoch_id.to_be_bytes());
-        key
-    }
+    // Per-epoch indexes. The key below holds the number of entries (8 bytes, big-endian) and
+    // `index_entry_key` each entry, so adding one costs the same at any size of the epoch.
 
+    /// The epoch's tasks: the job id of every escrow locked in it, in order.
     pub fn epoch_escrows_key(epoch_id: u64) -> Vec<u8> {
-        let mut key = b"escrows:epoch:".to_vec();
-        key.extend_from_slice(&epoch_id.to_be_bytes());
-        key
+        Self::epoch_index_key(b"escrows:epoch:", epoch_id)
     }
 
-    /// One entry of an epoch's job index: the job id at sequence `seq`. The index lives under
-    /// `epoch_jobs_key` as a counter, so adding an id costs one small write at any epoch size.
-    pub fn epoch_job_entry_key(epoch_id: u64, seq: u64) -> Vec<u8> {
-        let mut key = Self::epoch_jobs_key(epoch_id);
-        key.extend_from_slice(&seq.to_be_bytes());
-        key
+    /// The workers whose tasks settled for the epoch, each with its reward
+    /// ([`Self::worker_reward_entry`]). Kept as the record of what the epoch paid.
+    pub fn epoch_workers_key(epoch_id: u64) -> Vec<u8> {
+        Self::epoch_index_key(b"rewards:epoch:", epoch_id)
     }
 
-    /// One entry of an epoch's escrow index (see [`Self::epoch_job_entry_key`]).
-    pub fn epoch_escrow_entry_key(epoch_id: u64, seq: u64) -> Vec<u8> {
-        let mut key = Self::epoch_escrows_key(epoch_id);
-        key.extend_from_slice(&seq.to_be_bytes());
-        key
+    /// The workers that began to unbond in the epoch.
+    pub fn epoch_unbonds_key(epoch_id: u64) -> Vec<u8> {
+        Self::epoch_index_key(b"unbonds:epoch:", epoch_id)
+    }
+
+    fn epoch_index_key(prefix: &[u8], epoch_id: u64) -> Vec<u8> {
+        [prefix, &epoch_id.to_be_bytes()[..]].concat()
+    }
+
+    /// Entry `seq` of the per-epoch index stored under `index_key`.
+    pub fn index_entry_key(index_key: &[u8], seq: u64) -> Vec<u8> {
+        [index_key, &seq.to_be_bytes()[..]].concat()
+    }
+
+    /// The number of entries an index holds, from the value of its key.
+    pub(crate) fn index_len(raw: Option<Vec<u8>>) -> u64 {
+        raw.and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u64::from_be_bytes)
+    }
+
+    /// An entry of [`Self::epoch_workers_key`]: the reward (8 bytes, big-endian), then the id.
+    pub(crate) fn worker_reward_entry(worker_id: &str, reward: u64) -> Vec<u8> {
+        [&reward.to_be_bytes()[..], worker_id.as_bytes()].concat()
+    }
+
+    /// The worker id and reward of a [`Self::worker_reward_entry`].
+    pub(crate) fn parse_worker_reward(entry: &[u8]) -> Option<(String, u64)> {
+        let (reward, id) = entry.split_first_chunk::<8>()?;
+        let id = String::from_utf8(id.to_vec()).ok()?;
+        Some((id, u64::from_be_bytes(*reward)))
     }
 
     pub fn read_allowance<K: KVStore>(
@@ -807,14 +800,13 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_index_accumulates_multiple_registrations() {
-        let mut worker_ids = Vec::new();
-
-        assert!(MirasetApp::add_worker_id(&mut worker_ids, "worker_a"));
-        assert!(MirasetApp::add_worker_id(&mut worker_ids, "worker_b"));
-        assert!(!MirasetApp::add_worker_id(&mut worker_ids, "worker_a"));
-
-        assert_eq!(worker_ids, ["worker_a", "worker_b"]);
+    fn a_worker_reward_entry_reads_back() {
+        let entry = MirasetApp::worker_reward_entry("gpu_01", 7);
+        assert_eq!(
+            MirasetApp::parse_worker_reward(&entry),
+            Some(("gpu_01".to_string(), 7))
+        );
+        assert_eq!(MirasetApp::parse_worker_reward(&entry[..7]), None);
     }
 
     #[test]

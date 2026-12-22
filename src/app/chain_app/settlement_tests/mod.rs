@@ -258,3 +258,156 @@ fn penalties_in_two_unfinished_epochs_both_hold() {
     assert_eq!(sim.epoch(1).total_tokens, 0, "both penalized in epoch 1");
     assert_eq!(sim.minted(), COMPUTE_POOL);
 }
+
+/// M3: each task, each worker with a settled task and each worker that began to unbond is one
+/// record, so this many blocks settle an epoch, whatever became of its tasks.
+#[test]
+fn a_settlement_takes_as_many_blocks_as_its_records_need() {
+    const TASKS: usize = 9;
+    for limit in [1, 2, 4, 100] {
+        let mut sim = Sim::new(limit);
+        let mut transactions: Vec<_> = (0..TASKS)
+            .map(|i| sim.escrow(&format!("t-{i}"), i % 2))
+            .collect();
+        transactions.extend([sim.register(0), sim.unbond(0, 5)]);
+        // Two tasks never get a receipt and one of the others is challenged.
+        let receipts = (0..TASKS - 2)
+            .map(|i| sim.receipt(&format!("t-{i}"), i % 2, sim.now))
+            .collect();
+        sim.block(transactions, receipts);
+        let challenge = sim.challenge("t-0");
+        sim.block(vec![challenge], vec![]);
+        sim.wait_until_closable();
+        let close = sim.close(0);
+        sim.block(vec![close], vec![]);
+        let (workers, unbonds) = (2, 1);
+        let records = TASKS as u64 + workers + unbonds;
+        assert_eq!(1 + sim.settle(0), records.div_ceil(limit), "limit {limit}");
+        assert_eq!(sim.epoch(0).close_cursor, records);
+    }
+}
+
+/// Of a settled epoch the state keeps the task statuses and the workers' rewards, and nothing else:
+/// no job, escrow or index entry (L1).
+#[test]
+fn a_settlement_leaves_no_task_records_behind() {
+    for limit in [1, 10_000] {
+        let mut sim = Sim::new(limit);
+        let before = sim.keys();
+        let escrows = (0..4).map(|i| sim.escrow(&format!("t-{i}"), 0)).collect();
+        let receipts = (0..3)
+            .map(|i| sim.receipt(&format!("t-{i}"), 0, sim.now))
+            .collect();
+        sim.block(escrows, receipts);
+        sim.wait_until_closable();
+        let close = sim.close(0);
+        sim.block(vec![close], vec![]);
+        sim.settle(0);
+        let keys = sim.keys();
+        // Accounts and public keys belong to their owners, not to the tasks.
+        let added: Vec<Vec<u8>> = keys
+            .difference(&before)
+            .filter(|key| !key.starts_with(b"acc:") && !key.starts_with(b"pk:"))
+            .cloned()
+            .collect();
+        let workers = MirasetApp::epoch_workers_key(0);
+        let mut expected = vec![
+            MirasetApp::epoch_key(1),
+            MirasetApp::index_entry_key(&workers, 0),
+            workers,
+            MirasetApp::task_key("t-0"),
+            MirasetApp::task_key("t-1"),
+            MirasetApp::task_key("t-2"),
+        ];
+        expected.sort();
+        assert_eq!(added, expected, "limit {limit}");
+    }
+}
+
+/// A settlement step changes only the workers of its records, however many are registered.
+#[test]
+fn a_settlement_step_does_not_depend_on_the_number_of_workers() {
+    let mut sim = Sim::new(1);
+    let unbonds = vec![sim.unbond(0, 1), sim.unbond(1, 1)];
+    sim.block(unbonds, vec![]);
+    sim.wait_until_closable();
+    let close = sim.close(0);
+    sim.block(vec![close], vec![]);
+    assert_eq!((sim.worker(0).unbonding, sim.worker(1).unbonding), (0, 1));
+    sim.block(vec![], vec![]);
+    assert_eq!((sim.worker(0).unbonding, sim.worker(1).unbonding), (0, 0));
+    assert_eq!(sim.epoch(0).status, EpochStatus::Finalized);
+}
+
+/// L3: damaged records are counted and left alone; every other record of the epoch settles and
+/// the chain goes on.
+#[test]
+fn a_damaged_record_does_not_stop_the_settlement() {
+    for limit in [1, 10_000] {
+        let mut sim = Sim::new(limit);
+        let escrows = (0..4).map(|i| sim.escrow(&format!("t-{i}"), 0)).collect();
+        let receipts = (0..4)
+            .map(|i| sim.receipt(&format!("t-{i}"), 0, sim.now))
+            .collect();
+        sim.block(escrows, receipts);
+        let tasks = MirasetApp::epoch_escrows_key(0);
+        sim.overwrite(&MirasetApp::index_entry_key(&tasks, 0), None);
+        sim.overwrite(&MirasetApp::job_key("t-1"), Some(b"{"));
+        sim.wait_until_closable();
+        let close = sim.close(0);
+        sim.block(vec![close], vec![]);
+        sim.settle(0);
+        assert_eq!(sim.epoch(0).unsettled_records, 2, "limit {limit}");
+        assert_eq!(sim.epoch(0).total_tokens, 2 * TOKENS);
+        assert_eq!(sim.status("t-0").as_deref(), Some("submitted"));
+        assert_eq!(sim.status("t-3").as_deref(), Some("settled"));
+        assert_eq!(sim.worker(0).rewards_accumulated, COMPUTE_POOL);
+    }
+}
+
+/// The shares are the ones of the reference formula, up to the base unit rounding moves, and
+/// add up to the same pool.
+#[test]
+fn rewards_match_the_reference_distribution() {
+    const TASKS: usize = 7;
+    let mut sim = Sim::new(2);
+    // Two tasks for worker 0 and five for worker 1: neither share is whole.
+    let worker = |i: usize| usize::from(i >= 2);
+    let escrows = (0..TASKS)
+        .map(|i| sim.escrow(&format!("t-{i}"), worker(i)))
+        .collect();
+    let receipts = (0..TASKS)
+        .map(|i| sim.receipt(&format!("t-{i}"), worker(i), sim.now))
+        .collect();
+    sim.block(escrows, receipts);
+    sim.wait_until_closable();
+    let close = sim.close(0);
+    sim.block(vec![close], vec![]);
+    sim.settle(0);
+
+    let workers = [(0, 2 * TOKENS), (1, 5 * TOKENS)].map(|(index, tokens)| WorkerInfo {
+        epoch_tokens: tokens,
+        active: true,
+        ..sim.worker(index)
+    });
+    let expected = crate::core::types::EpochRewardConfig::default().distribute(BUDGET, &workers);
+    let stored = sim.epoch(0).distribution.unwrap();
+    assert_eq!(
+        (
+            stored.compute_pool,
+            stored.capacity_pool,
+            stored.undistributed
+        ),
+        (
+            expected.compute_pool,
+            expected.capacity_pool,
+            expected.undistributed
+        )
+    );
+    for (index, worker) in workers.iter().enumerate() {
+        let paid = sim.worker(index).rewards_accumulated;
+        let reference = expected.worker_rewards[&worker.worker_id];
+        assert!(paid.abs_diff(reference) <= 1, "{paid} vs {reference}");
+    }
+    assert_eq!(sim.minted(), COMPUTE_POOL);
+}

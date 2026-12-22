@@ -24,8 +24,6 @@ use hotstuff_rs::types::update_sets::AppStateUpdates;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-const WORKER_IDS_KEY: &[u8] = b"workers:all_ids";
-
 /// State a block has changed so far. `None` from an `apply_*` method means the item is invalid
 /// on top of this state; the execution must then be discarded (use a copy when trying items).
 #[derive(Clone)]
@@ -47,8 +45,6 @@ pub(super) struct BlockExecution {
     pub(super) local_jobs: BTreeMap<String, PendingJob>,
     /// This block's timestamp (Unix ms), set by `set_block_time`.
     pub(super) block_time_ms: u64,
-    worker_ids: Vec<String>,
-    worker_ids_modified: bool,
     pub(super) current_epoch: EpochInfo,
     pub(super) epoch_modified: bool,
     /// The previous epoch while its records settle (`settlement.rs`).
@@ -80,11 +76,6 @@ impl BlockExecution {
             local_escrows: BTreeMap::new(),
             local_jobs: BTreeMap::new(),
             block_time_ms: 0,
-            worker_ids: tree
-                .app_state(WORKER_IDS_KEY)
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default(),
-            worker_ids_modified: false,
             current_epoch: MirasetApp::read_current_epoch(tree),
             epoch_modified: false,
             closing_epoch: MirasetApp::read_closing_epoch(tree),
@@ -262,11 +253,19 @@ impl BlockExecution {
         Some(())
     }
 
-    pub(super) fn take_worker<K: KVStore>(
-        &mut self,
+    /// The worker as this block has left it.
+    pub(super) fn worker<K: KVStore>(
+        &self,
         tree: &Tree<'_, '_, K>,
         id: &str,
     ) -> Option<WorkerInfo> {
+        self.local_workers
+            .get(id)
+            .cloned()
+            .or_else(|| MirasetApp::read_worker(tree, id))
+    }
+
+    fn take_worker<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, id: &str) -> Option<WorkerInfo> {
         self.local_workers
             .remove(id)
             .or_else(|| MirasetApp::read_worker(tree, id))
@@ -433,9 +432,7 @@ impl BlockExecution {
                     worker.endpoint = endpoint;
                 }
                 worker.set_active(worker.stake >= MIN_WORKER_BOND, self.current_epoch.epoch_id);
-                self.local_workers.insert(worker_id.clone(), worker);
-                self.worker_ids_modified |=
-                    MirasetApp::add_worker_id(&mut self.worker_ids, &worker_id);
+                self.local_workers.insert(worker_id, worker);
             }
             WorkerBondAction::Unbond { worker_id, amount } => {
                 if tx.amount != 0 {
@@ -448,7 +445,11 @@ impl BlockExecution {
                 }
                 // Two steps (TODO 8.5.1): the amount leaves the active stake now but stays
                 // slashable until this epoch has settled, when it is paid to the owner.
-                worker.begin_unbonding(amount, self.current_epoch.epoch_id)?;
+                let epoch_id = self.current_epoch.epoch_id;
+                if worker.begin_unbonding(amount, epoch_id)? {
+                    let index_key = MirasetApp::epoch_unbonds_key(epoch_id);
+                    self.push_index(tree, &index_key, worker_id.clone().into_bytes())?;
+                }
                 self.local_workers.insert(worker_id, worker);
             }
             WorkerBondAction::Slash {
@@ -523,7 +524,8 @@ impl BlockExecution {
             return None;
         }
         let epoch_id = self.current_epoch.epoch_id;
-        self.push_index(tree, epoch_id, &action.job_id, false)?;
+        let index_key = MirasetApp::epoch_escrows_key(epoch_id);
+        self.push_index(tree, &index_key, action.job_id.clone().into_bytes())?;
         self.local_escrows.insert(
             action.job_id,
             JobEscrow {
@@ -631,11 +633,7 @@ impl BlockExecution {
         }
 
         // The worker must be registered with a bond (ADR-0007) and must have signed.
-        let worker = self
-            .local_workers
-            .get(&receipt.worker_id)
-            .cloned()
-            .or_else(|| MirasetApp::read_worker(tree, &receipt.worker_id))?;
+        let worker = self.worker(tree, &receipt.worker_id)?;
         if !worker.active || worker.stake < MIN_WORKER_BOND || worker.owner_address.is_empty() {
             return None;
         }
@@ -736,7 +734,6 @@ impl BlockExecution {
             submitted_at: now_secs,
             challenged: false,
         };
-        self.push_index(tree, epoch_id, &receipt.task_id, true)?;
         self.local_escrows.insert(receipt.task_id.clone(), escrow);
         self.local_jobs.insert(receipt.task_id.clone(), job);
         self.local_tasks.insert(receipt.task_id.clone());
@@ -774,83 +771,68 @@ impl BlockExecution {
             || tree.app_state(&MirasetApp::task_key(task_id)).is_some()
     }
 
-    /// The number of ids in the index stored under `count_key`, seeing this block's own writes.
-    pub(super) fn index_count<K: KVStore>(
-        &self,
-        tree: &Tree<'_, '_, K>,
-        count_key: Vec<u8>,
-    ) -> u64 {
-        self.updates
-            .get_insert(&count_key)
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-            .map(u64::from_be_bytes)
-            .or_else(|| {
-                tree.app_state(&count_key)
-                    .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-                    .map(u64::from_be_bytes)
-            })
-            .unwrap_or(0)
+    /// A state value as this block has left it, for keys written directly by [`Self::put`].
+    fn value<K: KVStore>(&self, tree: &Tree<'_, '_, K>, key: &[u8]) -> Option<Vec<u8>> {
+        match self.updates.get_insert(&key.to_vec()) {
+            Some(value) => Some(value.clone()),
+            None if self.updates.contains_delete(&key.to_vec()) => None,
+            None => tree.app_state(key),
+        }
     }
 
-    /// The id at `seq` of the epoch's job (`jobs`) or escrow index, seeing this block's writes.
-    pub(super) fn index_id<K: KVStore>(
+    /// The number of entries in the index under `index_key`, seeing this block's own writes.
+    pub(super) fn index_len<K: KVStore>(&self, tree: &Tree<'_, '_, K>, index_key: &[u8]) -> u64 {
+        MirasetApp::index_len(self.value(tree, index_key))
+    }
+
+    /// Entry `seq` of the index under `index_key`, seeing this block's own writes.
+    pub(super) fn index_entry<K: KVStore>(
         &self,
         tree: &Tree<'_, '_, K>,
-        epoch_id: u64,
+        index_key: &[u8],
         seq: u64,
-        jobs: bool,
-    ) -> Option<String> {
-        let key = if jobs {
-            MirasetApp::epoch_job_entry_key(epoch_id, seq)
-        } else {
-            MirasetApp::epoch_escrow_entry_key(epoch_id, seq)
-        };
-        let bytes = self
-            .updates
-            .get_insert(&key)
-            .cloned()
-            .or_else(|| tree.app_state(&key))?;
-        String::from_utf8(bytes).ok()
+    ) -> Option<Vec<u8>> {
+        self.value(tree, &MirasetApp::index_entry_key(index_key, seq))
     }
 
-    /// Append `id` to `epoch_id`'s index: one entry key plus the counter (owner decision
-    /// 2026-12-22). Per-entry keys keep the cost of an id constant and let one block touch two
-    /// epochs without dropping either index.
-    fn push_index<K: KVStore>(
+    /// Append `entry` to the index under `index_key`.
+    pub(super) fn push_index<K: KVStore>(
         &mut self,
         tree: &Tree<'_, '_, K>,
-        epoch_id: u64,
-        id: &str,
-        jobs: bool,
+        index_key: &[u8],
+        entry: Vec<u8>,
     ) -> Option<()> {
-        let count_key = if jobs {
-            MirasetApp::epoch_jobs_key(epoch_id)
-        } else {
-            MirasetApp::epoch_escrows_key(epoch_id)
-        };
-        let seq = self.index_count(tree, count_key.clone());
-        let entry_key = if jobs {
-            MirasetApp::epoch_job_entry_key(epoch_id, seq)
-        } else {
-            MirasetApp::epoch_escrow_entry_key(epoch_id, seq)
-        };
-        self.put(entry_key, id.as_bytes().to_vec());
-        self.put(count_key, seq.checked_add(1)?.to_be_bytes().to_vec());
+        let seq = self.index_len(tree, index_key);
+        let len = seq.checked_add(1)?;
+        self.put(MirasetApp::index_entry_key(index_key, seq), entry);
+        self.put(index_key.to_vec(), len.to_be_bytes().to_vec());
         Some(())
     }
 
-    pub(super) fn credit<K: KVStore>(
+    fn credit<K: KVStore>(
         &mut self,
         address: &str,
         tree: &Tree<'_, '_, K>,
         amount: u64,
     ) -> Option<()> {
-        if amount == 0 {
-            return Some(());
+        self.credit_all(tree, &[(address, amount)])
+    }
+
+    /// Add each amount to its account; all of them or, on overflow, none.
+    pub(super) fn credit_all<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        credits: &[(&str, u64)],
+    ) -> Option<()> {
+        let mut credited: BTreeMap<String, AccountState> = BTreeMap::new();
+        for (address, amount) in credits.iter().filter(|(_, amount)| *amount > 0) {
+            let mut account = credited
+                .remove(*address)
+                .unwrap_or_else(|| self.account(tree, address));
+            account.balance = account.balance.checked_add(*amount)?;
+            credited.insert((*address).to_string(), account);
         }
-        let mut account = self.take_account(tree, address);
-        account.balance = account.balance.checked_add(amount)?;
-        self.local_accounts.insert(address.to_string(), account);
+        self.local_accounts.extend(credited);
         Some(())
     }
 
@@ -872,12 +854,6 @@ impl BlockExecution {
 
     /// Write the changed state in deterministic order and compute the state commitment root.
     pub(super) fn finish(mut self) -> Option<(AppStateUpdates, [u8; 32])> {
-        if self.worker_ids_modified {
-            self.worker_ids.sort();
-            let val = serde_json::to_vec(&self.worker_ids).ok()?;
-            self.put(WORKER_IDS_KEY.to_vec(), val);
-        }
-
         if self.epoch_modified {
             let val = self.current_epoch.to_bytes().ok()?;
             self.put(MirasetApp::current_epoch_key(), val.clone());
