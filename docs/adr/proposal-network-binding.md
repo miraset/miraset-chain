@@ -42,7 +42,8 @@ parameters, which is the usual case for devnets made from one template.
 
 ## 2. Proposal: a network id
 
-Define one 32-byte **network id** that every party can compute from the genesis file:
+Define one 32-byte **network id** that every party can compute from the genesis file (the domain is `MIRASET:NETWORK:v2`
+since 2026-12-22, when the epoch rules changed):
 
 ```
 network_id = SHA-256( "MIRASET:NETWORK:v1"

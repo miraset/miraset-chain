@@ -23,7 +23,9 @@ use miraset_chain::signer::process::{
 };
 use miraset_chain::signer::{RemoteSigner, RemoteSignerExpectation};
 use miraset_chain::storage::maintenance::{self, ExpectedChain, MaintenanceError};
-use miraset_chain::storage::{MemKVStore, RedbKVStore, read_recovery_metadata};
+use miraset_chain::storage::{
+    MemKVStore, RedbKVStore, check_schema_version, read_recovery_metadata,
+};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -926,10 +928,12 @@ fn open_signing_guard(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let chain_has_data = read_recovery_metadata(kv_store)
-        .map_err(|e| format!("cannot read recovery metadata: {e}"))?
-        .is_some();
-    let mode = OpenMode::for_startup(chain_has_data, cli.init_signing_guard);
+    let metadata = read_recovery_metadata(kv_store)
+        .map_err(|e| format!("cannot read recovery metadata: {e}"))?;
+    if let Some(metadata) = &metadata {
+        check_schema_version(metadata)?;
+    }
+    let mode = OpenMode::for_startup(metadata.is_some(), cli.init_signing_guard);
     let identity = GuardIdentity {
         chain_id,
         validator: vk.to_bytes(),

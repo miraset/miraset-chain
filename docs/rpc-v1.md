@@ -49,7 +49,7 @@ Signatures bind a 32-byte network id, not the numeric `chain_id` (network-bindin
 2026-11-29). Anyone can compute it from the network's `genesis.json`:
 
 ```
-network_id           = SHA-256("MIRASET:NETWORK:v1" ‖ chain_id (u64 BE) ‖ genesis_salt (32)
+network_id           = SHA-256("MIRASET:NETWORK:v2" ‖ chain_id (u64 BE) ‖ genesis_salt (32)
                                ‖ validator_set_digest (32) ‖ genesis_state_commitment (32))
 validator_set_digest = SHA-256("MIRASET:VALIDATORS:v2" ‖ count (u32 BE)
                                ‖ per validator, sorted by key: hybrid pubkey (1985) ‖ power (u64 BE))
@@ -91,7 +91,7 @@ key needs a new signature. A receipt names its coordinator by `coordinator` (add
 `GET /v1/params` lists the coordinators' keys. The worker signs with the key registered for the
 worker's owner address, which the owner's registration transaction registers.
 
-Canonical encoding v3 (blocks, digests) stores keys and signatures as raw bytes; JSON keeps hex.
+Canonical encoding v4 (blocks, digests; `version` 4 in transactions and receipts) stores keys and signatures as raw bytes; JSON keeps hex.
 A block carries its transactions and receipts in two parts: the body, with every signature
 left empty, and the witness, the signatures in block order. The block hash commits to the
 body, and the body to the witness through a witness root, so validators can drop the witness

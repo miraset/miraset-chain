@@ -11,8 +11,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-/// Domain of the network id hash.
-pub const DOMAIN_NETWORK_V1: &[u8] = b"MIRASET:NETWORK:v1";
+/// Domain of the network id hash. v2 (2026-12-22): epochs settle behind the next one and amounts
+/// are base units. The same genesis file names another network than before, so nodes of the old
+/// rules fail the transport handshake instead of joining and disagreeing on the first close.
+pub const DOMAIN_NETWORK_V2: &[u8] = b"MIRASET:NETWORK:v2";
 /// Domain of the validator set digest inside the network id.
 pub const DOMAIN_VALIDATORS_V2: &[u8] = b"MIRASET:VALIDATORS:v2";
 
@@ -21,7 +23,7 @@ pub const DOMAIN_VALIDATORS_V2: &[u8] = b"MIRASET:VALIDATORS:v2";
 pub struct NetworkId([u8; 32]);
 
 impl NetworkId {
-    /// `SHA-256(MIRASET:NETWORK:v1 ‖ chain_id (u64 BE) ‖ salt ‖ validator_set_digest ‖
+    /// `SHA-256(MIRASET:NETWORK:v2 ‖ chain_id (u64 BE) ‖ salt ‖ validator_set_digest ‖
     /// genesis_state_commitment)`. Every input is fixed length, so the encoding is unambiguous.
     pub fn derive(
         chain_id: u64,
@@ -30,7 +32,7 @@ impl NetworkId {
         genesis_state_commitment: &[u8; 32],
     ) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(DOMAIN_NETWORK_V1);
+        hasher.update(DOMAIN_NETWORK_V2);
         hasher.update(chain_id.to_be_bytes());
         hasher.update(salt);
         hasher.update(validator_set_digest(validators));
@@ -178,7 +180,7 @@ mod tests {
         );
         assert_eq!(
             NetworkId::derive(chain, &salt, &validators, &state).to_hex(),
-            "982b4da562994201cc8a78feee4148ac4bac060c5c6e4f9eb6edca815949b793"
+            "7f7810c4c4e27eb502461c5c5ced0bb8d2e44e40e9796d539480fc9bcd2f512d"
         );
     }
 

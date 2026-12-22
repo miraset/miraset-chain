@@ -221,6 +221,7 @@ impl PeerWorker {
                         self.rejections.record(reason);
                         tracing::warn!(
                             reason = reason.as_str(),
+                            %error,
                             %address,
                             lane = self.lane,
                             "outbound peer connection refused"

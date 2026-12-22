@@ -136,7 +136,14 @@ struct RefusedError(Rejection);
 
 impl std::fmt::Display for RefusedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "transport refused: {}", self.0.as_str())
+        write!(f, "transport refused: {}", self.0.as_str())?;
+        if self.0 == Rejection::HandshakeFailed {
+            write!(
+                f,
+                " (the peer may run another network or an incompatible version)"
+            )?;
+        }
+        Ok(())
     }
 }
 

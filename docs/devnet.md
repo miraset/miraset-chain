@@ -198,6 +198,13 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   minimum fee per byte, both 0 by default; the new fields change every genesis hash), and
   canonical encoding v3, in which a block stores its signatures apart from its body. Recreate
   devnets made before either change.
+  Since 2026-12-22 a closed epoch settles behind the next one, amounts are base units (1 MIR =
+  10^6) and total emission is capped (`docs/adr/proposal-bounded-epoch-finalization.md`). Storage
+  schema v5, canonical encoding v4 and network id domain `MIRASET:NETWORK:v2` keep the versions
+  apart: an older data directory is refused at start with "unsupported storage schema version", an
+  older transaction or receipt with "unsupported … encoding version", and an older node fails the
+  transport handshake. Recreate devnets (guards included) and regenerate testnet genesis files:
+  amounts in an old one mean a millionth of what they did.
 - A consensus safety halt (guard fault, chain write failure, or a panic on any `hs-*` consensus
   thread) makes `/v1/health` return 503
   `{"status":"halted","reason":…}` and the process exit with code 3 after 5s; compose restarts it

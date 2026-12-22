@@ -29,8 +29,11 @@ pub(crate) const COMMIT_SEQ_KEY: &[u8] = b"meta:commit_seq_v1";
 /// Current durable storage schema version (PRD R05). v2 (2026-11-29) records the network id
 /// in recovery metadata; v3 (2026-12-06) stores hybrid validator keys and signatures in consensus
 /// data (`hotstuff_rs` patch #24); v4 (2026-12-06) hashes blocks over the certificate body and
-/// a signatures root (patch #26). Older stores are refused and the devnet is recreated.
-pub const STORAGE_SCHEMA_VERSION: u32 = 4;
+/// a signatures root (patch #26); v5 (2026-12-22) settles a closed epoch behind the next one,
+/// with new per-epoch indexes, worker and epoch fields and amounts in base units. Versions
+/// written while v5 was being built (966753e to 01587ba) called themselves v4 too and are refused
+/// with it. Older stores are refused and the devnet is recreated.
+pub const STORAGE_SCHEMA_VERSION: u32 = 5;
 
 /// Versioned deterministic snapshot of finalized application and receipt state (PRD R05/R10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +568,22 @@ pub fn read_recovery_metadata<K: KVStore>(store: &K) -> Result<Option<RecoveryMe
         .map_err(|e| format!("corrupt recovery metadata: {e}"))
 }
 
+/// Refuse a store written with another state format. Comes before every other startup check: a
+/// new version usually changes the genesis hash too, and the signing guard and the network id
+/// would then be blamed for it.
+pub fn check_schema_version(meta: &RecoveryMetadata) -> Result<(), String> {
+    if meta.schema_version == STORAGE_SCHEMA_VERSION {
+        return Ok(());
+    }
+    Err(format!(
+        "unsupported storage schema version: found {}, expected {STORAGE_SCHEMA_VERSION}. Another \
+         version of miraset-chain wrote this data directory and its chain cannot continue on \
+         this one: join or create a network of this version with an empty --data-dir, or run the \
+         version that wrote it",
+        meta.schema_version
+    ))
+}
+
 /// Fail-closed validation of durable storage state on startup/recovery (PRD R05).
 /// Verifies schema version, chain id, network id (which commits to the genesis state, the
 /// validator set and the salt), and committed block payload integrity.
@@ -577,12 +596,7 @@ pub fn validate_recovery_state<K: KVStore>(
         "missing recovery metadata in store (uninitialized or incomplete genesis)".to_string()
     })?;
 
-    if meta.schema_version != STORAGE_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported storage schema version: found {}, expected {}",
-            meta.schema_version, STORAGE_SCHEMA_VERSION
-        ));
-    }
+    check_schema_version(&meta)?;
 
     if meta.chain_id != expected_chain_id {
         return Err(format!(

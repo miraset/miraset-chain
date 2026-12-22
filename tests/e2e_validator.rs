@@ -12,6 +12,7 @@ mod common;
 
 use common::e2e::*;
 use std::fs;
+use std::time::Duration;
 
 #[test]
 fn test_e2e_guard_survives_sigkill_and_chain_continues() {
@@ -142,4 +143,41 @@ fn test_e2e_wiped_chain_data_with_guard_kept_refuses_fork_until_data_is_back() {
     wait_healthy_with_height(&v, &restored, MIN_HEIGHT_BEFORE_CRASH + 1, RECOVERY_TIMEOUT);
     let log = restored.log_text();
     assert!(!log.contains("SAFETY HALT"), "{log}");
+}
+
+/// A data directory of an older version is refused as such. The genesis usually changed with the
+/// version, so the signing guard does not match either; that must not hide the real reason.
+#[test]
+fn test_e2e_a_data_directory_of_an_older_version_is_refused_by_name() {
+    use miraset_chain::storage::{
+        RedbKVStore, STORAGE_SCHEMA_VERSION, read_recovery_metadata, write_recovery_metadata,
+    };
+    let mut v = Validator::init();
+    let mut run = v.start(&["--init-signing-guard", "--shutdown-drain-ms", "0"]);
+    wait_healthy_with_height(&v, &run, 2, STARTUP_TIMEOUT);
+    sigterm(run.child.id());
+    assert!(run.wait_exit(Duration::from_secs(20)).unwrap().success());
+
+    {
+        let mut store = RedbKVStore::open(v.chain_file()).unwrap();
+        let mut meta = read_recovery_metadata(&store).unwrap().unwrap();
+        meta.schema_version = STORAGE_SCHEMA_VERSION - 1;
+        write_recovery_metadata(&mut store, &meta).unwrap();
+    }
+    let genesis_file = v.devnet_dir().join("genesis.json");
+    let mut genesis: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&genesis_file).unwrap()).unwrap();
+    genesis["protocol"]["epoch_seconds"] = 7_200.into();
+    std::fs::write(&genesis_file, genesis.to_string()).unwrap();
+
+    let mut run = v.start(&["--shutdown-drain-ms", "0"]);
+    let status = run.wait_exit(Duration::from_secs(20)).expect("refused");
+    assert!(!status.success());
+    let log = run.log_text();
+    let found = format!(
+        "schema version: found {}, expected {STORAGE_SCHEMA_VERSION}",
+        STORAGE_SCHEMA_VERSION - 1
+    );
+    assert!(log.contains(&found), "{log}");
+    assert!(log.contains("empty --data-dir"), "says what to do: {log}");
 }

@@ -6,8 +6,10 @@ use crate::crypto::{PqPublicKey, PqSignature, PqSigningKey};
 
 /// Current canonical protocol encoding version (PRD R03). v2 (2026-12-05,
 /// `docs/adr/proposal-post-quantum-signatures.md`): transaction public keys and signatures are
-/// the hybrid Ed25519 + ML-DSA-65 scheme (`crate::crypto`) and are stored as raw bytes.
-pub const PROTOCOL_ENCODING_VERSION: u8 = 3;
+/// the hybrid Ed25519 + ML-DSA-65 scheme (`crate::crypto`) and are stored as raw bytes. v3
+/// (2026-12-05): blocks store signatures apart from the body. v4 (2026-12-22): amounts are base
+/// units of 10^-6 MIR; the layout is that of v3, but the same number means a millionth as much.
+pub const PROTOCOL_ENCODING_VERSION: u8 = 4;
 
 /// Domain-separation tags for cryptographic signing and commitments (PRD R03).
 /// Transaction signatures. v3 (network-binding proposal, 2026-11-29) binds the network id in
@@ -2598,7 +2600,7 @@ mod tests {
         assert_eq!(tx_bytes[4], PROTOCOL_ENCODING_VERSION);
         assert_eq!(
             hex::encode(&tx_bytes),
-            "4d5458310300000005616c696365000000000000000100000003626f6200000000000001f4000000000000000a000000000000000000000000"
+            "4d5458310400000005616c696365000000000000000100000003626f6200000000000001f4000000000000000a000000000000000000000000"
         );
         assert_eq!(Transaction::from_canonical_bytes(&tx_bytes).unwrap(), tx);
 
