@@ -282,11 +282,13 @@ pub async fn run_receipts(
                     stream.network,
                     &stream.coordinator,
                     &stream.worker_owner,
-                    task_id,
-                    &payer,
-                    &stream.worker_id,
-                    stream.price_per_token,
-                    epoch,
+                    &workload::ReceiptJob {
+                        task_id: &task_id,
+                        client_address: &payer,
+                        worker_id: &stream.worker_id,
+                        price_per_token: stream.price_per_token,
+                        epoch_id: epoch,
+                    },
                 );
                 (item, tick, false)
             }

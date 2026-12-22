@@ -69,25 +69,37 @@ pub fn worker_id(run_id: u64, stream: usize) -> String {
     format!("lg-{run_id:016x}-worker-{stream:03}")
 }
 
-/// A receipt for `RECEIPT_TOKENS` paid by `client_address`, priced at `price_per_token`, anchored
-/// to `epoch_id` and signed by the coordinator and by the worker's owner key.
+/// The job a load receipt is for: who pays, which worker ran it, at what price and epoch.
+pub struct ReceiptJob<'a> {
+    pub task_id: &'a str,
+    pub client_address: &'a str,
+    pub worker_id: &'a str,
+    pub price_per_token: u64,
+    pub epoch_id: u64,
+}
+
+/// A receipt for `RECEIPT_TOKENS` of `job`, signed by the coordinator and by the worker's owner
+/// key.
 pub fn signed_receipt(
     network: NetworkId,
     coordinator: &PqSigningKey,
     worker_owner: &PqSigningKey,
-    task_id: String,
-    client_address: &str,
-    worker_id: &str,
-    price_per_token: u64,
-    epoch_id: u64,
+    job: &ReceiptJob<'_>,
 ) -> ComputeReceipt {
+    let ReceiptJob {
+        task_id,
+        client_address,
+        worker_id,
+        price_per_token,
+        epoch_id,
+    } = *job;
     let cost = RECEIPT_TOKENS.saturating_mul(price_per_token);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
     let mut receipt = ComputeReceipt::new(
-        task_id.clone(),
+        task_id,
         client_address,
         worker_id,
         "loadgen-coordinator",
@@ -206,11 +218,13 @@ mod tests {
             NET_A,
             &coordinator,
             &owner,
-            task_id(3, 0, 1),
-            &address(&sender),
-            "w",
-            2,
-            0,
+            &ReceiptJob {
+                task_id: &task_id(3, 0, 1),
+                client_address: &address(&sender),
+                worker_id: "w",
+                price_per_token: 2,
+                epoch_id: 0,
+            },
         );
         assert_eq!(receipt.proof_hash, receipt.anchor_hex());
         assert!(
