@@ -183,7 +183,9 @@ open escrow's `job_id`, the client, model, request hash and worker match, and
 `GET /v1/tasks/{task_id}` states:
 
 - `submitted`: anchored, the escrow is reserved, nobody is paid yet;
-- `challenged`: a `system:challenge` (`{"task_id", "reason"}`) was upheld in the challenge window;
+- `challenged`: a `system:challenge` (`{"task_id", "reason"}`) was upheld in the challenge window.
+  `HashMismatch` and `InvalidSignature` are never upheld: validators check both before they anchor a
+  receipt;
 - `settled` or `refunded`: the epoch closed and this job's record has been settled. A settled job
   pays the worker's owner and refunds the rest of the prepay; a challenged one refunds all of it.
 

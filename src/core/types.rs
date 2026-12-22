@@ -1098,9 +1098,12 @@ impl JobEscrow {
 /// Why a submitted receipt is disputed (SOW §8.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChallengeReason {
-    /// Anchored `proof_hash` is not the hash of the receipt fields.
+    /// Anchored `proof_hash` is not the hash of the receipt fields. Never upheld: every validator
+    /// checks it before the receipt is anchored, and the stored job lacks the worker key needed to
+    /// check it again.
     HashMismatch,
-    /// A required signature does not verify.
+    /// A required signature does not verify. Never upheld, for the same reason: signatures are
+    /// checked before the receipt is anchored and are not stored with the job.
     InvalidSignature,
     /// Token count, price, or escrow max is inconsistent.
     TokenInconsistency,
@@ -1202,6 +1205,10 @@ pub const MAX_EMISSION: u64 = 600_000_000 * MIR;
 
 /// Largest per-epoch reward budget a genesis may set.
 pub const MAX_EPOCH_REWARD_BUDGET: u64 = MAX_EMISSION;
+
+/// Most records a genesis may let one block settle: twice the default. A larger value would bring
+/// back what the limit exists to prevent, a settlement block that outlasts the view time.
+pub const MAX_CLOSE_RECORDS_PER_BLOCK: u64 = 20_000;
 
 /// Protocol parameters fixed at genesis (TODO 8.5.1; owner decision 2026-11-12). Stored in
 /// genesis state, so the genesis commitment covers them; changing them needs a new genesis.
@@ -1437,8 +1444,10 @@ impl ProtocolParams {
         if self.max_slash_bps == 0 || self.max_slash_bps > 10_000 {
             return Err("max_slash_bps must be in 1..=10000".into());
         }
-        if self.close_records_per_block == 0 {
-            return Err("close_records_per_block must be positive".into());
+        if !(1..=MAX_CLOSE_RECORDS_PER_BLOCK).contains(&self.close_records_per_block) {
+            return Err(format!(
+                "close_records_per_block must be in 1..={MAX_CLOSE_RECORDS_PER_BLOCK}"
+            ));
         }
         if !(1..=MAX_CONSENSUS_EPOCH_LENGTH).contains(&self.consensus_epoch_length) {
             return Err(format!(
@@ -2850,6 +2859,14 @@ mod tests {
             },
             ProtocolParams {
                 consensus_epoch_length: MAX_CONSENSUS_EPOCH_LENGTH + 1,
+                ..good.clone()
+            },
+            ProtocolParams {
+                close_records_per_block: 0,
+                ..good.clone()
+            },
+            ProtocolParams {
+                close_records_per_block: MAX_CLOSE_RECORDS_PER_BLOCK + 1,
                 ..good.clone()
             },
             ProtocolParams {
