@@ -16,6 +16,10 @@ use std::path::Path;
 /// leaves room for future reconfiguration.
 const MAX_VALIDATOR_POWER: u64 = 1_000_000;
 const MAX_VALIDATORS: usize = 128;
+/// Most the genesis balances may add up to. Execution refuses a credit that overflows, so a
+/// supply near `u64::MAX` could make an epoch impossible to close; half the range is left for
+/// epoch rewards.
+const MAX_GENESIS_SUPPLY: u64 = u64::MAX / 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -115,6 +119,7 @@ impl GenesisConfig {
             }
         }
         let mut addresses = BTreeSet::new();
+        let mut supply = 0u64;
         for account in &self.accounts {
             if account.address.trim().is_empty() || account.address.trim() != account.address {
                 return Err(format!("invalid account address '{}'", account.address));
@@ -122,6 +127,12 @@ impl GenesisConfig {
             if !addresses.insert(account.address.as_str()) {
                 return Err(format!("duplicate account {}", account.address));
             }
+            supply = supply
+                .checked_add(account.balance)
+                .filter(|total| *total <= MAX_GENESIS_SUPPLY)
+                .ok_or_else(|| {
+                    format!("genesis balances must add up to at most {MAX_GENESIS_SUPPLY}")
+                })?;
         }
         Ok(())
     }
@@ -304,6 +315,14 @@ mod tests {
             |g| g.validators[0].p2p_addr = "node1:0".into(),
             |g| g.accounts.push(g.accounts[0].clone()),
             |g| g.accounts[0].address = " padded".into(),
+            |g| g.accounts[0].balance = MAX_GENESIS_SUPPLY + 1,
+            |g| {
+                g.accounts[0].balance = u64::MAX;
+                g.accounts.push(GenesisAccount {
+                    address: pubkey(10),
+                    balance: 1,
+                });
+            },
             |g| g.genesis_salt = "00".repeat(32),
             |g| g.genesis_salt = "5a".repeat(31),
             |g| g.genesis_salt = "zz".repeat(32),
