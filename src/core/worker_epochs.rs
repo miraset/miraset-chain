@@ -30,6 +30,22 @@ impl WorkerInfo {
         }
     }
 
+    /// Zero the worker's compute score for `current_epoch`.
+    pub(crate) fn mark_penalized(&mut self, current_epoch: u64) {
+        if self.penalty_marked && self.penalized_epoch != current_epoch {
+            self.previous_penalized_epoch = Some(self.penalized_epoch);
+        }
+        self.penalty_marked = true;
+        self.penalized_epoch = current_epoch;
+    }
+
+    /// Whether a penalty zeroed the compute score for `epoch_id`, the current or the previous
+    /// epoch.
+    pub(crate) fn is_penalized_in(&self, epoch_id: u64) -> bool {
+        (self.penalty_marked && self.penalized_epoch == epoch_id)
+            || self.previous_penalized_epoch == Some(epoch_id)
+    }
+
     /// Move `amount` of the stake to the unbonding bond. It stays slashable until `current_epoch`
     /// has settled: until then a challenge can still prove a fault in work it backed.
     pub(crate) fn begin_unbonding(&mut self, amount: u64, current_epoch: u64) -> Option<()> {
@@ -108,6 +124,17 @@ mod tests {
         worker.burn_bond(3, 1);
         assert_eq!(worker.release_unbonding(1), 17);
         assert_eq!(worker.unbonding, 0);
+    }
+
+    #[test]
+    fn a_penalty_holds_for_its_epoch_only() {
+        let mut worker = worker(MIN_WORKER_BOND);
+        assert!(!worker.is_penalized_in(0));
+        for epoch in [0, 1, 1, 3] {
+            worker.mark_penalized(epoch);
+        }
+        assert!(worker.is_penalized_in(3) && worker.is_penalized_in(1));
+        assert!(!worker.is_penalized_in(2) && !worker.is_penalized_in(4));
     }
 
     #[test]

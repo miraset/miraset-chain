@@ -219,3 +219,42 @@ fn the_outcome_does_not_depend_on_the_settlement_limit() {
         assert_eq!(outcome(budget), expected, "budget {budget}");
     }
 }
+
+/// M1: a penalty counts for the epoch of the fault. One in the new epoch neither lifts nor
+/// replaces one in the epoch that is settling.
+#[test]
+fn penalties_in_two_unfinished_epochs_both_hold() {
+    let mut sim = Sim::with_params(slow_with_global_windows());
+    let mut escrows: Vec<_> = (0..FILLER)
+        .map(|i| sim.escrow(&format!("old-{i}"), i % 2))
+        .collect();
+    // A second bond keeps both workers active when they are slashed.
+    escrows.extend([sim.register(0), sim.register(1), sim.slash(0)]);
+    let receipts = (0..FILLER)
+        .map(|i| sim.receipt(&format!("old-{i}"), i % 2, sim.now))
+        .collect();
+    sim.block(escrows, receipts);
+    sim.wait_until_closable();
+    let close = sim.close(0);
+    sim.block(vec![close], vec![]);
+
+    // Epoch 1, while epoch 0 settles: worker 0 is slashed again, worker 1 for the first time.
+    let jobs = vec![sim.escrow("a", 0), sim.escrow("b", 1)];
+    let receipts = (0..2)
+        .map(|i| sim.receipt(["a", "b"][i], i, sim.now))
+        .collect();
+    sim.block(jobs, receipts);
+    let slashes = vec![sim.slash(0), sim.slash(1)];
+    sim.block(slashes, vec![]);
+    assert_eq!(sim.epoch(0).status, EpochStatus::Closing);
+    sim.settle(0);
+    assert_eq!(sim.worker(0).rewards_accumulated, 0, "penalized in epoch 0");
+    assert_eq!(sim.worker(1).rewards_accumulated, COMPUTE_POOL);
+
+    sim.wait_until_closable();
+    let close = sim.close(1);
+    sim.block(vec![close], vec![]);
+    sim.settle(1);
+    assert_eq!(sim.epoch(1).total_tokens, 0, "both penalized in epoch 1");
+    assert_eq!(sim.minted(), COMPUTE_POOL);
+}

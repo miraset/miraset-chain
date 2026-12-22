@@ -286,8 +286,7 @@ impl BlockExecution {
         if amount.is_some() {
             worker.burn_bond(burned, self.current_epoch.epoch_id);
         }
-        worker.penalty_marked = true;
-        worker.penalized_epoch = self.current_epoch.epoch_id;
+        worker.mark_penalized(self.current_epoch.epoch_id);
         let record = SlashRecord {
             epoch_id: self.current_epoch.epoch_id,
             block_time_ms: self.block_time_ms,

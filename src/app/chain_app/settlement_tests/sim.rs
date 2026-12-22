@@ -149,6 +149,15 @@ impl Sim {
         self.worker_tx(self.owners[index].clone(), 0, &action)
     }
 
+    pub(super) fn slash(&mut self, index: usize) -> Transaction {
+        let action = WorkerBondAction::Slash {
+            worker_id: format!("worker-{index}"),
+            slash_amount: 0,
+            reason: "test".into(),
+        };
+        self.worker_tx(self.governance.clone(), 0, &action)
+    }
+
     pub(super) fn escrow(&mut self, job: &str, worker: usize) -> Transaction {
         self.jobs.insert(job.to_string());
         let action = EscrowReserve {

@@ -1871,11 +1871,15 @@ pub struct WorkerInfo {
     #[serde(default)]
     pub measured_vram_gib: u64,
     /// A proven challenge or governance slash zeroed this worker's compute score for
-    /// `penalized_epoch` (REWARDS §8: `P_i = 0`).
+    /// `penalized_epoch`, the latest such epoch (REWARDS §8: `P_i = 0`). The mark stays: it names
+    /// an epoch, so it does not affect later ones.
     #[serde(default)]
     pub penalty_marked: bool,
     #[serde(default)]
     pub penalized_epoch: u64,
+    /// The penalized epoch before `penalized_epoch`, which may still be settling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_penalized_epoch: Option<u64>,
 }
 
 /// Slash records kept per worker; older ones are dropped first (bounds state growth).

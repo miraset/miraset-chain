@@ -118,7 +118,6 @@ impl BlockExecution {
             worker.rewards_accumulated = worker.rewards_accumulated.checked_add(reward)?;
             worker.epoch_tokens = 0;
             worker.capacity_reported &= worker.capacity_epoch > epoch_id;
-            worker.penalty_marked &= worker.penalized_epoch > epoch_id;
             let released = worker.release_unbonding(epoch_id);
             self.credit(&worker.owner_address, tree, reward.checked_add(released)?)?;
             self.local_workers.insert(worker.worker_id.clone(), worker);
@@ -189,7 +188,7 @@ impl BlockExecution {
         let Some(mut worker) = self.take_worker(tree, &job.worker_id) else {
             return Some(());
         };
-        if !(worker.penalty_marked && worker.penalized_epoch == epoch.epoch_id) {
+        if !worker.is_penalized_in(epoch.epoch_id) {
             worker.epoch_tokens = worker.epoch_tokens.checked_add(job.tokens)?;
             epoch.total_tokens = epoch.total_tokens.checked_add(job.tokens)?;
         }
@@ -253,7 +252,7 @@ fn scoring_worker(worker: &WorkerInfo, epoch_id: u64) -> WorkerInfo {
         scoring.uptime_bps = 0;
         scoring.vram_gib = 0;
     }
-    if worker.penalty_marked && worker.penalized_epoch == epoch_id {
+    if worker.is_penalized_in(epoch_id) {
         scoring.epoch_tokens = 0;
     }
     scoring
