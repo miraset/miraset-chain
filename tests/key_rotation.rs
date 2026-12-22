@@ -14,6 +14,9 @@ use miraset_chain::storage::MemKVStore;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod common;
+use common::paused_network::PausableNetwork;
+
 const TEST_CHAIN_ID: u64 = 1337;
 
 fn validator() -> PqSigningKey {
@@ -24,11 +27,13 @@ fn address(key: &PqSigningKey) -> String {
     key.address()
 }
 
-fn setup_node(owner: &PqSigningKey) -> (Arc<MirasetNode<MemKVStore, ChannelNetwork>>, NetworkId) {
+type TestNode = Arc<MirasetNode<MemKVStore, PausableNetwork>>;
+
+fn setup_node(owner: &PqSigningKey) -> (TestNode, NetworkId, PausableNetwork) {
     let keypair = validator();
     let vk = keypair.public_key().validator_id();
     let hub = ChannelNetworkHub::new();
-    let network = ChannelNetwork::new(vk, hub);
+    let network = PausableNetwork::new(ChannelNetwork::new(vk, hub));
     let kv_store = MemKVStore::new();
 
     let owner_address = address(owner);
@@ -52,10 +57,15 @@ fn setup_node(owner: &PqSigningKey) -> (Arc<MirasetNode<MemKVStore, ChannelNetwo
 
     let mempool = Mempool::new();
     let config = NodeConfig::devnet(keypair);
-    let node = Arc::new(MirasetNode::start(config, kv_store, network, mempool));
+    let node = Arc::new(MirasetNode::start(
+        config,
+        kv_store,
+        network.clone(),
+        mempool,
+    ));
     assert_eq!(node.network_id(), network_id);
 
-    (node, network_id)
+    (node, network_id, network)
 }
 
 fn signed_transfer(
@@ -98,7 +108,7 @@ fn wait_for<F: Fn() -> bool>(description: &str, deadline: Instant, condition: F)
 fn test_key_rotation_changes_the_authorizing_key() {
     let owner = PqSigningKey::from_seed(&[21u8; 32]);
     let new_key = PqSigningKey::from_seed(&[22u8; 32]);
-    let (node, network) = setup_node(&owner);
+    let (node, network, _) = setup_node(&owner);
     let recipient = address(&PqSigningKey::from_seed(&[23u8; 32]));
 
     // First, a normal transfer from the original key registers it.
@@ -164,7 +174,7 @@ fn test_key_rotation_changes_the_authorizing_key() {
 fn test_mempool_drops_old_key_transactions_after_rotation_commits() {
     let owner = PqSigningKey::from_seed(&[31u8; 32]);
     let new_key = PqSigningKey::from_seed(&[32u8; 32]);
-    let (node, network) = setup_node(&owner);
+    let (node, network, link) = setup_node(&owner);
     let recipient = address(&PqSigningKey::from_seed(&[33u8; 32]));
 
     // Register the original key.
@@ -180,6 +190,9 @@ fn test_mempool_drops_old_key_transactions_after_rotation_commits() {
     );
 
     // Submit the rotation first, then queue two transactions signed with the current (old) key.
+    // The chain stands still meanwhile: once the rotation is in a block, the old key's
+    // transactions are evicted and new ones refused, however short the time between two calls.
+    link.pause_until_idle();
     let mut rotate = Transaction::new_rotate_key(address(&owner), 1, 1, &new_key, network);
     rotate.sign_with(&owner, network, false);
     assert!(node.submit_transaction(rotate).is_ok());
@@ -190,6 +203,7 @@ fn test_mempool_drops_old_key_transactions_after_rotation_commits() {
     assert!(node.submit_transaction(old_tx_1).is_ok());
     assert!(node.submit_transaction(old_tx_2).is_ok());
     assert_eq!(node.mempool().tx_count(), 3);
+    link.resume();
 
     wait_for(
         "rotation to commit and drop old-key mempool entries",
