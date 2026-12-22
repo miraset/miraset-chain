@@ -645,9 +645,11 @@ fn test_upheld_challenge_refunds_escrow_and_slashes_ten_percent() {
     assert_eq!(closed.undistributed, common::pocc::EPOCH_REWARD_BUDGET);
 }
 
-/// A signed epoch snapshot turns the 40% capacity pool on. Registration VRAM does not.
+/// A self-reported epoch snapshot does not turn the 40% capacity pool on (owner decision
+/// 2026-12-22, vault ADR-0025): until measured capacity exists, the pool rolls over and the
+/// worker earns only the compute pool. Registration VRAM does not either.
 #[test]
-fn test_signed_capacity_snapshot_pays_the_capacity_pool() {
+fn test_self_reported_capacity_snapshot_rolls_the_capacity_pool_over() {
     let mut pocc = Pocc::new("worker-capacity", 169);
     let client_key = key(159);
     let client = address(&client_key);
@@ -681,12 +683,15 @@ fn test_signed_capacity_snapshot_pays_the_capacity_pool() {
     let closed = node.get_epoch(0).unwrap().distribution.unwrap();
     assert_eq!(
         closed.worker_rewards.get(&pocc.worker_id),
-        Some(&common::pocc::EPOCH_REWARD_BUDGET)
+        Some(&common::pocc::COMPUTE_POOL)
     );
-    assert_eq!(closed.undistributed, 0);
+    assert_eq!(
+        closed.undistributed,
+        common::pocc::EPOCH_REWARD_BUDGET - common::pocc::COMPUTE_POOL
+    );
     assert_eq!(
         node.get_account(&pocc.owner_address()).unwrap().balance,
-        owner_before + cost + common::pocc::EPOCH_REWARD_BUDGET
+        owner_before + cost + common::pocc::COMPUTE_POOL
     );
 }
 

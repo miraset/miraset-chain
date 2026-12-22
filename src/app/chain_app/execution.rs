@@ -763,17 +763,16 @@ impl BlockExecution {
         all_workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
 
         // Capacity scores use signed epoch snapshots, not registration defaults (REWARDS §3).
-        // The 40% pool is live: with no measurement the denominator is zero and it rolls over.
+        // The 40% pool is paused (owner decision 2026-12-22, vault ADR-0025): self-reported
+        // uptime and VRAM must not earn capacity rewards until the benchmark and test tasks
+        // exist, so `capacity_measured` stays false and the pool rolls over (§5.2).
         let scoring: Vec<WorkerInfo> = all_workers
             .iter()
             .map(|worker| capacity_scoring_worker(worker, self.current_epoch.epoch_id))
             .collect();
-        let distribution = EpochRewardConfig {
-            capacity_measured: true,
-            ..EpochRewardConfig::default()
-        }
-        .try_distribute(self.current_epoch.reward_budget, &scoring)
-        .ok()?;
+        let distribution = EpochRewardConfig::default()
+            .try_distribute(self.current_epoch.reward_budget, &scoring)
+            .ok()?;
 
         // Credit distributed rewards to worker owners / balances
         for (w_id, reward_amount) in &distribution.worker_rewards {

@@ -1262,7 +1262,7 @@ fn default_price_per_token() -> u64 {
 }
 
 fn default_epoch_reward_budget() -> u64 {
-    6_944
+    6_845
 }
 
 fn default_epoch_seconds() -> u64 {

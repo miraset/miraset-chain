@@ -169,3 +169,35 @@ validator, and in practice a new genesis, because history would replay different
    none.
 4. How long finalized jobs and escrows are kept, and whether `task:<id>` stays forever.
 5. Whether per-receipt settlement remains the target, given vault ADR-0003's Merkle batches.
+
+## Owner decisions (2026-12-22)
+
+Recorded before implementation, per the repository agent instructions.
+
+1. **Option A** — settle in batches over several blocks. The close is stretched over about 30
+   blocks at the planned load.
+2. **`N` = 10,000 records per block** (genesis parameter). Basis: 21,399 records ≈ 0.62 s of
+   execution in the release harness after 74dd91b; at the planned 74 receipts/s an hour has
+   ~266,000 records, so N = 10,000 closes an hour in ~27 blocks. Must be re-measured on the
+   slowest supported validator before mainnet.
+3. **While an epoch is closing, new escrows and receipts for the next epoch are accepted.**
+   Rules for escrows, slashes and unbonding during closing are part of the implementation.
+4. **Finalized `job:`, `escrow:` and index records are deleted after settlement.** A small
+   `task:<id>` status stays forever for replay protection and `GET /v1/tasks/{id}`.
+5. **Per-receipt settlement remains the target** (no Merkle-batch rewrite in this change).
+   Divergences to record in a vault ADR: vault ADR-0003 and REWARDS.md §4 describe
+   Merkle-anchored batches and a `worker_pubkey` field in the receipt payload; this change
+   keeps per-receipt records and removes the worker public key from the stored job record
+   (verification uses the registered worker key).
+
+Related changes authorized in the same round:
+
+- Remove the worker public key from the stored job record.
+- Delete records after settlement (see decision 4).
+- MIR amounts use 6 decimal places (fractional rewards; integer division today zeroes small
+  shares).
+- Epoch reward budget default 6,845 MIR instead of 6,944 (600M MIR over 10 years).
+- The 40% capacity pool is not distributed while capacity is self-reported: it stays
+  undistributed and rolls over, matching vault ADR-0004's MVP zero-denominator rollover and
+  the owner decision of 2026-11-12. Distribution resumes when the benchmark and test tasks
+  of vault ADR-0025 exist.

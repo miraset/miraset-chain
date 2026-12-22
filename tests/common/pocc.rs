@@ -13,7 +13,7 @@ use miraset_chain::crypto::PqSigningKey;
 /// The chain id the PoCC test node runs (genesis and `NodeConfig::devnet`).
 pub const CHAIN_ID: u64 = 1337;
 pub const PRICE_PER_TOKEN: u64 = 2;
-pub const EPOCH_REWARD_BUDGET: u64 = 6_944;
+pub const EPOCH_REWARD_BUDGET: u64 = 6_845;
 /// Short epochs so tests can close one; production default is 3600.
 pub const EPOCH_SECONDS: u64 = 1;
 /// Longer than the test epoch, so challenge deadlines are per receipt (SOW §8.1).

@@ -244,11 +244,11 @@ fn closing_an_epoch_writes_exactly_the_recorded_state() {
     let (root, state) = execute(vec![close_tx()]);
     assert_eq!(
         root,
-        "dcbaf6d9de5efbefaa00fd25606b64b09987100589a2438e9f6d95ab6aa9c4d3"
+        "18c18cb36aa2406a7753eeef4cda4d2c51f380b86faa570911e8f7fa069bc72b"
     );
     assert_eq!(
         state,
-        "2908a24a6ec2bef1127ac7b8e487971255b114b41813fabc50871729ce734595"
+        "467fd85c27b7028363322f1216a1b0dc249e4d06529d102bab4ca45c86d1743c"
     );
 }
 
@@ -283,11 +283,11 @@ fn closing_an_epoch_between_other_job_calls_writes_exactly_the_recorded_state() 
     ]);
     assert_eq!(
         root,
-        "940ab1df3651f20d6ed53149628fa8f2587fc79c5ffa4c36a5f95649906eaa7a"
+        "40e3c73688e6e9faa21078a80b43295c1f458fe84d276e42fc301376cc3a8181"
     );
     assert_eq!(
         state,
-        "522f7f08a1bbae9a410b23965b92a6486590e329b04005c09d99ae5c5b7cf060"
+        "d41c62886b0e7000b96ccc240b67705df6e20f41db4aaa9051966e143b08e875"
     );
 }
 

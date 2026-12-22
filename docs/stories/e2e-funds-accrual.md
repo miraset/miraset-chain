@@ -139,8 +139,8 @@ Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.
 ## 4. Конкретний E2E сценарій з числами
 
 Параметри тестового фікстуру (`tests/common/pocc.rs`): `price_per_token = 2`,
-`epoch_reward_budget = 6_944`, `epoch_seconds = 1`, `MIN_WORKER_BOND = 100`,
-`FEE = 1`. Production defaults: `price=1`, `budget=6_944`, `epoch_seconds=3_600`.
+`epoch_reward_budget = 6_845`, `epoch_seconds = 1`, `MIN_WORKER_BOND = 100`,
+`FEE = 1`. Production defaults: `price=1`, `budget=6_845`, `epoch_seconds=3_600`.
 
 | # | Дія | Ефект на стан |
 |---|---|---|
@@ -150,8 +150,8 @@ Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.
 | 4 | Coordinator + worker підписують receipt `valid`, 40 токенів, клієнт підтвердив | валідний, потрапляє у блок |
 | 5 | Блок фіналізується (3-chain) | client: 9_999 − 80 = **9_919**; owner: 9_899 + 80 = **9_979**; allowance=1_920; worker{completed:1, epoch_tokens:40}; epoch{receipts:1, tokens:40} |
 | 6 | (Антагоністичні receipts: forged-coordinator, no-worker-sig, impostor, unregistered, inflated, cheap, no-client, unconfirmed, wash-trade, over-allowance) — усе відхиляється, стан незмінний | див. `tests/pocc_settlement.rs:82-180` |
-| 7 | Governance закриває епоху 0 (після ≥1s block time) | compute_pool = 6_944×6000/10000 = **4_166**; capacity_pool = **2_778** (undistributed, capacity_measured=false). Один active worker з 40 токенами → compute share = 4_166 (remainder). owner: 9_979 + 4_166 = **14_145**; worker.rewards_accumulated=4_166; undistributed=2_778 |
-| 8 | Епоха 1 стартує | budget₁ = 6_944 + 2_778 = **9_722**; epoch_tokens скинуто |
+| 7 | Governance закриває епоху 0 (після ≥1s block time) | compute_pool = 6_845×6000/10000 = **4_107**; capacity_pool = **2_738** (undistributed, capacity_measured=false — виплата capacity paused до ADR-0025). Один active worker з 40 токенами → compute share = 4_107 (remainder). owner: 9_979 + 4_107 = **14_086**; worker.rewards_accumulated=4_107; undistributed=2_738 |
+| 8 | Епоха 1 стартує | budget₁ = 6_845 + 2_738 = **9_583**; epoch_tokens скинуто |
 
 Очікування збігаються з `test_only_authorized_paid_worker_signed_receipts_settle` (кроки 2–6) та
 `test_rewards_are_minted_only_by_governance_once_per_epoch` (rollover при нулі токенів:
