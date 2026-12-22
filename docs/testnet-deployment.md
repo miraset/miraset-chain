@@ -460,6 +460,19 @@ so). To redeploy with a new chain:
 
 Do not mix old and new genesis data on different nodes.
 
+**Check genesis before rolling out a version from 2026-12-22 or later.** The balances in
+`accounts` may now add up to at most `u64::MAX / 2` (9,223,372,036,854,775,807); before, any sum up
+to `u64::MAX` was accepted. A node refuses to start with a genesis above the limit, on existing
+chains too, with `genesis balances must add up to at most 9223372036854775807`. Check the file every
+validator uses, before stopping the first one:
+
+```bash
+python3 -c 'import json,sys; s=sum(a["balance"] for a in json.load(open(sys.argv[1]))["accounts"]); print(s, "OK" if s <= (2**64-1)//2 else "TOO HIGH: do not upgrade")' /etc/miraset/genesis.json
+```
+
+If it is too high, do not upgrade that chain. Changing the balances changes the genesis, so it needs
+a new chain (the four steps above).
+
 ---
 
 ## 7. Security checklist
