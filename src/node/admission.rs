@@ -119,10 +119,11 @@ pub fn check_protocol_fee(tx: &Transaction, params: &ProtocolParams) -> Result<(
 /// Check a transaction to a system recipient against who may send it (TODO 8.5.1), so a
 /// stranger's slash or epoch close is refused here instead of failing in every block until it
 /// is evicted. Mirrors the execution rules; ordinary transfers pass unchanged.
+/// `closable_epoch` is the current epoch if it may close now.
 pub fn check_system_transaction(
     tx: &Transaction,
     params: &ProtocolParams,
-    epoch_may_close: bool,
+    closable_epoch: Option<u64>,
     network: NetworkId,
     registered: Option<&PqPublicKey>,
 ) -> Result<(), AdmissionError> {
@@ -190,14 +191,22 @@ pub fn check_system_transaction(
                     "only governance may close an epoch",
                 ));
             }
-            if !epoch_may_close {
-                return Err(AdmissionError::Invalid(
-                    "the epoch has not lasted epoch_seconds of block time",
-                ));
-            }
-            if tx.amount != 0 || tx.payload.len() != 8 {
-                return Err(AdmissionError::Invalid(
+            let epoch_id: [u8; 8] = tx
+                .payload
+                .as_slice()
+                .try_into()
+                .ok()
+                .filter(|_| tx.amount == 0)
+                .ok_or(AdmissionError::Invalid(
                     "epoch close carries no amount and an 8-byte epoch id",
+                ))?;
+            let closable = closable_epoch.ok_or(AdmissionError::Invalid(
+                "the epoch cannot close yet: it has not lasted epoch_seconds of block time, a \
+                 receipt can still be challenged, or the previous epoch is still settling",
+            ))?;
+            if u64::from_be_bytes(epoch_id) != closable {
+                return Err(AdmissionError::Invalid(
+                    "epoch close names an epoch that is not the current one",
                 ));
             }
             Ok(())
@@ -373,6 +382,11 @@ pub fn check_receipt(
         .escrow
         .filter(|escrow| escrow.status == EscrowStatus::Open)
         .ok_or(AdmissionError::Invalid("job has no open prepaid escrow"))?;
+    if escrow.epoch_id != ctx.epoch.epoch_id {
+        return Err(AdmissionError::Invalid(
+            "the escrow was locked in an epoch that has closed; it is refunded",
+        ));
+    }
     if escrow.client != receipt.client_address
         || escrow.amount < cost
         || receipt.tokens_computed > escrow.max_tokens
@@ -454,6 +468,7 @@ mod tests {
             measured_vram_gib: 0,
             penalty_marked: false,
             penalized_epoch: 0,
+            ..WorkerInfo::default()
         }
     }
 
@@ -768,7 +783,8 @@ mod tests {
             .map(|p| (amount, p))
             .unwrap()
         };
-        let ok = |t: &Transaction| check_system_transaction(t, &params, true, CHAIN, None).is_ok();
+        let ok =
+            |t: &Transaction| check_system_transaction(t, &params, Some(0), CHAIN, None).is_ok();
 
         assert!(ok(&tx(
             &governance,
@@ -852,7 +868,7 @@ mod tests {
         let check = |recipient: &str, amount: u64, payload: Vec<u8>| {
             let mut tx = Transaction::new(address(&key(1)), 0, recipient, amount, 1);
             tx.payload = payload;
-            check_system_transaction(&tx, &params(), false, CHAIN, None)
+            check_system_transaction(&tx, &params(), None, CHAIN, None)
         };
         let escrow = |field: usize, value: &str| {
             let mut fields = ["job", "model", "hash", "worker"].map(String::from);
@@ -957,7 +973,7 @@ mod tests {
                       registered: Option<&PqPublicKey>| {
             let mut tx = Transaction::new_rotate_key(address(signer), nonce, 1, to, CHAIN);
             tx.sign_with(signer, CHAIN, false);
-            check_system_transaction(&tx, &params, false, CHAIN, registered)
+            check_system_transaction(&tx, &params, None, CHAIN, registered)
         };
 
         // A normal account may rotate to a new key, with or without a registered current key.
@@ -973,12 +989,12 @@ mod tests {
         let mut with_amount = Transaction::new_rotate_key(address(&owner), 0, 1, &new, CHAIN);
         with_amount.amount = 1;
         with_amount.sign_with(&owner, CHAIN, false);
-        assert!(check_system_transaction(&with_amount, &params, false, CHAIN, None).is_err());
+        assert!(check_system_transaction(&with_amount, &params, None, CHAIN, None).is_err());
 
         let mut bad_payload = Transaction::new_rotate_key(address(&owner), 0, 1, &new, CHAIN);
         bad_payload.sign_with(&owner, CHAIN, false);
         bad_payload.payload.push(b'!');
-        assert!(check_system_transaction(&bad_payload, &params, false, CHAIN, None).is_err());
+        assert!(check_system_transaction(&bad_payload, &params, None, CHAIN, None).is_err());
     }
 
     #[test]
@@ -992,10 +1008,10 @@ mod tests {
         let mut close = Transaction::new(address(&governance), 0, "system:epoch_manager", 0, 1);
         close.payload = 0u64.to_be_bytes().to_vec();
         assert!(
-            check_system_transaction(&close, &params, false, CHAIN, None).is_err(),
+            check_system_transaction(&close, &params, None, CHAIN, None).is_err(),
             "epoch not over"
         );
-        assert!(check_system_transaction(&close, &params, true, CHAIN, None).is_ok());
+        assert!(check_system_transaction(&close, &params, Some(0), CHAIN, None).is_ok());
 
         let allow = |coordinator: String, amount: u64| {
             let mut tx = Transaction::new(address(&key(33)), 0, "system:allowance", amount, 1);
@@ -1005,7 +1021,7 @@ mod tests {
             }
             .to_bytes()
             .unwrap();
-            check_system_transaction(&tx, &params, false, CHAIN, None)
+            check_system_transaction(&tx, &params, None, CHAIN, None)
         };
         assert!(allow(address(&key(34)), 0).is_ok());
         assert!(

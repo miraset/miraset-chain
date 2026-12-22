@@ -42,6 +42,7 @@ fn worker(index: usize) -> WorkerInfo {
         measured_vram_gib: 24,
         penalty_marked: index == 1,
         penalized_epoch: 0,
+        ..WorkerInfo::default()
     }
 }
 
@@ -291,11 +292,11 @@ fn closing_an_epoch_writes_exactly_the_recorded_state() {
     let (root, state) = execute(vec![close_tx()]);
     assert_eq!(
         root,
-        "2f4fc7bc632fb7d1ff322606464c0ae3d3a20c17bcdaf0ff45fe044ab9a96213"
+        "16619ae57299860caec00f986dd5324ded5c228d4c92b47b7d4deb82129b3dcd"
     );
     assert_eq!(
         state,
-        "598df6d5f5571be5f8b42e2b5cbca259ba137d8e35cc4e24575afe7eb8b56511"
+        "c802c69a5ea86e6cb6636c63d1bf3dd30116fbe4c0d8366491e9d9421eeca568"
     );
 }
 
@@ -330,31 +331,33 @@ fn closing_an_epoch_between_other_job_calls_writes_exactly_the_recorded_state() 
     ]);
     assert_eq!(
         root,
-        "f4106b78a2f1a6041e81f4219827af30937272fac09e5f2db70470878ead79c6"
+        "f3226421098541cdd870d04a74db662bde25285419c99daa79239f8b5bfb6eff"
     );
     assert_eq!(
         state,
-        "16c53fbab36981aecd13690606a4cc556753b3a4993143b8142e8acf56d21c02"
+        "7ea71a65816a328ab0791412626355f7c41dd137995d92f0bc2b1c91621aa8cb"
     );
 }
 
-/// Scaling, without a clock: a system call after the close, tried on a copy of the block's
-/// state, shares the closed records instead of copying them.
+/// A job of a closed epoch is still known: its id cannot be locked again, neither while its
+/// records wait for settlement nor after they are deleted.
 #[test]
-fn a_system_call_after_the_close_does_not_copy_the_closed_records() {
-    let tree = seed(MemKVStore::new(), JOBS);
+fn a_settled_job_id_cannot_be_locked_again() {
+    // Budget 1 settles job 0 in the close block and leaves the rest for later.
+    let mut tree = seed_with_close_budget(MemKVStore::new(), JOBS, 1);
+    execute_block(&mut tree, vec![close_tx()], CLOSE_MS);
     let view = tree.app_view(None).unwrap();
+    assert!(view.app_state(&MirasetApp::escrow_key(&job(0).0)).is_none());
+    assert!(view.app_state(&MirasetApp::escrow_key(&job(1).0)).is_some());
     let mut execution = BlockExecution::new(&view, TEST_NETWORK);
-    execution.set_block_time(&view, CLOSE_MS).unwrap();
-    assert!(execution.try_transaction(&view, &close_tx()));
-    let closed = execution.closed_records();
-    assert!(execution.try_transaction(&view, &escrow_tx(0, "after")));
-    // A closed escrow is still found: its id cannot be locked again.
-    assert!(!execution.try_transaction(&view, &escrow_tx(1, &job(0).0)));
-    assert!(std::sync::Arc::ptr_eq(&closed, &execution.closed_records()));
+    execution.set_block_time(&view, CLOSE_MS + 1).unwrap();
+    for index in [0, 1] {
+        assert!(!execution.try_transaction(&view, &escrow_tx(0, &job(index).0)));
+    }
+    assert!(execution.try_transaction(&view, &escrow_tx(0, "new")));
 }
 
-/// Execute one block on `tree`, commit its updates and return the current epoch afterwards.
+/// Execute one block on `tree`, commit its updates and return epoch 0 afterwards.
 fn execute_block<K: KVStore>(
     tree: &mut BlockTreeSingleton<K>,
     transactions: Vec<Transaction>,
@@ -370,13 +373,13 @@ fn execute_block<K: KVStore>(
     batch.apply_app_state_updates(&updates);
     tree.write(batch);
     let view = tree.app_view(None).unwrap();
-    MirasetApp::read_current_epoch(&view)
+    MirasetApp::read_epoch(&view, 0).unwrap()
 }
 
-/// A close larger than one block's budget settles in index order across blocks, advances in
-/// empty blocks, and opens the next epoch only when the last record is settled.
+/// A close larger than one block's budget settles in index order across blocks, also empty ones,
+/// while the next epoch is already open.
 #[test]
-fn a_large_close_settles_in_batches_and_opens_the_next_epoch_at_the_end() {
+fn a_large_close_settles_in_batches_while_the_next_epoch_is_open() {
     const N: u64 = 50;
     let mut tree = seed_with_close_budget(MemKVStore::new(), JOBS, N);
     // The job index holds the jobs with a receipt, the escrow index every job.
@@ -384,21 +387,18 @@ fn a_large_close_settles_in_batches_and_opens_the_next_epoch_at_the_end() {
     let total = receipt_jobs + JOBS as u64;
     let mut time = CLOSE_MS;
 
-    let mut epoch = execute_block(&mut tree, vec![close_tx()], time);
-    assert_eq!(epoch.epoch_id, 0);
-    assert_eq!(epoch.status, EpochStatus::Closing);
-    assert_eq!(epoch.close_cursor, N);
-
+    let mut closed = execute_block(&mut tree, vec![close_tx()], time);
     let mut blocks = 1;
-    while epoch.status == EpochStatus::Closing {
+    while closed.status == EpochStatus::Closing {
+        assert_eq!(closed.close_cursor, N * blocks);
+        let current = MirasetApp::read_current_epoch(&tree.app_view(None).unwrap());
+        assert_eq!((current.epoch_id, current.status), (1, EpochStatus::Active));
         time += 1_000;
-        epoch = execute_block(&mut tree, Vec::new(), time);
+        closed = execute_block(&mut tree, Vec::new(), time);
         blocks += 1;
         assert!(blocks <= 100, "the close never finishes");
     }
-    assert_eq!(epoch.epoch_id, 1);
-    assert_eq!(epoch.status, EpochStatus::Active);
-    assert_eq!(epoch.total_receipts, 0);
+    assert_eq!(closed.status, EpochStatus::Finalized);
     // Every block but the last settled exactly N records; the last settled the remainder.
-    assert_eq!(blocks, total.div_ceil(N) as usize);
+    assert_eq!(blocks, total.div_ceil(N));
 }

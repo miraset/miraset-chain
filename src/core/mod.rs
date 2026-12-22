@@ -1,6 +1,7 @@
 pub mod key_rotation;
 pub mod network;
 pub mod types;
+mod worker_epochs;
 
 pub use network::NetworkId;
 

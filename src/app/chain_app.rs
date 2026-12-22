@@ -16,6 +16,9 @@ pub mod block_budget;
 mod epoch_close_tests;
 mod execution;
 mod heartbeat;
+mod settlement;
+#[cfg(test)]
+mod settlement_tests;
 mod signatures;
 use crate::observability::ValidationPhases;
 use execution::BlockExecution;
@@ -301,6 +304,19 @@ impl MirasetApp {
 
     pub fn current_epoch_key() -> Vec<u8> {
         b"epoch:current".to_vec()
+    }
+
+    /// Id of the epoch whose records are being settled (8 bytes, big-endian); absent otherwise.
+    pub fn closing_epoch_key() -> Vec<u8> {
+        b"epoch:closing".to_vec()
+    }
+
+    /// The epoch being settled, if any (`chain_app/settlement.rs`).
+    fn read_closing_epoch<K: KVStore>(
+        tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
+    ) -> Option<EpochInfo> {
+        let id = tree.app_state(&Self::closing_epoch_key())?;
+        Self::read_epoch(tree, u64::from_be_bytes(id.try_into().ok()?))
     }
 
     pub fn epoch_key(epoch_id: u64) -> Vec<u8> {
@@ -968,6 +984,7 @@ mod tests {
             measured_vram_gib: 0,
             penalty_marked: false,
             penalized_epoch: 0,
+            ..WorkerInfo::default()
         };
         let w2 = WorkerInfo {
             worker_id: "worker_beta".to_string(),
@@ -987,6 +1004,7 @@ mod tests {
             measured_vram_gib: 0,
             penalty_marked: false,
             penalized_epoch: 0,
+            ..WorkerInfo::default()
         };
         let w3 = WorkerInfo {
             worker_id: "worker_gamma".to_string(),
@@ -1006,6 +1024,7 @@ mod tests {
             measured_vram_gib: 0,
             penalty_marked: false,
             penalized_epoch: 0,
+            ..WorkerInfo::default()
         };
 
         let d1 = cfg

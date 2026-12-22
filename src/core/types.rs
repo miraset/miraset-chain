@@ -1842,9 +1842,22 @@ pub struct WorkerInfo {
     #[serde(default)]
     pub endpoint: String,
     /// Bond withdrawn with `Unbond` but not yet paid out: it stays slashable and is released to
-    /// the owner when the current epoch closes (TODO 8.5.1), so unbonding cannot outrun a slash.
+    /// the owner when the epoch it was unbonded in has settled (TODO 8.5.1), so unbonding cannot
+    /// outrun a slash.
     #[serde(default)]
     pub unbonding: u64,
+    /// The latest epoch in which an unbonding began, and how much of `unbonding` began in it.
+    /// The rest is older and is released first (`core::worker_epochs`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbonding_epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbonding_latest: u64,
+    /// The latest epoch in which `active` changed, and what it was before that epoch: the
+    /// settlement of the previous epoch goes by the older value.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_changed_epoch: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_before_change: bool,
     /// A signed capacity snapshot for `capacity_epoch` is on record (REWARDS §3.1–3.2).
     #[serde(default)]
     pub capacity_reported: bool,
@@ -2120,10 +2133,9 @@ pub enum EpochStatus {
     Active,
     /// Challenge window (~10-20 mins): receipts can be disputed or audited.
     Challenge,
-    /// Closing (owner decision 2026-12-22): the close transaction moved the epoch here and each
-    /// following block settles at most `close_records_per_block` records from `close_cursor`
-    /// (jobs first, then escrows). The block that settles the last record distributes rewards
-    /// and opens the next epoch.
+    /// Closing (owner decision 2026-12-22): the close transaction opened the next epoch and
+    /// moved this one here. Each block settles at most `close_records_per_block` of its records
+    /// from `close_cursor`; the block that settles the last one finalizes the epoch.
     Closing,
     /// Finalized: PoCC reward distribution is computed and settled on-chain.
     Finalized,
@@ -2153,15 +2165,6 @@ pub struct EpochInfo {
     /// first, then its escrow index. Zero unless closing.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub close_cursor: u64,
-    /// Latest challenge deadline of next-epoch receipts admitted while this epoch was closing
-    /// (per-receipt windows). Global windows derive the next epoch's deadline at opening from
-    /// `next_early_receipts` instead.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub next_pending_finalize_at: u64,
-    /// Next-epoch receipts admitted while this epoch was closing. In global-window mode their
-    /// challenge window belongs to the next epoch and is derived when that epoch opens.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub next_early_receipts: u64,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -2180,9 +2183,14 @@ impl EpochInfo {
             distribution: None,
             pending_finalize_at: 0,
             close_cursor: 0,
-            next_pending_finalize_at: 0,
-            next_early_receipts: 0,
         }
+    }
+
+    /// Unix second from which this epoch may close: it lasted `epoch_seconds`, and every receipt
+    /// in it has left its challenge window. `None` past `u64`.
+    pub fn closable_at(&self, epoch_seconds: u64) -> Option<u64> {
+        let end = self.start_timestamp.checked_add(epoch_seconds)?;
+        Some(end.max(self.pending_finalize_at))
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
@@ -2477,6 +2485,7 @@ mod tests {
             measured_vram_gib: 0,
             penalty_marked: false,
             penalized_epoch: 0,
+            ..WorkerInfo::default()
         };
 
         let w2 = WorkerInfo {
@@ -2497,6 +2506,7 @@ mod tests {
             measured_vram_gib: 0,
             penalty_marked: false,
             penalized_epoch: 0,
+            ..WorkerInfo::default()
         };
 
         let total_budget = 3000; // 1800 compute, 1200 capacity

@@ -778,3 +778,55 @@ fn test_escrow_and_receipt_can_land_in_the_same_block() {
     assert_eq!(node.task_status("same-block").as_deref(), Some("submitted"));
     assert!(!node.is_task_settled("same-block"));
 }
+
+/// While a closed epoch settles over many blocks, the node still admits the next epoch's escrows
+/// and receipts, and refuses a second close. Before 2026-12-22's rule change it refused every
+/// receipt until the settlement ended.
+#[test]
+fn test_the_node_admits_new_work_while_the_old_epoch_settles() {
+    use miraset_chain::core::types::{EpochStatus, ProtocolParams};
+    // One record per block and a block per second when idle: about 12 s of settling.
+    const UNUSED: u64 = 12;
+
+    let mut pocc = Pocc::new("worker-settling", 190);
+    let client_key = key(191);
+    let client = address(&client_key);
+    let params = ProtocolParams {
+        close_records_per_block: 1,
+        ..pocc.params()
+    };
+    let node = start_params(&mut pocc, &client, &[], &params);
+    node.submit_transaction(pocc.register(0)).unwrap();
+    for nonce in 0..UNUSED {
+        let escrow = pocc.reserve(&client_key, nonce, &format!("unused-{nonce}"), 1, 1);
+        node.submit_transaction(escrow).unwrap();
+    }
+    wait("escrows", || {
+        node.get_escrow(&format!("unused-{}", UNUSED - 1)).is_some()
+    });
+    wait_epoch_over(&node);
+    node.submit_transaction(pocc.close_epoch(0, 0)).unwrap();
+    wait("epoch 1", || {
+        node.get_current_epoch().map(|e| e.epoch_id) == Some(1)
+    });
+    let settling = || node.get_epoch(0).unwrap().status == EpochStatus::Closing;
+
+    let cost = TOKENS * PRICE_PER_TOKEN;
+    let escrow = pocc.reserve(&client_key, UNUSED, "new", cost, TOKENS);
+    node.submit_transaction(escrow).unwrap();
+    let mut receipt = pocc.receipt("new", &client, TOKENS);
+    receipt.epoch_id = 1;
+    receipt.seal_anchor();
+    pocc.sign(&mut receipt);
+    node.submit_receipt(receipt).unwrap();
+    assert!(node.submit_transaction(pocc.close_epoch(1, 0)).is_err());
+    assert!(node.submit_transaction(pocc.close_epoch(1, 1)).is_err());
+    wait("the receipt is anchored", || node.has_task("new"));
+    assert!(settling(), "the settlement outlasts the admission");
+
+    wait("epoch 0 settled", || !settling());
+    assert_eq!(
+        node.get_account(&client).unwrap().balance,
+        CLIENT_BALANCE - (UNUSED + 1) * FEE - cost
+    );
+}

@@ -556,17 +556,23 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             .unwrap_or(0)
     }
 
-    /// Whether the current epoch has lasted `epoch_seconds` and every submitted receipt has
-    /// left its challenge window (SOW §8).
+    /// Whether the current epoch may close now ([`Self::closable_epoch`]).
     pub fn epoch_may_close(&self) -> bool {
-        let Some(epoch) = self.get_current_epoch() else {
-            return false;
-        };
-        let end = epoch
-            .start_timestamp
-            .saturating_add(self.protocol_params().epoch_seconds);
-        let now = self.committed_time_ms() / 1000;
-        now >= end && (epoch.pending_finalize_at == 0 || now >= epoch.pending_finalize_at)
+        self.closable_epoch().is_some()
+    }
+
+    /// The current epoch, if a close would apply now: it has lasted `epoch_seconds`, every
+    /// submitted receipt has left its challenge window (SOW §8), and the previous epoch has
+    /// settled.
+    pub fn closable_epoch(&self) -> Option<u64> {
+        let epoch = self.get_current_epoch()?;
+        let closable_at = epoch.closable_at(self.protocol_params().epoch_seconds)?;
+        let settling = self
+            .block_tree_camera()
+            .snapshot()
+            .committed_app_state(&MirasetApp::closing_epoch_key())
+            .is_some();
+        (!settling && self.committed_time_ms() / 1000 >= closable_at).then_some(epoch.epoch_id)
     }
 
     /// Genesis protocol parameters from committed state (defaults if absent). Unreadable ones
@@ -735,7 +741,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
             admission::check_system_transaction(
                 &tx,
                 &params,
-                self.epoch_may_close(),
+                self.closable_epoch(),
                 self.network_id,
                 registered.as_ref(),
             )?;
@@ -771,16 +777,21 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
                 .as_ref()
                 .and_then(|w| self.registered_key(&w.owner_address));
             let committed_escrow = self.get_escrow(&receipt.task_id);
+            let epoch = self
+                .get_current_epoch()
+                .ok_or(AdmissionError::Invalid("no current epoch"))?;
             let pending_escrow = committed_escrow.is_none().then(|| {
                 self.mempool
                     .pending_escrow(&receipt.client_address, &receipt.task_id)
+                    // A pending escrow is locked in the epoch that commits it.
+                    .map(|escrow| JobEscrow {
+                        epoch_id: epoch.epoch_id,
+                        ..escrow
+                    })
             });
             let escrow = committed_escrow
                 .as_ref()
                 .or(pending_escrow.as_ref().and_then(|e| e.as_ref()));
-            let epoch = self
-                .get_current_epoch()
-                .ok_or(AdmissionError::Invalid("no current epoch"))?;
             // Wall clock, not only the last committed block: a receipt is built before the
             // block that anchors it. Execution still rejects one dated after its block.
             let now_secs = self.committed_time_ms() / 1000;
