@@ -4,7 +4,7 @@ use miraset_chain::consensus::{
     GuardIdentity, GuardedNetwork, GuardedSigner, OpenMode, SafetyHalt, SigningGuard,
 };
 use miraset_chain::core::types::{
-    ComputeReceipt, EscrowReserve, MIN_WORKER_BOND, NetworkId, ProtocolParams, Transaction,
+    ComputeReceipt, EscrowReserve, MIN_WORKER_BOND, MIR, NetworkId, ProtocolParams, Transaction,
     WorkerBondAction,
 };
 use miraset_chain::crypto::{PqPublicKey, PqSigningKey};
@@ -242,7 +242,7 @@ enum Commands {
         /// P2P address template; `{i}` is replaced with the validator index
         #[arg(long, default_value = "node{i}:9948")]
         p2p_addr_template: String,
-        #[arg(long, default_value_t = 1_000_000_000)]
+        #[arg(long, default_value_t = 1_000_000_000 * MIR)]
         faucet_balance: u64,
         /// Write each key to its own directory: <keys-dir>/node{i}/node{i}.key and
         /// <keys-dir>/faucet/faucet.key (one mount per container)
@@ -341,7 +341,7 @@ struct LoadgenArgs {
     #[arg(long, default_value_t = 60)]
     drain_timeout_secs: u64,
     /// Amount the faucet sends each sender before the run
-    #[arg(long, default_value_t = 10_000_000)]
+    #[arg(long, default_value_t = 10_000_000 * MIR)]
     fund_amount: u64,
     /// Start the load this many seconds after launch (senders are funded first)
     #[arg(long, default_value_t = 0)]

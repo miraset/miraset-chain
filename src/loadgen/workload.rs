@@ -4,14 +4,14 @@
 //! Every derived key here comes from a random run ID and is used only for one load run on a
 //! devnet; none of them is a validator, faucet or coordinator key.
 
-use crate::core::types::{ComputeReceipt, NetworkId, ProtocolParams, Transaction};
+use crate::core::types::{ComputeReceipt, MIR, NetworkId, ProtocolParams, Transaction};
 use crate::crypto::PqSigningKey;
 use sha2::{Digest, Sha256};
 
 /// Fee on every generated transfer and system call (a constant keeps ordering by sender and
 /// nonce, as in `Mempool::insert_tx`). Devnets leave the protocol minimum fee at zero; a chain
 /// that prices bytes above this is refused at start (`fee_covers`).
-pub const TRANSFER_FEE: u64 = 10;
+pub const TRANSFER_FEE: u64 = 10 * MIR;
 /// Upper bound on the encoded size of any transaction the loadgen signs (a key-carrying
 /// worker registration is the largest, about 5.5 KB).
 const MAX_GENERATED_TX_BYTES: usize = 8 * 1024;
@@ -22,7 +22,7 @@ pub fn fee_covers(params: &ProtocolParams) -> bool {
         .min_fee(MAX_GENERATED_TX_BYTES)
         .is_some_and(|min| min <= TRANSFER_FEE)
 }
-pub const TRANSFER_AMOUNT: u64 = 1;
+pub const TRANSFER_AMOUNT: u64 = MIR;
 /// Output tokens per receipt; the client pays `RECEIPT_TOKENS × price_per_token` (TODO 8.5.1).
 pub const RECEIPT_TOKENS: u64 = 5;
 
@@ -158,7 +158,7 @@ mod tests {
         };
         assert!(fee_covers(&cheap));
         let priced = ProtocolParams {
-            fee_per_byte: 1,
+            fee_per_byte: MIR,
             ..ProtocolParams::default()
         };
         assert!(!fee_covers(&priced));

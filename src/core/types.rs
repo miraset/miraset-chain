@@ -150,8 +150,13 @@ pub fn compute_state_commitment(entries: &[(&[u8], &[u8])]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Base units per MIR (owner decision 2026-12-22: 6 decimal places). All chain amounts —
+/// balances, escrows, prices, rewards, bonds and fees — are integer base units, so reward shares
+/// down to 10^-6 MIR are representable and small shares no longer round to zero.
+pub const MIR: u64 = 1_000_000;
+
 /// Minimum worker bond required to register and serve tasks (ADR-0007 / protocol/model.md: 100 MIR).
-pub const MIN_WORKER_BOND: u64 = 100;
+pub const MIN_WORKER_BOND: u64 = 100 * MIR;
 
 /// Base slashing penalty for worker receipt or delivery fraud (ADR-0007: 10% base).
 pub const WORKER_BASE_SLASH_BPS: u64 = 1000; // 10.00%
@@ -1189,7 +1194,8 @@ pub const DEFAULT_CONSENSUS_EPOCH_LENGTH: u32 = 1;
 /// the pre-8.5.2 default.
 pub const MAX_CONSENSUS_EPOCH_LENGTH: u32 = 10;
 
-/// Largest per-epoch reward budget a genesis may set (10^15 base units).
+/// Largest per-epoch reward budget a genesis may set (10^15 base units = 1 billion MIR, the
+/// total supply).
 pub const MAX_EPOCH_REWARD_BUDGET: u64 = 1_000_000_000_000_000;
 
 /// Protocol parameters fixed at genesis (TODO 8.5.1; owner decision 2026-11-12). Stored in
@@ -1252,11 +1258,11 @@ fn default_consensus_epoch_length() -> u32 {
 }
 
 fn default_price_per_token() -> u64 {
-    1
+    MIR
 }
 
 fn default_epoch_reward_budget() -> u64 {
-    6_845
+    6_845 * MIR
 }
 
 fn default_epoch_seconds() -> u64 {

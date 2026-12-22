@@ -93,7 +93,7 @@ fn test_e2e_loadgen_refuses_invalid_configuration_and_unfundable_runs() {
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("rate must be a positive number"));
 
-    // The devnet faucet holds 1e9; 32 senders at u64::MAX / 64 each cannot be funded.
+    // The devnet faucet holds 1e9 MIR; 32 senders at u64::MAX / 64 each cannot be funded.
     let huge = (u64::MAX / 64).to_string();
     let unfundable = loadgen(
         &v,

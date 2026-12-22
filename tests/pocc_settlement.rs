@@ -481,10 +481,11 @@ fn test_unbonded_workers_settle_nothing_and_earn_no_compute_reward() {
     assert!(node.is_task_settled("before-unbond"));
 }
 
-/// With a governance cap so low the 10% penalty rounds to zero, an upheld challenge burns
-/// nothing but still marks the penalty and is recorded with `amount: 0`.
+/// At base-unit scale (1 MIR = 10^6 base units) even the minimal slash rate of 1 bp burns a
+/// nonzero penalty on the minimum bond; the round-to-zero cases of `worker_slash_amount` are
+/// covered by its unit tests. The upheld challenge still marks the penalty and records it.
 #[test]
-fn test_upheld_challenge_with_nothing_to_burn_is_recorded_as_zero() {
+fn test_upheld_challenge_with_minimal_slash_rate_records_the_rounded_penalty() {
     use miraset_chain::core::types::{ChallengeReason, MIN_WORKER_BOND, SlashCause};
 
     let mut pocc = Pocc::new("worker-zero-slash", 180);
@@ -492,7 +493,6 @@ fn test_upheld_challenge_with_nothing_to_burn_is_recorded_as_zero() {
     let client = address(&client_key);
     let coordinator = address(&pocc.coordinator);
     let params = miraset_chain::core::types::ProtocolParams {
-        // MIN_WORKER_BOND * 1 / 10_000 rounds to 0.
         max_slash_bps: 1,
         ..pocc.params()
     };
@@ -531,13 +531,14 @@ fn test_upheld_challenge_with_nothing_to_burn_is_recorded_as_zero() {
         node.get_worker(&pocc.worker_id)
             .is_some_and(|w| w.penalty_marked)
     });
+    let penalty = MIN_WORKER_BOND / 10_000;
     let worker = node.get_worker(&pocc.worker_id).unwrap();
-    assert_eq!(worker.stake, MIN_WORKER_BOND);
+    assert_eq!(worker.stake, MIN_WORKER_BOND - penalty);
     let slashes = node.get_worker_slashes(&pocc.worker_id).unwrap().unwrap();
     assert_eq!(slashes.len(), 1);
     assert_eq!(
         (slashes[0].amount, slashes[0].stake_after),
-        (0, MIN_WORKER_BOND)
+        (penalty, MIN_WORKER_BOND - penalty)
     );
     assert!(matches!(slashes[0].cause, SlashCause::Challenge { .. }));
 }

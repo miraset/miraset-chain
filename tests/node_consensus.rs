@@ -233,11 +233,13 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     let mut pocc = Pocc::new("gpu_worker_pro", 204);
     let owner = pocc.owner_address();
     let node = start_single(8, &mut pocc, &[]);
+    // Amounts are scaled to base units (1 MIR = s base units); the bond is protocol-scale.
+    let s = miraset_chain::core::types::MIR;
 
-    // 1. Register with a 500 bond.
+    // 1. Register with a 500 MIR bond.
     let bond_action = miraset_chain::core::types::WorkerBondAction::Register {
         worker_id: "gpu_worker_pro".to_string(),
-        bond_amount: 500,
+        bond_amount: 500 * s,
         vram_gib: 80,
         endpoint: "10.0.0.5:9090".to_string(),
     };
@@ -250,27 +252,30 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     let worker = node.get_worker("gpu_worker_pro").expect("registered");
     assert_eq!(
         (worker.stake, worker.active, worker.vram_gib),
-        (500, true, 80)
+        (500 * s, true, 80)
     );
     assert_eq!(worker.owner_address, owner);
     assert_eq!(worker.endpoint, "10.0.0.5:9090");
-    // 10_000 - bond(500) - fee(10) = 9_490
-    assert_eq!(node.get_account(&owner).unwrap().balance, 9_490);
+    // Genesis is 100 bonds + 10_000 = 10_000*s + 10_000; after bond(500*s) and fee(10).
+    assert_eq!(node.get_account(&owner).unwrap().balance, 9_500 * s + 9_990);
 
-    // 2. Unbond 470, leaving 30 staked so the 10% penalty reaches into unbonding.
+    // 2. Unbond 470 MIR, leaving 30 MIR staked so the 10% penalty reaches into unbonding.
     let unbond_action = miraset_chain::core::types::WorkerBondAction::Unbond {
         worker_id: "gpu_worker_pro".to_string(),
-        amount: 470,
+        amount: 470 * s,
     };
     let mut unbond_tx = Transaction::new_worker_bond(&owner, 1, 10, unbond_action).unwrap();
     unbond_tx.sign_with(&pocc.worker_owner, pocc.network, true);
     assert!(node.submit_transaction(unbond_tx).is_ok());
     assert!(wait_until(CONSENSUS_TIMEOUT, || {
-        node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(30)
+        node.get_worker("gpu_worker_pro").map(|w| w.stake) == Some(30 * s)
     }));
-    // Two-step unbond: 470 is unbonding (still slashable) and not yet paid; only the fee left.
-    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().unbonding, 470);
-    assert_eq!(node.get_account(&owner).unwrap().balance, 9_480);
+    // Two-step unbond: 470 MIR is unbonding (still slashable) and not yet paid; only the fee left.
+    assert_eq!(
+        node.get_worker("gpu_worker_pro").unwrap().unbonding,
+        470 * s
+    );
+    assert_eq!(node.get_account(&owner).unwrap().balance, 9_500 * s + 9_980);
 
     let slash = |slash_amount| miraset_chain::core::types::WorkerBondAction::Slash {
         worker_id: "gpu_worker_pro".to_string(),
@@ -279,7 +284,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     };
 
     // 3. A slash by anyone but governance does not apply (TODO 8.5.1: anyone could burn bonds).
-    let mut rogue = Transaction::new_worker_bond(&owner, 2, 5, slash(400)).unwrap();
+    let mut rogue = Transaction::new_worker_bond(&owner, 2, 5, slash(400 * s)).unwrap();
     rogue.sign_with(&pocc.worker_owner, pocc.network, true);
     assert!(matches!(
         node.submit_transaction(rogue.clone()),
@@ -291,32 +296,32 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
     wait_until(CONSENSUS_TIMEOUT, || {
         node.highest_committed_height().unwrap() >= height + 5
     });
-    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().stake, 30);
+    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().stake, 30 * s);
 
     // 4. A caller-supplied amount that is not the 10% base is rejected.
     let mut wrong =
-        Transaction::new_worker_bond(pocc.governance_address(), 0, 5, slash(40)).unwrap();
+        Transaction::new_worker_bond(pocc.governance_address(), 0, 5, slash(40 * s)).unwrap();
     wrong.sign_with(&pocc.governance, pocc.network, true);
     assert!(node.submit_transaction(wrong).is_ok());
     let height = node.highest_committed_height().unwrap();
     assert!(wait_until(CONSENSUS_TIMEOUT, || {
         node.highest_committed_height().unwrap() >= height + 3 && node.mempool().tx_count() == 0
     }));
-    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().stake, 30);
+    assert_eq!(node.get_worker("gpu_worker_pro").unwrap().stake, 30 * s);
 
-    // 5. Zero means the normative penalty: 10% of stake + unbonding = 50, of which 20 comes
-    // out of the bond that is still unbonding.
+    // 5. Zero means the normative penalty: 10% of stake + unbonding = 50 MIR, of which 20 MIR
+    // comes out of the bond that is still unbonding.
     let mut slash_tx =
         Transaction::new_worker_bond(pocc.governance_address(), 0, 5, slash(0)).unwrap();
     slash_tx.sign_with(&pocc.governance, pocc.network, true);
     assert!(node.submit_transaction(slash_tx).is_ok());
     assert!(wait_until(CONSENSUS_TIMEOUT, || {
-        node.get_worker("gpu_worker_pro").map(|w| w.unbonding) == Some(450)
+        node.get_worker("gpu_worker_pro").map(|w| w.unbonding) == Some(450 * s)
     }));
     let worker = node.get_worker("gpu_worker_pro").unwrap();
     assert_eq!(
         (worker.stake, worker.unbonding, worker.active),
-        (0, 450, false)
+        (0, 450 * s, false)
     );
     // The slash is on record; the refused rogue and wrong-amount slashes are not.
     let slashes = node.get_worker_slashes("gpu_worker_pro").unwrap().unwrap();
@@ -328,7 +333,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
             slashes[0].unbonding_after,
             slashes[0].epoch_id
         ),
-        (50, 0, 450, worker.penalized_epoch)
+        (50 * s, 0, 450 * s, worker.penalized_epoch)
     );
     assert!(slashes[0].block_time_ms > 0);
     assert_eq!(
@@ -341,17 +346,17 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
 
     // 6. A larger caller amount is still not a slash.
     let mut big =
-        Transaction::new_worker_bond(pocc.governance_address(), 1, 5, slash(380)).unwrap();
+        Transaction::new_worker_bond(pocc.governance_address(), 1, 5, slash(380 * s)).unwrap();
     big.sign_with(&pocc.governance, pocc.network, true);
     assert!(node.submit_transaction(big).is_ok());
     let height = node.highest_committed_height().unwrap();
     assert!(wait_until(CONSENSUS_TIMEOUT, || {
         node.highest_committed_height().unwrap() >= height + 3
-            && node.get_worker("gpu_worker_pro").unwrap().unbonding == 450
+            && node.get_worker("gpu_worker_pro").unwrap().unbonding == 450 * s
             && node.mempool().tx_count() == 0
     }));
 
-    // 7. Closing the epoch pays the remaining 450 to the owner.
+    // 7. Closing the epoch pays the remaining 450 MIR to the owner.
     wait_epoch_over(&node);
     let before = node.get_account(&owner).unwrap().balance;
     assert!(node.submit_transaction(pocc.close_epoch(1, 0)).is_ok());
@@ -359,7 +364,7 @@ fn test_worker_bond_registration_unbonding_and_slashing() {
         node.get_current_epoch().map(|e| e.epoch_id) == Some(1)
     }));
     assert_eq!(node.get_worker("gpu_worker_pro").unwrap().unbonding, 0);
-    assert_eq!(node.get_account(&owner).unwrap().balance, before + 450);
+    assert_eq!(node.get_account(&owner).unwrap().balance, before + 450 * s);
 }
 
 #[test]

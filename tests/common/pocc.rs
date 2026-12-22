@@ -103,9 +103,11 @@ impl Pocc {
     }
 
     /// Genesis accounts the parties need: the worker owner (bond + fees) and governance (fees).
+    /// The worker owner funds up to 100 bonds plus test spending; governance pays fees only.
+    /// Fixture amounts stay in small test units — only the bond is protocol-scale (base units).
     pub fn genesis_accounts(&self) -> Vec<(String, u64)> {
         vec![
-            (self.owner_address(), 10_000),
+            (self.owner_address(), 100 * MIN_WORKER_BOND + 10_000),
             (self.governance_address(), 1_000),
         ]
     }
