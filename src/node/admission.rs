@@ -541,6 +541,40 @@ mod tests {
         )
     }
 
+    /// Every other part of the escrow covers the receipt; only the epoch it was locked in differs.
+    #[test]
+    fn test_a_receipt_for_an_escrow_of_a_closed_epoch_is_refused() {
+        let params = params();
+        let mut receipt = signed_receipt();
+        receipt.epoch_id = 1;
+        let receipt = resign(receipt);
+        let epoch = EpochInfo::new(1, EPOCH_START, 1_000);
+        let check_locked_in = |epoch_id| {
+            let escrow = JobEscrow {
+                epoch_id,
+                ..covering_escrow(&receipt, 10)
+            };
+            check_receipt(
+                &receipt,
+                &ReceiptContext {
+                    network: CHAIN,
+                    params: &params,
+                    task_known: false,
+                    worker: Some(&worker()),
+                    escrow: Some(&escrow),
+                    worker_key: Some(key(WORKER_OWNER).public_key()),
+                    epoch: &epoch,
+                    now_secs: NOW,
+                },
+            )
+        };
+        assert_eq!(check_locked_in(1), Ok(()));
+        assert!(matches!(
+            check_locked_in(0),
+            Err(AdmissionError::Invalid(reason)) if reason.contains("epoch that has closed")
+        ));
+    }
+
     #[test]
     fn test_valid_transaction_is_admitted() {
         assert_eq!(

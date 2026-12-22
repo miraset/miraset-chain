@@ -151,6 +151,39 @@ fn unbonding_during_a_settlement_keeps_the_closed_epochs_reward() {
     assert_eq!(sim.worker(0).rewards_accumulated, COMPUTE_POOL);
 }
 
+/// Leaving in the very block that closes the epoch is leaving in the new epoch.
+#[test]
+fn unbonding_in_the_closing_block_keeps_the_closed_epochs_reward() {
+    for limit in [1, 10_000] {
+        let mut sim = Sim::new(limit);
+        let escrow = sim.escrow("job", 0);
+        let receipt = sim.receipt("job", 0, sim.now);
+        sim.block(vec![escrow], vec![receipt]);
+        sim.wait_until_closable();
+        let (close, unbond) = (sim.close(0), sim.unbond(0, MIN_WORKER_BOND));
+        sim.block(vec![close, unbond], vec![]);
+        assert!(!sim.worker(0).active);
+        sim.settle(0);
+        let earned = sim.worker(0).rewards_accumulated;
+        assert_eq!(earned, COMPUTE_POOL, "limit {limit}");
+    }
+}
+
+/// The new epoch's challenge window does not reopen the closed epoch's jobs, even while their
+/// records still wait for the settlement.
+#[test]
+fn a_job_of_the_closed_epoch_cannot_be_challenged_in_the_next_window() {
+    let mut sim = closing(slow_with_global_windows());
+    let last = format!("old-{}", FILLER - 1);
+    sim.now = sim.current().start_timestamp + EPOCH_SECONDS / 2;
+    let late = sim.challenge(&last);
+    assert!(!sim.try_block(vec![late.clone()], vec![]));
+    sim.undo_nonce(&late);
+    sim.settle(0);
+    assert_eq!(sim.status(&last).as_deref(), Some("settled"));
+    assert_eq!(sim.worker(0).rewards_accumulated, COMPUTE_POOL);
+}
+
 #[test]
 fn an_epoch_cannot_close_twice_or_while_the_previous_one_settles() {
     let mut sim = closing(slow());
