@@ -51,6 +51,6 @@ fn test_consensus_thread_panic_triggers_safety_halt() {
         "{reason}"
     );
 
-    // The algorithm thread is dead; `Replica::drop` would re-panic joining it.
-    std::mem::forget(node);
+    // The algorithm thread is dead; the drop stops the other threads and does not panic again.
+    drop(node);
 }

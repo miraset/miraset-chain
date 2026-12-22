@@ -628,20 +628,31 @@ impl<K: KVStore> Drop for Replica<K> {
         // server threads receive messages from the poller, and assumes that the poller will live longer than
         // them.
 
-        self.event_bus_shutdown
-            .iter()
-            .for_each(|shutdown| shutdown.send(()).unwrap());
-        if self.event_bus.is_some() {
-            self.event_bus.take().unwrap().join().unwrap();
+        // MIRASET PATCH #29: a thread that panicked no longer receives its shutdown signal and its
+        // handle returns the panic. Upstream unwrapped both, so the drop panicked too: the other
+        // threads were not stopped, and during unwinding the process aborted.
+        if let Some(event_bus) = self.event_bus.take() {
+            stop_thread(self.event_bus_shutdown.as_ref(), event_bus);
         }
+        if let Some(algorithm) = self.algorithm.take() {
+            stop_thread(Some(&self.algorithm_shutdown), algorithm);
+        }
+        if let Some(block_sync_server) = self.block_sync_server.take() {
+            stop_thread(Some(&self.block_sync_server_shutdown), block_sync_server);
+        }
+        if let Some(poller) = self.poller.take() {
+            stop_thread(Some(&self.poller_shutdown), poller);
+        }
+    }
+}
 
-        self.algorithm_shutdown.send(()).unwrap();
-        self.algorithm.take().unwrap().join().unwrap();
-
-        self.block_sync_server_shutdown.send(()).unwrap();
-        self.block_sync_server.take().unwrap().join().unwrap();
-
-        self.poller_shutdown.send(()).unwrap();
-        self.poller.take().unwrap().join().unwrap();
+/// Signal a background thread to stop and wait for it. A thread that already panicked has reported
+/// its reason through the panic hook; it is only logged here.
+fn stop_thread(shutdown: Option<&Sender<()>>, thread: JoinHandle<()>) {
+    let name = thread.thread().name().unwrap_or("unnamed").to_string();
+    // An error means that the receiver is gone, i.e. the thread has ended.
+    let _ = shutdown.map(|shutdown| shutdown.send(()));
+    if thread.join().is_err() {
+        log::error!("replica thread {name} had panicked before shutdown");
     }
 }

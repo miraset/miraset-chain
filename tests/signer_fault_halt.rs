@@ -61,6 +61,7 @@ fn test_signer_failure_halts_the_node() {
     assert!(reason.contains("hs-algorithm"), "{reason}");
     assert!(reason.contains("SignerFailed"), "{reason}");
 
-    // The algorithm thread is dead; `Replica::drop` would re-panic joining it.
-    std::mem::forget(node);
+    // The algorithm thread is dead. Dropping the node must still stop the other threads quietly:
+    // a panic here would hide the reason, and abort the process if the caller is unwinding.
+    drop(node);
 }

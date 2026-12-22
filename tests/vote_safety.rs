@@ -344,10 +344,6 @@ async fn test_chain_store_write_failure_halts_visibly() {
     let health: HealthResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(health.status, "halted");
     assert!(health.reason.unwrap().contains("chain store write failed"));
-
-    // The replica's algorithm thread panicked by design; `Replica::drop` would re-panic joining
-    // it. The validator binary exits the process instead (see `main.rs`), so do the same here.
-    std::mem::forget(node);
 }
 
 // ---------------------------------------------------------------------------------------------
