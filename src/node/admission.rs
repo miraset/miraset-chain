@@ -10,8 +10,8 @@
 use crate::core::key_rotation::{is_rotation, rotation_target};
 use crate::core::types::{
     AccountState, AllowanceAction, ChallengeAction, ComputeReceipt, EpochInfo, EscrowCancel,
-    EscrowReserve, EscrowStatus, JobEscrow, MIN_WORKER_BOND, NetworkId, ProtocolParams,
-    Transaction, WorkerBondAction, WorkerInfo, submit_window_open,
+    EscrowReserve, EscrowStatus, JobEscrow, MAX_IDENTIFIER_BYTES, MIN_WORKER_BOND, NetworkId,
+    ProtocolParams, Transaction, WorkerBondAction, WorkerInfo, submit_window_open,
 };
 use crate::crypto::PqPublicKey;
 use crate::mempool::InsertError;
@@ -52,6 +52,14 @@ impl From<InsertError> for AdmissionError {
     }
 }
 
+/// Refuse identifiers longer than [`MAX_IDENTIFIER_BYTES`].
+fn check_identifiers(identifiers: &[&str]) -> Result<(), AdmissionError> {
+    if identifiers.iter().any(|id| id.len() > MAX_IDENTIFIER_BYTES) {
+        return Err(AdmissionError::Invalid("identifier longer than 256 bytes"));
+    }
+    Ok(())
+}
+
 /// Check a transaction against its sender's committed account (default for a new account).
 ///
 /// `next_nonce` is the nonce the sender's pending chain needs next: the committed nonce, or
@@ -70,6 +78,7 @@ pub fn check_transaction(
     if tx.sender.is_empty() || tx.recipient.is_empty() {
         return Err(AdmissionError::Invalid("missing sender or recipient"));
     }
+    check_identifiers(&[&tx.sender, &tx.recipient])?;
     if tx.sender.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(AdmissionError::Invalid("sender must be lowercase hex"));
     }
@@ -132,7 +141,12 @@ pub fn check_system_transaction(
             {
                 return Err(AdmissionError::Invalid("escrow is missing job fields"));
             }
-            Ok(())
+            check_identifiers(&[
+                &action.job_id,
+                &action.model_id,
+                &action.request_hash,
+                &action.assigned_worker,
+            ])
         }
         "system:escrow_cancel" => {
             if tx.amount != 0 {
@@ -191,6 +205,14 @@ pub fn check_system_transaction(
         "system:worker_registry" => {
             let action: WorkerBondAction = serde_json::from_slice(&tx.payload)
                 .map_err(|_| AdmissionError::Invalid("malformed worker registry action"))?;
+            if let WorkerBondAction::Register {
+                worker_id,
+                endpoint,
+                ..
+            } = &action
+            {
+                check_identifiers(&[worker_id, endpoint])?;
+            }
             match action {
                 WorkerBondAction::Register { bond_amount, .. } if tx.amount != bond_amount => Err(
                     AdmissionError::Invalid("registration amount must equal the bond"),
@@ -268,6 +290,15 @@ pub fn check_receipt(
     if receipt.task_id.is_empty() || receipt.worker_id.is_empty() {
         return Err(AdmissionError::Invalid("missing task or worker identifier"));
     }
+    check_identifiers(&[
+        &receipt.task_id,
+        &receipt.worker_id,
+        &receipt.model_hash,
+        &receipt.client_address,
+        &receipt.coordinator_id,
+        &receipt.request_hash,
+        &receipt.response_stream_hash,
+    ])?;
     let coordinator_key = ctx
         .params
         .coordinator_key(&receipt.coordinator)
@@ -809,6 +840,85 @@ mod tests {
         )));
         assert!(!ok(&tx(&stranger, "system:worker_registry", 5, unbond)));
         assert!(ok(&tx(&stranger, "bob", 5, Vec::new())));
+    }
+
+    /// Client-chosen strings become state keys and per-epoch index entries, so a 60 KB job id
+    /// must not enter the mempool.
+    #[test]
+    fn test_oversized_identifiers_are_invalid() {
+        let longest = "x".repeat(MAX_IDENTIFIER_BYTES);
+        let oversized = "x".repeat(MAX_IDENTIFIER_BYTES + 1);
+        let too_long = Err(AdmissionError::Invalid("identifier longer than 256 bytes"));
+        let check = |recipient: &str, amount: u64, payload: Vec<u8>| {
+            let mut tx = Transaction::new(address(&key(1)), 0, recipient, amount, 1);
+            tx.payload = payload;
+            check_system_transaction(&tx, &params(), false, CHAIN, None)
+        };
+        let escrow = |field: usize, value: &str| {
+            let mut fields = ["job", "model", "hash", "worker"].map(String::from);
+            fields[field] = value.to_string();
+            let [job_id, model_id, request_hash, assigned_worker] = fields;
+            EscrowReserve {
+                job_id,
+                max_tokens: 1,
+                model_id,
+                request_hash,
+                assigned_worker,
+            }
+            .to_bytes()
+            .unwrap()
+        };
+        for field in 0..4 {
+            assert_eq!(check("system:escrow", 1, escrow(field, &longest)), Ok(()));
+            assert_eq!(
+                check("system:escrow", 1, escrow(field, &oversized)),
+                too_long,
+                "escrow field {field}"
+            );
+        }
+
+        let register = |worker_id: &str, endpoint: &str| {
+            WorkerBondAction::Register {
+                worker_id: worker_id.into(),
+                bond_amount: MIN_WORKER_BOND,
+                vram_gib: 1,
+                endpoint: endpoint.into(),
+            }
+            .to_bytes()
+            .unwrap()
+        };
+        let registry = "system:worker_registry";
+        assert_eq!(
+            check(registry, MIN_WORKER_BOND, register(&longest, &longest)),
+            Ok(())
+        );
+        for payload in [register(&oversized, "e"), register("w", &oversized)] {
+            assert_eq!(check(registry, MIN_WORKER_BOND, payload), too_long);
+        }
+
+        let sender = key(1);
+        let mut transfer = Transaction::new(address(&sender), 0, oversized.as_str(), 1, MIN_FEE);
+        transfer.sign_with(&sender, CHAIN, true);
+        assert_eq!(
+            check_transaction(&transfer, &account(100, 0), 0, MIN_FEE, CHAIN, None),
+            too_long
+        );
+
+        let mut receipt = signed_receipt();
+        receipt.response_stream_hash = oversized;
+        let receipt = resign(receipt);
+        let owner_key = key(WORKER_OWNER).public_key().clone();
+        let ctx = ReceiptContext {
+            network: CHAIN,
+            params: &params(),
+            task_known: false,
+            worker: Some(&worker()),
+            escrow: Some(&covering_escrow(&receipt, 10)),
+            worker_key: Some(&owner_key),
+            epoch: &test_epoch(),
+            now_secs: NOW,
+        };
+        assert_eq!(check_receipt(&receipt, &ctx), too_long);
     }
 
     #[test]

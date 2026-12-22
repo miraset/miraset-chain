@@ -1861,6 +1861,10 @@ pub struct WorkerInfo {
 pub const MAX_SLASH_HISTORY: usize = 32;
 /// Longest governance slash `reason`, in bytes: it is kept in the slash history.
 pub const MAX_SLASH_REASON_BYTES: usize = 256;
+/// Longest client-chosen identifier (account address, job, task, worker, model, hash, endpoint)
+/// this node admits, in bytes. An admission rule, not a consensus rule: these strings become
+/// state keys and entries of the per-epoch indexes, which every validator rewrites per block.
+pub const MAX_IDENTIFIER_BYTES: usize = 256;
 
 /// Why a worker was penalized.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
