@@ -270,7 +270,9 @@ name before any other check. There is no migration: a chain on these rules needs
 - **The paused capacity pool.** Its 40% rolls into the next budget, 60% of which is compute rewards.
   With a constant budget of 1000 the payouts are 600, 840, 936, 974 … 1000: after a few epochs the
   compute workers receive the whole budget. To send it elsewhere, change `undistributed` in
-  `finalize_epoch`.
+  `finalize_epoch`. — **Owner decision 2026-12-22: keep the rollover, no separate reserve**
+  (vault ADR-0025, accepted; the pool stays undistributed and rolling over until the capacity
+  verification of ADR-0025 works end to end).
 - **`price_per_token`** defaults to 1 MIR per output token (`default_price_per_token`).
 - **Escrows locked late.** With the default windows receipts are accepted for the first 40 of 60
   minutes. An escrow locked after that cannot be used: its epoch takes no more receipts and the next
