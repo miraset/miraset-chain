@@ -64,7 +64,8 @@ for rate in $RATES; do
     python3 -I "$HERE/prom_query.py" 90s > "$R/prom-0.json" 2>> "$R/run.log"
     continue
   fi
-  fund=$(( rate * LOAD_SECS / SENDERS * 22 + 1000 ))
+  MIR=1000000 # base units; one item costs at most 22 MIR (fee 10 + amount)
+  fund=$(( rate * LOAD_SECS / SENDERS * 22 * MIR + 1000 ))
   log "rate $rate/s: funding $SENDERS senders"
   $C run --rm -T loadgen loadgen --rpc http://node0:8545 --rpc http://node1:8545 --rpc http://node2:8545 --rpc http://node3:8545 --rpc http://node4:8545 \
     --faucet-key /keys/faucet/faucet.key --senders "$SENDERS" --rate "$rate" --receipt-share "$RECEIPT_SHARE" ${RECEIPT_ARGS} \

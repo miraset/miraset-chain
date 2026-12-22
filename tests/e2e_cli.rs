@@ -29,6 +29,15 @@ fn test_e2e_no_arguments_prints_help_and_implicit_start_is_rejected() {
     assert!(stderr.contains("--genesis"), "{stderr}");
 }
 
+/// The demo registers a bonded worker and settles a receipt, so its genesis balances must cover
+/// the bond: they did not after amounts moved to base units (1 MIR = 10^6).
+#[test]
+fn test_e2e_demo_runs_to_the_end() {
+    let (code, stdout, stderr) = run_cli(&os(&["demo"]));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("Node shutdown complete"), "{stdout}");
+}
+
 #[test]
 fn test_e2e_db_commands_refuse_a_running_node_then_work_offline() {
     let mut v = Validator::init();

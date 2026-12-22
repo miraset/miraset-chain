@@ -15,7 +15,7 @@ With 5, the remaining 4-of-5 quorum keeps committing (one window per 5 views).
 ```bash
 docker compose up -d --build          # devnet-init generates keys + genesis, then node0..node4 start
 python3 scripts/devnet/check_consensus.py --progress-window 20 --max-lag 5
-scripts/devnet/transfer.sh bob 1000   # faucet transfer, signed in the one-shot `faucet` tool container
+scripts/devnet/transfer.sh bob 1000000   # faucet transfer of 1 MIR (10^6 base units), signed in the one-shot `faucet` tool container
 scripts/devnet/fault_suite.sh         # crash / pause / partition scenarios (~1 min)
 docker compose down -v                # stop and delete the chain (keys, genesis, databases)
 ```

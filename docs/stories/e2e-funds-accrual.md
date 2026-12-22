@@ -59,7 +59,7 @@ experimental/devnet-only до прийняття протокольного ADR-
 recipient = `system:worker_registry`. Виконання (`execution.rs:268-306`):
 - `tx.amount` має дорівнювати `bond_amount`;
 - `worker.stake += bond_amount` (checked);
-- `worker.active = stake >= MIN_WORKER_BOND` (`MIN_WORKER_BOND = 100`, `types.rs:132`);
+- `worker.active = stake >= MIN_WORKER_BOND` (`MIN_WORKER_BOND = 100 MIR` = 100 000 000 базових одиниць);
 - `owner_address = tx.sender` (адреса = хеш гібридного ключа власника; перша tx власника
   несе публічний ключ і реєструє його в `pk:<address>`, з 2026-12-05);
 - `vram_gib`/`endpoint` оновлюються; id додається до `workers:all_ids`.
@@ -139,8 +139,10 @@ Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.
 ## 4. Конкретний E2E сценарій з числами
 
 Параметри тестового фікстуру (`tests/common/pocc.rs`): `price_per_token = 2`,
-`epoch_reward_budget = 6_845`, `epoch_seconds = 1`, `MIN_WORKER_BOND = 100`,
-`FEE = 1`. Production defaults: `price=1`, `budget=6_845`, `epoch_seconds=3_600`.
+`epoch_reward_budget = 6_845`, `epoch_seconds = 1`, `FEE = 1`. Усі суми в стані — базові одиниці:
+`1 MIR = 10^6` (з 2026-12-22). Production defaults: `price = 1 MIR` за токен (відкрите питання
+власника), `budget = 6_845 MIR`, `epoch_seconds = 3_600`. Таблиця нижче рахує в умовних одиницях із
+бондом 100, як до переходу на базові одиниці; у коді бонд — `100 MIR`, а баланси фікстури більші.
 
 | # | Дія | Ефект на стан |
 |---|---|---|

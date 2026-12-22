@@ -1008,14 +1008,14 @@ async fn run_devnet_demo() {
 
     let validators = vec![(validator_key.public_key().clone(), 100)];
     let initial_accounts = vec![
-        (alice_addr.as_str(), 1_000_000),
-        ("bob", 250_000),
-        (worker_owner.as_str(), 10_000),
+        (alice_addr.as_str(), 1_000_000 * MIR),
+        ("bob", 250_000 * MIR),
+        (worker_owner.as_str(), 10_000 * MIR),
     ];
 
     println!("\n[2] Initializing Genesis Accounts:");
     for (acc, bal) in &initial_accounts {
-        println!("    - Account '{}': {} MIRA", acc, bal);
+        println!("    - Account '{}': {} MIR", acc, bal / MIR);
     }
     println!("    (Account '{alice_addr}' is addressed below as 'alice')");
     init_genesis_with_params(
@@ -1050,21 +1050,22 @@ async fn run_devnet_demo() {
     // Verify initial account queries
     if let Some(alice) = node.get_account(&alice_addr) {
         println!(
-            "    ✓ Alice initial balance verified: {} MIRA (nonce: {})",
-            alice.balance, alice.nonce
+            "    ✓ Alice initial balance verified: {} MIR (nonce: {})",
+            alice.balance / MIR,
+            alice.nonce
         );
     }
 
     // 6. Submit sample transaction, signed by Alice's key
     println!("\n[4] Submitting Transactions to Mempool:");
-    let mut tx1 = Transaction::new(&alice_addr, 0, "bob", 75_000, 150);
+    let mut tx1 = Transaction::new(&alice_addr, 0, "bob", 75_000 * MIR, 150);
     // Alice's first transaction carries her public key; committing it registers the key.
     tx1.sign_with(&alice_key, network_id, true);
-    println!("    - Tx: Alice -> Bob (Amount: 75,000, Fee: 150)");
+    println!("    - Tx: Alice -> Bob (Amount: 75,000 MIR, Fee: 150 base units)");
     node.submit_transaction(tx1).expect("Tx submission failed");
 
     // 7. Register a worker with the minimum bond, then settle a receipt it and the coordinator
-    // signed: 250 tokens at price 2, paid by Alice to the worker's owner.
+    // signed: 250 tokens at 2 base units each, paid by Alice to the worker's owner.
     println!("\n[5] Registering worker_4090 and submitting a PoCC compute receipt:");
     let register = WorkerBondAction::Register {
         worker_id: "worker_4090".into(),
@@ -1083,7 +1084,7 @@ async fn run_devnet_demo() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Alice locks 500 for the job (nonce 1; nonce 0 was the transfer). Payment waits until
+    // Alice locks 500 base units for the job (nonce 1; nonce 0 was the transfer). Payment waits until
     // the challenge window closes and the epoch is finalized.
     let task_id = "inference_task_gpt_oss_1";
     let model = "sha256:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069";
@@ -1136,7 +1137,7 @@ async fn run_devnet_demo() {
     receipt1.sign_with(&coordinator_key, network_id);
     receipt1.sign_as_worker(&worker_owner_key, network_id);
     println!(
-        "    - Worker: {} anchored task '{}' (250 tokens; 500 stays in escrow until finalization)",
+        "    - Worker: {} anchored task '{}' (250 tokens; 500 base units stay in escrow until finalization)",
         receipt1.worker_id, receipt1.task_id
     );
     node.submit_receipt(receipt1)

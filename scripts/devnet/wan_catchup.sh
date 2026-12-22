@@ -62,7 +62,8 @@ trap 'echo "interrupted; stopping the devnet" >&2; $C unpause node4 >/dev/null 2
 
 pid=""
 if [[ "$RATE" != 0 ]]; then
-  fund=$(( RATE * LOAD_SECS / SENDERS * 22 + 1000 ))
+  MIR=1000000 # base units; one item costs at most 22 MIR (fee 10 + amount)
+  fund=$(( RATE * LOAD_SECS / SENDERS * 22 * MIR + 1000 ))
   log "rate $RATE/s: funding $SENDERS senders"
   # node4 is left out: it is paused during the run.
   $C run --rm -T loadgen loadgen --rpc http://node0:8545 --rpc http://node1:8545 --rpc http://node2:8545 --rpc http://node3:8545 \

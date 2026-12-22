@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Submit a signed faucet transfer to a devnet node and print the RPC response.
 # Usage: scripts/devnet/transfer.sh <to> <amount> [rpc_url]
+# <amount> is in base units: 1 MIR = 1000000.
 # The faucet key lives only in the `faucet-key` volume, mounted by the one-shot `faucet` tool
 # container (no network); validator containers never see it.
 set -euo pipefail

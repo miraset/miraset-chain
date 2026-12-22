@@ -22,7 +22,7 @@ $C --profile observe up -d >/dev/null 2>&1; sleep 25; log "devnet up"
     for n in 0 1 2 3 4; do docker inspect -f "$ts node$n {{.State.Status}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}" "miraset-measure-node$n-1"; done >> "$R/state.txt" 2>&1
     sleep 10
   done ) & sampler=$!
-fund=250000
+fund=250000000000 # base units: 250 000 MIR per sender
 # Every loadgen funds its senders first, strictly one after another (they share the faucet
 # account and read its nonce when they start), then starts its load at its step:
 # t0 + 90 s + i x STEP.

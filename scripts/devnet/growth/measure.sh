@@ -14,7 +14,7 @@ declare -a PID LG
 stop_all(){ for p in "${LG[@]:-}" "${PID[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; }
 trap 'stop_all; exit 1' INT TERM
 i=0; for c in "${CASES[@]}"; do set -- $c
-  "$B" devnet-init --out "$OUT/$1" --validators 1 --p2p-addr-template "127.0.0.{i}:$((19900+i))" --faucet-balance 1000000000000 >/dev/null; i=$((i+1)); done
+  "$B" devnet-init --out "$OUT/$1" --validators 1 --p2p-addr-template "127.0.0.{i}:$((19900+i))" --faucet-balance 1000000000000000000 >/dev/null; i=$((i+1)); done
 for ph in $(seq "$PHASES"); do
   i=0; for c in "${CASES[@]}"; do set -- $c; D=$OUT/$1
     "$B" start --genesis "$D/genesis.json" --key-file "$D/node0.key" --data-dir "$D/data" --rpc-addr 127.0.0.1:$((18500+i)) --p2p-addr 127.0.0.1:$((19900+i)) \

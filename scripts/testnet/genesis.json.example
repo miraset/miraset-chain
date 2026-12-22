@@ -31,7 +31,7 @@
   "accounts": [
     {
       "address": "<faucet address: 64 hex chars, `address` field of `miraset-chain address`>",
-      "balance": 1000000000000
+      "balance": 1000000000000000
     }
   ],
   "protocol": {
@@ -42,7 +42,7 @@
       "<governance hybrid public key: 3970 hex chars>"
     ],
     "price_per_token": 1,
-    "epoch_reward_budget": 1000000000,
+    "epoch_reward_budget": 6845000000,
     "epoch_seconds": 3600,
     "consensus_epoch_length": 1,
     "fee_base": 0,

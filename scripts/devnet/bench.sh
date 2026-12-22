@@ -22,7 +22,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ALL_RPCS="http://127.0.0.1:8545,http://127.0.0.1:8546,http://127.0.0.1:8547,http://127.0.0.1:8548,http://127.0.0.1:8549"
 IN_NETWORK_RPCS=(--rpc http://node0:8545 --rpc http://node1:8545 --rpc http://node2:8545 --rpc http://node3:8545 --rpc http://node4:8545)
 # Per-item cost (amount 1 + fee 10, or receipt cost 1), doubled for headroom.
-ITEM_BUDGET=22
+ITEM_BUDGET=22000000 # base units (1 MIR = 1000000)
 
 profile=lan rates="10 20 40" duration=120 warmup=20 senders=32 share=0.15 out="" check_heights=0
 while [[ $# -gt 0 ]]; do

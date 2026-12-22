@@ -349,7 +349,7 @@ miraset-chain sign-transfer \
   --genesis genesis.json \
   --key-file faucet.key \
   --to <bob-address> \
-  --amount 1000 \
+  --amount 1000000 \
   --nonce 0 \
   > signed-tx.json
 
@@ -359,7 +359,7 @@ curl -X POST http://node0.example.com:8545/v1/transactions \
   -d @signed-tx.json
 ```
 
-The faucet's first transfer (nonce 0) carries its public key and registers it; later ones use
+`--amount` is in base units: 1 MIR = 1 000 000, so this sends 1 MIR. The faucet's first transfer (nonce 0) carries its public key and registers it; later ones use
 the next nonce from `GET /v1/accounts/<faucet-address>`. Wait a few seconds, then check
 `/v1/blocks/latest` on several nodes to confirm the transaction landed.
 

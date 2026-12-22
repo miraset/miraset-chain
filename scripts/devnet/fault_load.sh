@@ -57,7 +57,9 @@ trap 'echo "interrupted; stopping the devnet" >&2; $C --profile observe down -v 
 
 kill_tree() { local child; for child in $(pgrep -P "$1"); do kill_tree "$child"; done; kill -TERM "$1" 2>/dev/null; }
 
-fund=$(( RATE * LOAD_SECS / SENDERS * 22 + 1000 ))
+MIR=1000000 # base units; one item costs at most 22 MIR (fee 10 + amount)
+
+fund=$(( RATE * LOAD_SECS / SENDERS * 22 * MIR + 1000 ))
 log "funding $SENDERS senders"
 $C run --rm -T loadgen loadgen --rpc http://node0:8545 --rpc http://node1:8545 --rpc http://node2:8545 --rpc http://node3:8545 --rpc http://node4:8545 \
   --faucet-key /keys/faucet/faucet.key --senders "$SENDERS" --rate "$RATE" --receipt-share 0 \

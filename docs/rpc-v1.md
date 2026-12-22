@@ -14,6 +14,9 @@ document records the engineering contract chosen for the devnet, not a productio
   runs are not enveloped: `413` and `408` (empty or plain body), and request-parsing errors
   from the framework (a body that is not valid JSON for the type: `400`/`415`/`422`; a
   non-numeric `{height}` or `{id}`: `400`), all with a plain-text body.
+- **Amounts are integers in base units**, 1 MIR = 1 000 000 (10^6) of them, everywhere: balances,
+  transfer amounts, fees, bonds, prepays, prices per token and reward budgets. The node's fee floor
+  of 1 is one base unit.
 - **Admission is not finality.** A `202` from a submission means the item is pending in *this
   node's* mempool. It is final only once a committed block includes it.
 - **Each node serves its own committed state.** Reads never show pending (mempool) effects.
