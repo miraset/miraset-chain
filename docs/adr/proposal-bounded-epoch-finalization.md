@@ -27,7 +27,10 @@ the harness if the cost stays linear (an extrapolation, not a measurement).
 
 ### 2. What happens when a close always exceeds the view time
 
-From the code, for five equal validators; not reproduced on a multi-validator network:
+From the code, for five equal validators; not reproduced on a multi-validator network. The steps
+assume the default `consensus_epoch_length = 1` (a genesis parameter, 1 to 10), where every view is
+an epoch-change view; longer pacemaker epochs are treated after them. A pacemaker epoch is a group
+of views and has nothing to do with the settlement epoch.
 
 1. The leader builds inside `enter_view` on the consensus thread
    (`lib/hotstuff_rs/src/hotstuff/implementation.rs:270`), so its proposal leaves only after the
@@ -52,7 +55,22 @@ From the code, for five equal validators; not reproduced on a multi-validator ne
    (`execution.rs:649`), workers are not paid, and new receipts stop when the submit window ends.
    The way out today is a build with a longer view time on every validator.
 
-A single-validator network recovers because no one else can form the timeout certificate: the node
+**With `consensus_epoch_length` L above 1**, step 2 holds only for the last view of each pacemaker
+epoch (`view % L == 0`):
+
+- In every other view there is no timeout vote and no certificate. Each replica moves to the next
+  view when its own timer expires (`pacemaker/implementation.rs:145-149`).
+- Deadlines are cumulative: view `k` of the epoch ends at epoch start + `k` × 2 s
+  (`pacemaker/implementation.rs:520-600`). Time saved by fast views is available to a later one, so
+  the threshold is not always 2 s. It is between 2 s, in the first view, and at most `L` × 2 s, in
+  the last view after fast ones (20 s for `L` = 10).
+- So a close of more than 2 s can commit if it falls into a view with enough time left, and fail in
+  another. Only a close that needs more than `L` × 2 s always exceeds the view. Steps 3 to 6 then
+  apply unchanged: the late proposal belongs to an old view and is dropped in both cases.
+- The price is that a failed view can also wait that long, which is why the default is 1
+  (`src/node/config.rs`, `epoch_length`).
+
+With `L` = 1, a single-validator network recovers because no one else can form the timeout certificate: the node
 extends its view and then processes its own proposal. That result does not carry over.
 
 If the leader builds in time but validators need longer than the rest of the view, votes and
@@ -68,6 +86,13 @@ forever:
   `task:<id>`;
 - `jobs:epoch:<n>` and `escrows:epoch:<n>`, one JSON array each. Every block that adds an id
   rewrites and hashes the whole array, so the cost per block grows through the epoch.
+
+`escrows:epoch:<n>` is also **not complete** in one case. If one block holds an escrow, then the
+close, then another escrow, the last one replaces the block's pending index of epoch `n` with that
+of `n + 1` (`EpochIndex::push`, `execution.rs:57`). The ids added for epoch `n` earlier in that
+block are never written to `escrows:epoch:<n>`. The close itself still sees them, so refunds are
+correct, and all validators agree on the result. But a later walk over the stored index misses
+those `escrow:` records.
 
 ## Options
 
@@ -113,7 +138,10 @@ the 60-minute epoch is an accepted decision (vault ADR-0003).
 With any of A to C:
 
 1. Replace each JSON array with one key per entry (`jobs:epoch:<n>:<seq>`) and a counter. Adding
-   an id then costs the same at any epoch size.
+   an id then costs the same at any epoch size. Write entries for every epoch a block touches:
+   today's index drops ids in an escrow, close, escrow block (see Problem 3), and deletion that
+   walks the index would leave those records behind forever. For records written before the
+   change, scan the `escrow:` keys instead of trusting the index.
 2. Delete `job:`, `escrow:` and index entries when their record is settled, or a fixed number of
    epochs later. Deletions already enter the state commitment as empty values.
 3. Replay protection must survive. A receipt names its epoch, so an old receipt cannot apply
@@ -124,7 +152,8 @@ With any of A to C:
 
 A, with the per-entry index and deletion in the same state-format change, so that validators
 upgrade once. Until then, keep testnet epochs small enough to close: measure the close on the
-slowest validator and stay well below 2 s. Submit the close to **one** node only.
+slowest validator and stay well below 2 s, also with a longer `consensus_epoch_length`, because the
+close may fall into the first view of a pacemaker epoch. Submit the close to **one** node only.
 
 ## Effect on existing chains
 
