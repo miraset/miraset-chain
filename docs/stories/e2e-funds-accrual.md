@@ -27,7 +27,8 @@ experimental/devnet-only до прийняття протокольного ADR-
 - `slashes:<worker_id>` → `Vec<SlashRecord>` (останні 32 slash-и, найстаріший першим; пишеться governance `Slash` і upheld challenge)
 - `task:<task_id>` → `settled` (маркер anti-replay)
 - `allowance:<client>:<coordinator_lower>` → `u64` (залишок дозволу списання; 0 = видалено)
-- `epoch:current`, `epoch:info:<epoch_id>` → `EpochInfo`
+- `epoch:current`, `epoch:info:<epoch_id>` → `EpochInfo`; `epoch:closing` → id епохи, що розраховується
+- `emission:minted` → `u64` (усе начеканене)
 - `params:protocol` → `ProtocolParams`
 - `state:commitment_root` → домен-розділений commitment root
 
@@ -107,34 +108,24 @@ RPC. n = 3f+1, quorum = 2f+1; liveness потребує n ≥ 5 для crash-fau
 (`chain_app.rs:604-641`).
 
 ### Крок 5. Закриття епохи = чеканка протокольної винагороди
-Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.to_be_bytes()`
-(`execution.rs:352-376`). Умови:
-- `is_governance(sender)`, `tx.amount == 0`;
-- `now_secs >= epoch.start_timestamp + epoch_seconds` (раннє закриття відхиляється
-  і на admission, і у виконанні — `tests/pocc_settlement.rs:268-288`);
-- `epoch_id == current_epoch.epoch_id`.
+Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.to_be_bytes()`. Умови:
+- `is_governance(sender)`, `tx.amount == 0`, `epoch_id` — поточна епоха;
+- минуло `epoch_seconds`, закрилося останнє вікно оскарження, попередня епоха вже розрахована.
 
-Розподіл `EpochRewardConfig::default().try_distribute(budget, all_workers)`
-(`types.rs:1130-1269`):
-- `compute_pool = budget × 6000 / 10000`; `capacity_pool = budget - compute_pool`;
-- workers сортуються детерміновано за `worker_id`;
-- **Compute pool**: розподіляється пропорційно `epoch_tokens` серед `active` воркерів
-  з `epoch_tokens > 0`. Остача іде останньому воркеру (remainder rule). Воркери, що
-  unbond-нулися, не беруть участі (`types.rs:1162-1196`, підтверджено
-  `tests/pocc_settlement.rs:358-417`);
-- **Capacity pool**: `ScoreVal = U² × (V / V_cap)` з фіксованою точкою
-  (`types.rs:1198-1223`). За замовчуванням `capacity_measured = false` → усі
-  scores 0 → capacity pool повністю `undistributed` і rollover
-  (`types.rs:1101-1102`, `REWARDS.md §5.2`);
-- `undistributed = budget - Σ rewards` → переноситься у `next_epoch.reward_budget`
-  (`execution.rs:440-445`).
+З 2026-12-22 закриття лише відкриває наступну епоху: з цього ж блоку всі нові escrow, receipts,
+оскарження і unbonding належать їй. Стара епоха (`Closing`) розраховується позаду, не більше ніж
+`close_records_per_block` записів за блок (`src/app/chain_app/settlement.rs`,
+`docs/adr/proposal-bounded-epoch-finalization.md`):
+1. кожна задача: оплата worker-у, або повернення клієнту оскарженої чи невикористаної; записи
+   `job:` та `escrow:` видаляються, `task:<id>` лишається;
+2. кожен worker з оплаченою задачею: частка compute pool (`budget × 60%`) пропорційно токенам.
+   Частки в сумі дають рівно pool. Worker зі slash-ем або без bond-у на момент закриття не отримує
+   нічого;
+3. кожен worker, що почав unbonding у цій епосі: повернення bond-у.
 
-Кредитування (`execution.rs:397-412`): `worker.rewards_accumulated += reward`;
-`owner.balance += reward`.
-
-Скидання епохи (`execution.rs:423-438`): `worker.epoch_tokens = 0` для всіх;
-`unbonding` виплачується owner-у (bond залишається slashable до закриття —
-`types.rs:1064-1067`).
+Потім епоха стає `Finalized`, а невиплачене (`undistributed`, зокрема весь capacity pool, поки його
+призупинено) додається до бюджету поточної епохи. Усього чеканиться не більше 600 000 000 MIR
+(`MAX_EMISSION`, лічильник `emission:minted`).
 
 ## 4. Конкретний E2E сценарій з числами
 
@@ -153,7 +144,7 @@ Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.
 | 5 | Блок фіналізується (3-chain) | client: 9_999 − 80 = **9_919**; owner: 9_899 + 80 = **9_979**; allowance=1_920; worker{completed:1, epoch_tokens:40}; epoch{receipts:1, tokens:40} |
 | 6 | (Антагоністичні receipts: forged-coordinator, no-worker-sig, impostor, unregistered, inflated, cheap, no-client, unconfirmed, wash-trade, over-allowance) — усе відхиляється, стан незмінний | див. `tests/pocc_settlement.rs:82-180` |
 | 7 | Governance закриває епоху 0 (після ≥1s block time) | compute_pool = 6_845×6000/10000 = **4_107**; capacity_pool = **2_738** (undistributed, capacity_measured=false — виплата capacity paused до ADR-0025). Один active worker з 40 токенами → compute share = 4_107 (remainder). owner: 9_979 + 4_107 = **14_086**; worker.rewards_accumulated=4_107; undistributed=2_738 |
-| 8 | Епоха 1 стартує | budget₁ = 6_845 + 2_738 = **9_583**; epoch_tokens скинуто |
+| 8 | Епоха 1 (відкрита з кроку 7) отримує залишок, коли епоху 0 розраховано | budget₁ = 6_845 + 2_738 = **9_583** |
 
 Очікування збігаються з `test_only_authorized_paid_worker_signed_receipts_settle` (кроки 2–6) та
 `test_rewards_are_minted_only_by_governance_once_per_epoch` (rollover при нулі токенів:
@@ -190,11 +181,11 @@ Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.
 | Чеканка винагороди лише governance-ключем, раз на епоху | `execution.rs:357-362`, тест `:221-263` | ✅ |
 | Раннє закриття епохи відхиляється (admission + execution) | `execution.rs:365-372`, тест `:268-288` | ✅ |
 | Поділ 60/40 (compute/capacity) | `types.rs:1091-1115`, ADR-0004 | ✅ |
-| Compute pool ∝ epoch_tokens серед active з tokens>0 | `types.rs:1162-1196` | ✅ |
-| Unbonded воркер не отримує compute reward; частка rollover | `types.rs:1162-1164`, тест `:358-417` | ✅ |
+| Compute pool ∝ токени розрахованих задач | `settlement.rs`, `settlement_tests/` | ✅ |
+| Воркер без bond-у на момент закриття не отримує compute reward; частка rollover | `settlement.rs`, `settlement_tests/` | ✅ |
 | Capacity pool: `ScoreVal = U² × (V/V_cap)`; `capacity_measured=false` → rollover | `types.rs:1198-1223,1101-1102`, `REWARDS.md §5.2` | ✅ |
-| `undistributed` переноситься у `next reward_budget` | `execution.rs:440-445` | ✅ |
-| Unbonding виплачується лише на закритті епохи (slashable до того) | `execution.rs:423-438`, `types.rs:1064-1067` | ✅ |
+| `undistributed` переноситься у бюджет поточної епохи | `settlement.rs`, `finalize_epoch` | ✅ |
+| Unbonding виплачується, коли розраховано епоху, в якій його почато (slashable до того) | `settlement.rs`, `worker_epochs.rs` | ✅ |
 | Фіналізація = 3-chain HotStuff; QC ≠ automatic finality | `ARCHITECTURE.md:165-172,114` | ✅ |
 | RPC розрізняє admission vs committed; readOnly finalized | `ARCHITECTURE.md:33`, `chain_app.rs:604-641` | ✅ |
 | Checked-арифметика всюди у consensus-visible accounting (R04) | `execution.rs` (checked_add/sub/mul), `ARCHITECTURE.md:26` | ✅ |
@@ -205,8 +196,8 @@ Tx → `system:epoch_manager` від governance-ключа, payload = `epoch_id.
 - **ADR-0013 (Sui-координатор) прийнято**, але settlement-реалізація на Sui Move
   у сховищі не реалізує цю специфікацію винагород (`REWARDS.md:21`). Поточний
   HotStuff-режим — experimental/devnet-only до ADR-0016.
-- **Challenge window SOW §8 не реалізовано** — диспути йдуть через governance
-  slashing (`types.rs:397-398`, `WorkerBondAction::Slash`, `execution.rs:325-346`).
+- **Challenge window** реалізовано як `system:challenge` у межах поточної епохи
+  (`docs/rpc-v1.md`); slashing лишається за governance (`WorkerBondAction::Slash`).
 - **Capacity pool** у проді не нараховується, поки не буде джерела signed
   measurements (`capacity_measured=false` за замовчуванням); entire pool rollover.
 - **Reconfiguration validator set disabled** (R08) до окремого ADR.

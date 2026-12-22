@@ -1,9 +1,11 @@
 # Proposal: bounded epoch finalization and deletion of finalized records
 
-**Status:** Proposed. Nothing here is implemented; it changes consensus rules and state format.
+**Status:** Option A accepted by the project owner and implemented on 2026-12-22. [As built](#as-built)
+describes the code; everything before it is the analysis that led there and describes the code
+before the change.
 **Date:** 2026-12-22
-**Decider:** project owner. If accepted, a protocol ADR in the vault should record it, because it
-touches vault ADR-0003 (60-minute epoch, batched settlement) and SOW §8.
+**Still to do:** a protocol ADR in the vault, because this touches vault ADR-0003 (60-minute epoch,
+batched settlement) and SOW §8.
 **Line numbers:** as of commit 74dd91b.
 
 ## Problem
@@ -174,11 +176,11 @@ validator, and in practice a new genesis, because history would replay different
 
 Recorded before implementation, per the repository agent instructions.
 
-1. **Option A** — settle in batches over several blocks. The close is stretched over about 30
-   blocks at the planned load.
+1. **Option A** — settle in batches over several blocks, about 30 of them at the planned load.
+   The next epoch opens at once and the old one settles in the background.
 2. **`N` = 10,000 records per block** (genesis parameter). Basis: 21,399 records ≈ 0.62 s of
    execution in the release harness after 74dd91b; at the planned 74 receipts/s an hour has
-   ~266,000 records, so N = 10,000 closes an hour in ~27 blocks. Must be re-measured on the
+   ~266,000 tasks, so N = 10,000 settles an hour in 27 blocks. Must be re-measured on the
    slowest supported validator before mainnet.
 3. **While an epoch is closing, new escrows and receipts for the next epoch are accepted.**
    Rules for escrows, slashes and unbonding during closing are part of the implementation.
@@ -187,8 +189,9 @@ Recorded before implementation, per the repository agent instructions.
 5. **Per-receipt settlement remains the target** (no Merkle-batch rewrite in this change).
    Divergences to record in a vault ADR: vault ADR-0003 and REWARDS.md §4 describe
    Merkle-anchored batches and a `worker_pubkey` field in the receipt payload; this change
-   keeps per-receipt records and removes the worker public key from the stored job record
-   (verification uses the registered worker key).
+   keeps per-receipt records and removes the worker public key from the stored job record. The
+   receipt anchor cannot be recomputed from that record, so a `HashMismatch` challenge can no
+   longer be upheld; validators check the anchor and both signatures before they anchor a receipt.
 
 Related changes authorized in the same round:
 
@@ -197,7 +200,81 @@ Related changes authorized in the same round:
 - MIR amounts use 6 decimal places (fractional rewards; integer division today zeroes small
   shares).
 - Epoch reward budget default 6,845 MIR instead of 6,944 (600M MIR over 10 years).
+- Total emission is at most 600,000,000 MIR.
 - The 40% capacity pool is not distributed while capacity is self-reported: it stays
   undistributed and rolls over, matching vault ADR-0004's MVP zero-denominator rollover and
   the owner decision of 2026-11-12. Distribution resumes when the benchmark and test tasks
   of vault ADR-0025 exist.
+
+## As built
+
+Code: `src/app/chain_app/settlement.rs` (the walk), `src/core/worker_epochs.rs` (what a worker's
+record keeps per epoch). Tests: `src/app/chain_app/settlement_tests/`.
+
+### One rule for two unfinished epochs
+
+The close transaction moves epoch `n` to `Closing` and opens `n + 1` in the same block. **Whatever a
+block carries belongs to the current epoch, `n + 1`.** Epoch `n` settles after the payload of each
+block, also of empty ones, and nothing in a block can change its outcome:
+
+| Question | Rule |
+|---|---|
+| When may `n` close? | After `epoch_seconds`, after the last challenge window in it, and only when `n - 1` has settled. So at most two epochs are unfinished. |
+| Receipts | Name the current epoch and need an escrow locked in it, for work that started in it. A receipt for an escrow of `n` is refused whether or not the walk has reached the escrow. |
+| Challenges | Only against jobs of the current epoch; the windows of `n` are over. |
+| Escrow cancellation | Unchanged: an open escrow of `n` can be cancelled until the walk refunds it. Both return the same amount. |
+| Unbonding | Bond is released when the epoch it was unbonded in has settled. Bond unbonded in `n + 1` stays slashable for the work of `n + 1`. A slash burns the active stake first, then the oldest unbonding part. |
+| Penalties | Count for the epoch in which they are applied. A worker's record keeps the two latest penalized epochs, so a slash in `n + 1` does not lift one in `n`. |
+| Who shares the rewards of `n` | Workers that were bonded when `n` closed. Leaving or being slashed in `n + 1` does not take them away. |
+| Budget of `n + 1` | Opens with one fresh budget. What `n` leaves unpaid is added when `n` has settled, before `n + 1` can close. |
+
+Before this, the next epoch opened only at the end of the settlement. The RPC then refused all
+receipts meanwhile, work started meanwhile could never be paid, and bond unbonded meanwhile was
+released before the work it backed could be challenged.
+
+### The walk
+
+Each block settles at most `close_records_per_block` records (genesis, default 10,000, at most
+20,000), in this order:
+
+1. every task of the epoch: pay the job, refund a challenged one, or refund an unused escrow. Its
+   job, escrow and index entry are deleted and `task:<id>` stays;
+2. every worker with a paid task: its share of the compute pool;
+3. every worker that began to unbond in the epoch: the bond.
+
+So an epoch settles in ⌈(tasks + paid workers + unbonding workers) / limit⌉ blocks: 27 for the
+266,400 tasks of an hour at 74 tasks/s. No step reads all registered workers. An idle chain makes a
+block per second, so this takes about half a minute; the next epoch is open the whole time.
+
+A record that is missing, unreadable or inconsistent is left alone and counted in
+`unsettled_records`. No normal path leads there. Refusing the block instead would stop the chain,
+because each later block would meet the same record.
+
+### Rewards and emission
+
+- The compute pool (60%) is paid by eligible tokens. Shares are differences of a running total, so
+  they add up to exactly the pool.
+- Rewards are stored one per worker (`rewards:epoch:<n>:<seq>`) and stay. `GET /v1/epochs/{id}`
+  assembles `worker_rewards` from them. It lists workers with a paid task, not every registered one.
+- `emission:minted` counts everything ever minted. A reward is paid only as far as 600,000,000 MIR
+  allow, and a budget, carry-over included, is at most what is left.
+
+### Versions
+
+Storage schema 5, canonical encoding 4 and network id domain `MIRASET:NETWORK:v2`. Data directories
+of older versions, including the intermediate commits 966753e, a992997 and 01587ba, are refused by
+name before any other check. There is no migration: a chain on these rules needs a new genesis.
+
+### Open with the owner
+
+- **The paused capacity pool.** Its 40% rolls into the next budget, 60% of which is compute rewards.
+  With a constant budget of 1000 the payouts are 600, 840, 936, 974 … 1000: after a few epochs the
+  compute workers receive the whole budget. To send it elsewhere, change `undistributed` in
+  `finalize_epoch`.
+- **`price_per_token`** defaults to 1 MIR per output token (`default_price_per_token`).
+- **Escrows locked late.** With the default windows receipts are accepted for the first 40 of 60
+  minutes. An escrow locked after that cannot be used: its epoch takes no more receipts and the next
+  one needs its own escrow. It is refunded, and work in progress when an epoch closes is not paid.
+  This was so before the change too.
+- Not approved and not changed: slashing of coordinators, allowances, escrow cancellation, the
+  minimum bond, the block interval and the emission split.
