@@ -12,6 +12,8 @@ use hotstuff_rs::types::data_types::{CryptoHash, Data, Datum};
 use hotstuff_rs::types::update_sets::AppStateUpdates;
 
 pub mod block_budget;
+#[cfg(test)]
+mod epoch_close_tests;
 mod execution;
 mod heartbeat;
 mod signatures;

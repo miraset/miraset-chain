@@ -89,12 +89,25 @@ impl EpochIndex {
     }
 }
 
+/// What closing an epoch writes for its jobs and escrows: tens of thousands of records that no
+/// later item of the block changes. Kept apart so that trial copies of [`BlockExecution`] share
+/// them.
+#[derive(Clone, Default)]
+pub(super) struct ClosedRecords {
+    /// State writes, unless the block's own updates hold the key.
+    writes: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Records a close visits but leaves as they are. The state commitment covers them (that is
+    /// consensus), but writing the same bytes to the state again would be wasted work.
+    unchanged: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
 /// State a block has changed so far. `None` from an `apply_*` method means the item is invalid
 /// on top of this state; the execution must then be discarded (use a copy when trying items).
 #[derive(Clone)]
 pub(super) struct BlockExecution {
     updates: AppStateUpdates,
-    committed_entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Records of an epoch closed in this block.
+    closed: Arc<ClosedRecords>,
     local_accounts: BTreeMap<String, AccountState>,
     /// Public keys this block registers (address -> key), written once each by `finish`.
     /// Shared, so the per-system-call trial copy of this execution does not copy ~2 KB keys.
@@ -136,7 +149,7 @@ impl BlockExecution {
     pub(super) fn new<K: KVStore>(tree: &Tree<'_, '_, K>, network: NetworkId) -> Self {
         Self {
             updates: AppStateUpdates::new(),
-            committed_entries: BTreeMap::new(),
+            closed: Arc::default(),
             local_accounts: BTreeMap::new(),
             local_keys: BTreeMap::new(),
             local_workers: BTreeMap::new(),
@@ -232,16 +245,28 @@ impl BlockExecution {
     }
 
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        // An empty value stands for a deletion in the state commitment (see `delete`).
+        // An empty value stands for a deletion in the state commitment (see `finish`).
         debug_assert!(!value.is_empty(), "state values are never empty");
-        self.committed_entries.insert(key.clone(), value.clone());
         self.updates.insert(key, value);
+    }
+
+    #[cfg(test)]
+    pub(super) fn closed_records(&self) -> Arc<ClosedRecords> {
+        Arc::clone(&self.closed)
+    }
+
+    /// [`Self::put`] for a record of the epoch being closed.
+    fn put_closed(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        if self.updates.get_insert(&key).is_some() {
+            self.put(key, value); // changed earlier in this block: replace that value
+        } else {
+            Arc::make_mut(&mut self.closed).writes.insert(key, value);
+        }
     }
 
     /// Delete `key`. The block's state commitment records it with an empty value; no deleted
     /// kind of entry is ever stored empty.
     fn delete(&mut self, key: Vec<u8>) {
-        self.committed_entries.insert(key.clone(), Vec::new());
         self.updates.delete(key);
     }
 
@@ -948,7 +973,7 @@ impl BlockExecution {
             }
             self.credit(&escrow.client, tree, escrow.amount)?;
             escrow.status = EscrowStatus::Refunded;
-            self.local_escrows.insert(job_id, escrow);
+            self.close_escrow(&job_id, &escrow)?;
         }
         Some(())
     }
@@ -959,8 +984,18 @@ impl BlockExecution {
         let epoch_id = self.current_epoch.epoch_id;
         let task_ids = self.epoch_job_ids(tree, epoch_id);
         for task_id in task_ids {
-            let Some(job) = self.job(tree, &task_id) else {
-                continue;
+            let job_key = MirasetApp::job_key(&task_id);
+            let (job, stored) = match self.local_jobs.get(&task_id) {
+                Some(job) => (job.clone(), None),
+                None => {
+                    let Some(raw) = tree.app_state(&job_key) else {
+                        continue;
+                    };
+                    let Ok(job) = PendingJob::from_bytes(&raw) else {
+                        continue;
+                    };
+                    (job, Some(raw))
+                }
             };
             if job.epoch_id != epoch_id {
                 continue;
@@ -974,7 +1009,7 @@ impl BlockExecution {
             if job.challenged {
                 self.credit(&job.client, tree, escrow.amount)?;
                 escrow.status = EscrowStatus::Refunded;
-                self.put(MirasetApp::task_key(&task_id), b"refunded".to_vec());
+                self.put_closed(MirasetApp::task_key(&task_id), b"refunded".to_vec());
             } else {
                 self.credit(&job.owner, tree, job.cost)?;
                 let refund = escrow.amount.checked_sub(job.cost)?;
@@ -992,12 +1027,25 @@ impl BlockExecution {
                     worker.completed_tasks = worker.completed_tasks.checked_add(1)?;
                     self.local_workers.insert(job.worker_id.clone(), worker);
                 }
-                self.put(MirasetApp::task_key(&task_id), b"settled".to_vec());
+                self.put_closed(MirasetApp::task_key(&task_id), b"settled".to_vec());
             }
-            self.local_escrows.insert(task_id.clone(), escrow);
-            self.local_jobs.insert(task_id, job);
+            self.close_escrow(&task_id, &escrow)?;
+            // Not changed by the close. A job this block did change is in `local_jobs` already.
+            if let Some(raw) = stored {
+                Arc::make_mut(&mut self.closed)
+                    .unchanged
+                    .insert(job_key, raw);
+            }
             self.epoch_modified = true;
         }
+        Some(())
+    }
+
+    /// Record the final state of an escrow of the epoch being closed.
+    fn close_escrow(&mut self, job_id: &str, escrow: &JobEscrow) -> Option<()> {
+        self.local_escrows.remove(job_id);
+        let value = serde_json::to_vec(escrow).ok()?;
+        self.put_closed(MirasetApp::escrow_key(job_id), value);
         Some(())
     }
 
@@ -1005,8 +1053,11 @@ impl BlockExecution {
         if let Some(escrow) = self.local_escrows.get(job_id) {
             return Some(escrow.clone());
         }
-        let raw = tree.app_state(&MirasetApp::escrow_key(job_id))?;
-        JobEscrow::from_bytes(&raw).ok()
+        let key = MirasetApp::escrow_key(job_id);
+        if let Some(raw) = self.closed.writes.get(&key) {
+            return JobEscrow::from_bytes(raw).ok();
+        }
+        JobEscrow::from_bytes(&tree.app_state(&key)?).ok()
     }
 
     fn job<K: KVStore>(&self, tree: &Tree<'_, '_, K>, task_id: &str) -> Option<PendingJob> {
@@ -1120,10 +1171,27 @@ impl BlockExecution {
             self.put(MirasetApp::account_key(&addr), val);
         }
 
+        // The trial copies are gone by now, so this does not copy the records.
+        let closed = Arc::unwrap_or_clone(self.closed);
+        for (key, value) in closed.writes {
+            if self.updates.get_insert(&key).is_none() {
+                self.updates.insert(key, value);
+            }
+        }
+        // The commitment covers every write, every deletion (as an empty value) and the records
+        // a close left unchanged.
         let refs: Vec<(&[u8], &[u8])> = self
-            .committed_entries
-            .iter()
+            .updates
+            .inserts()
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .chain(self.updates.deletes().map(|k| (k.as_slice(), &[][..])))
+            .chain(
+                closed
+                    .unchanged
+                    .iter()
+                    .filter(|(k, _)| self.updates.get_insert(k).is_none())
+                    .map(|(k, v)| (k.as_slice(), v.as_slice())),
+            )
             .collect();
         let state_root = compute_state_commitment(&refs);
         self.updates
