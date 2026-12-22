@@ -26,6 +26,69 @@ use std::sync::Arc;
 
 const WORKER_IDS_KEY: &[u8] = b"workers:all_ids";
 
+/// The ids recorded for one accounting epoch, in order.
+///
+/// Stored as one JSON array per epoch, which can hold tens of thousands of ids. A block reads it
+/// at most once ([`EpochIndex::push`] then appends in place), and the per-system-call trial copy
+/// of [`BlockExecution`] shares the committed part, so the cost of an id does not grow with the
+/// epoch.
+#[derive(Clone)]
+struct EpochIndex {
+    epoch_id: u64,
+    committed: Arc<Vec<String>>,
+    added: Vec<String>,
+}
+
+impl EpochIndex {
+    /// The index stored as `bytes` (none yet, or unreadable: empty).
+    fn new(epoch_id: u64, bytes: Option<Vec<u8>>) -> Self {
+        let committed = bytes
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            epoch_id,
+            committed: Arc::new(committed),
+            added: Vec::new(),
+        }
+    }
+
+    /// Append `id` to `epoch_id`'s index in `slot`. `load` reads the stored index; it is called
+    /// only if `slot` does not hold that epoch yet.
+    fn push(
+        slot: &mut Option<Self>,
+        epoch_id: u64,
+        id: &str,
+        load: impl FnOnce() -> Option<Vec<u8>>,
+    ) {
+        let index = match slot.take() {
+            Some(index) if index.epoch_id == epoch_id => index,
+            _ => Self::new(epoch_id, load()),
+        };
+        slot.insert(index).added.push(id.to_string());
+    }
+
+    /// All ids of `epoch_id`: from `slot` if it holds that epoch, else as stored.
+    fn ids(
+        slot: Option<&Self>,
+        epoch_id: u64,
+        load: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Vec<String> {
+        match slot {
+            Some(index) if index.epoch_id == epoch_id => index.iter().cloned().collect(),
+            _ => Self::new(epoch_id, load()).iter().cloned().collect(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.committed.iter().chain(&self.added)
+    }
+
+    /// The stored form: one JSON array of all ids.
+    fn to_bytes(&self) -> Option<Vec<u8>> {
+        serde_json::to_vec(&self.iter().collect::<Vec<_>>()).ok()
+    }
+}
+
 /// State a block has changed so far. `None` from an `apply_*` method means the item is invalid
 /// on top of this state; the execution must then be discarded (use a copy when trying items).
 #[derive(Clone)]
@@ -47,9 +110,9 @@ pub(super) struct BlockExecution {
     /// Submitted jobs changed in this block.
     local_jobs: BTreeMap<String, PendingJob>,
     /// Task ids anchored in the current accounting epoch, once this block has touched the index.
-    local_epoch_jobs: Option<(u64, Vec<String>)>,
+    local_epoch_jobs: Option<EpochIndex>,
     /// Job ids whose escrow was locked in the current epoch (Open or later).
-    local_epoch_escrows: Option<(u64, Vec<String>)>,
+    local_epoch_escrows: Option<EpochIndex>,
     /// This block's timestamp (Unix ms), set by `set_block_time`.
     block_time_ms: u64,
     worker_ids: Vec<String>,
@@ -960,39 +1023,29 @@ impl BlockExecution {
     }
 
     fn epoch_job_ids<K: KVStore>(&self, tree: &Tree<'_, '_, K>, epoch_id: u64) -> Vec<String> {
-        if let Some((id, jobs)) = &self.local_epoch_jobs
-            && *id == epoch_id
-        {
-            return jobs.clone();
-        }
-        tree.app_state(&MirasetApp::epoch_jobs_key(epoch_id))
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        EpochIndex::ids(self.local_epoch_jobs.as_ref(), epoch_id, || {
+            tree.app_state(&MirasetApp::epoch_jobs_key(epoch_id))
+        })
     }
 
     fn remember_epoch_job<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, task_id: &str) {
         let epoch_id = self.current_epoch.epoch_id;
-        let mut jobs = self.epoch_job_ids(tree, epoch_id);
-        jobs.push(task_id.to_string());
-        self.local_epoch_jobs = Some((epoch_id, jobs));
+        EpochIndex::push(&mut self.local_epoch_jobs, epoch_id, task_id, || {
+            tree.app_state(&MirasetApp::epoch_jobs_key(epoch_id))
+        });
     }
 
     fn epoch_escrow_ids<K: KVStore>(&self, tree: &Tree<'_, '_, K>, epoch_id: u64) -> Vec<String> {
-        if let Some((id, jobs)) = &self.local_epoch_escrows
-            && *id == epoch_id
-        {
-            return jobs.clone();
-        }
-        tree.app_state(&MirasetApp::epoch_escrows_key(epoch_id))
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        EpochIndex::ids(self.local_epoch_escrows.as_ref(), epoch_id, || {
+            tree.app_state(&MirasetApp::epoch_escrows_key(epoch_id))
+        })
     }
 
     fn remember_epoch_escrow<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, job_id: &str) {
         let epoch_id = self.current_epoch.epoch_id;
-        let mut jobs = self.epoch_escrow_ids(tree, epoch_id);
-        jobs.push(job_id.to_string());
-        self.local_epoch_escrows = Some((epoch_id, jobs));
+        EpochIndex::push(&mut self.local_epoch_escrows, epoch_id, job_id, || {
+            tree.app_state(&MirasetApp::epoch_escrows_key(epoch_id))
+        });
     }
 
     fn credit<K: KVStore>(
@@ -1024,13 +1077,13 @@ impl BlockExecution {
             // Also keep current epoch synced under its indexed key epoch:info:{epoch_id}
             self.put(MirasetApp::epoch_key(self.current_epoch.epoch_id), val);
         }
-        if let Some((epoch_id, jobs)) = self.local_epoch_jobs.take() {
-            let val = serde_json::to_vec(&jobs).ok()?;
-            self.put(MirasetApp::epoch_jobs_key(epoch_id), val);
+        if let Some(jobs) = self.local_epoch_jobs.take() {
+            let val = jobs.to_bytes()?;
+            self.put(MirasetApp::epoch_jobs_key(jobs.epoch_id), val);
         }
-        if let Some((epoch_id, jobs)) = self.local_epoch_escrows.take() {
-            let val = serde_json::to_vec(&jobs).ok()?;
-            self.put(MirasetApp::epoch_escrows_key(epoch_id), val);
+        if let Some(escrows) = self.local_epoch_escrows.take() {
+            let val = escrows.to_bytes()?;
+            self.put(MirasetApp::epoch_escrows_key(escrows.epoch_id), val);
         }
         for (job_id, escrow) in std::mem::take(&mut self.local_escrows) {
             let val = serde_json::to_vec(&escrow).ok()?;
@@ -1131,6 +1184,93 @@ fn capacity_scoring_worker(worker: &WorkerInfo, epoch_id: u64) -> WorkerInfo {
         scoring.epoch_tokens = 0;
     }
     scoring
+}
+
+#[cfg(test)]
+mod epoch_index_tests {
+    use super::*;
+
+    /// What this index replaced: load or clone the whole list for every id.
+    #[derive(Default)]
+    struct Reference(Option<(u64, Vec<String>)>);
+
+    impl Reference {
+        fn push(&mut self, epoch_id: u64, id: &str, stored: Option<&[u8]>) {
+            let mut ids = match &self.0 {
+                Some((epoch, ids)) if *epoch == epoch_id => ids.clone(),
+                _ => stored
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                    .unwrap_or_default(),
+            };
+            ids.push(id.to_string());
+            self.0 = Some((epoch_id, ids));
+        }
+    }
+
+    fn commitment(epoch_id: u64, bytes: &[u8]) -> [u8; 32] {
+        let key = MirasetApp::epoch_jobs_key(epoch_id);
+        compute_state_commitment(&[(key.as_slice(), bytes)])
+    }
+
+    /// The stored bytes are part of the state commitment: bytes, order and commitment must equal
+    /// those of the per-id cloning this replaced, also across an epoch change within a block.
+    #[test]
+    fn index_stores_the_same_bytes_as_cloning_the_list_per_id() {
+        let stored: [Option<&[u8]>; 4] = [
+            None,
+            Some(b"[]"),
+            Some(br#"["z","a","quote\"","\u0456"]"#),
+            Some(b"not json"),
+        ];
+        let pushes = [(7, "m"), (7, "b"), (7, "m"), (8, "new\n"), (8, "\u{456}")];
+        for stored in stored {
+            let mut slot = None;
+            let mut reference = Reference::default();
+            for (epoch_id, id) in pushes {
+                EpochIndex::push(&mut slot, epoch_id, id, || stored.map(<[u8]>::to_vec));
+                reference.push(epoch_id, id, stored);
+
+                let (reference_epoch, ids) = reference.0.as_ref().unwrap();
+                let index = slot.as_ref().unwrap();
+                let bytes = index.to_bytes().unwrap();
+                assert_eq!(index.epoch_id, *reference_epoch);
+                assert_eq!(bytes, serde_json::to_vec(ids).unwrap());
+                assert_eq!(
+                    commitment(epoch_id, &bytes),
+                    commitment(epoch_id, &serde_json::to_vec(ids).unwrap())
+                );
+                assert_eq!(&EpochIndex::ids(Some(index), epoch_id, || None), ids);
+            }
+        }
+    }
+
+    /// Scaling, without a clock: a block loads a long index once and never copies it.
+    #[test]
+    fn a_block_loads_a_long_index_once_and_never_copies_it() {
+        let committed: Vec<String> = (0..20_000).map(|i| format!("task-{i}")).collect();
+        let bytes = serde_json::to_vec(&committed).unwrap();
+        let loads = std::cell::Cell::new(0);
+        let push = |slot: &mut Option<EpochIndex>, id: &str| {
+            EpochIndex::push(slot, 1, id, || {
+                loads.set(loads.get() + 1);
+                Some(bytes.clone())
+            });
+        };
+        let mut slot = None;
+        push(&mut slot, "first");
+        let shared = Arc::clone(&slot.as_ref().unwrap().committed);
+        for i in 0..250 {
+            // A system call works on a trial copy that replaces the state if it applies.
+            let mut trial = slot.clone();
+            push(&mut trial, &format!("new-{i}"));
+            slot = trial;
+        }
+        let index = slot.unwrap();
+        assert_eq!(loads.get(), 1, "stored index loads per block");
+        assert!(Arc::ptr_eq(&shared, &index.committed), "list was copied");
+        assert_eq!(index.added.len(), 251);
+        assert_eq!(index.iter().count(), 20_251);
+    }
 }
 
 #[cfg(test)]
