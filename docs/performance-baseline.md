@@ -856,6 +856,9 @@ and 0.5 % loss and 5 000 tx/s at 50 ms / 0.1 %. Without BBR, lossy WAN links cap
 (findings 33, 46). The protocol's need (≈ 7–280 items/s on average, peaks ≈ 1–1.4k/s) is met on
 `lan` and on `wan` with BBR.
 
+> **Superseded 2026-12-22** by [chain-growth.md](chain-growth.md): with hybrid signatures and
+> prepaid escrow one task costs about 21.7 KB permanently, not 470 B.
+
 **Disk model** (per validator; `B_empty` from the heartbeat idle run ≈ 130 MB/day, per-item cost
 ≈ 470 B from the soak's storage slope; earlier file-size estimates gave ≈ 750 B, so read the
 table as ±50 %):
