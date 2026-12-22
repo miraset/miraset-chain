@@ -1219,7 +1219,7 @@ pub struct ProtocolParams {
     /// Price of one output token, debited from the client and paid to the worker (REWARDS §6).
     #[serde(default = "default_price_per_token")]
     pub price_per_token: u64,
-    /// Protocol reward minted for each epoch (ADR-0004: 5M MIR per month ≈ 6 944 per 60-minute
+    /// Protocol reward minted for each epoch (ADR-0004: 5M MIR per month ≈ 6 845 per 60-minute
     /// epoch); undistributed amounts roll over to the next epoch.
     #[serde(default = "default_epoch_reward_budget")]
     pub epoch_reward_budget: u64,
@@ -1251,6 +1251,12 @@ pub struct ProtocolParams {
     /// `min(10%, max_slash_bps)` of the slashable bond (ADR-0007, SOW §5.3).
     #[serde(default = "default_max_slash_bps")]
     pub max_slash_bps: u64,
+    /// Records an epoch close settles per block while the epoch is `Closing` (owner decision
+    /// 2026-12-22: 10 000, about 27 blocks for an hour at the planned 74 receipts/s; re-measure
+    /// on the slowest validator before mainnet). Bounding the per-block work is what keeps a
+    /// close inside the view time for any epoch size.
+    #[serde(default = "default_close_records_per_block")]
+    pub close_records_per_block: u64,
 }
 
 fn default_consensus_epoch_length() -> u32 {
@@ -1281,6 +1287,10 @@ fn default_max_slash_bps() -> u64 {
     WORKER_BASE_SLASH_BPS
 }
 
+fn default_close_records_per_block() -> u64 {
+    10_000
+}
+
 impl Default for ProtocolParams {
     fn default() -> Self {
         Self {
@@ -1295,6 +1305,7 @@ impl Default for ProtocolParams {
             submit_window_seconds: default_submit_window_seconds(),
             challenge_window_seconds: default_challenge_window_seconds(),
             max_slash_bps: default_max_slash_bps(),
+            close_records_per_block: default_close_records_per_block(),
         }
     }
 }
@@ -1425,6 +1436,9 @@ impl ProtocolParams {
         }
         if self.max_slash_bps == 0 || self.max_slash_bps > 10_000 {
             return Err("max_slash_bps must be in 1..=10000".into());
+        }
+        if self.close_records_per_block == 0 {
+            return Err("close_records_per_block must be positive".into());
         }
         if !(1..=MAX_CONSENSUS_EPOCH_LENGTH).contains(&self.consensus_epoch_length) {
             return Err(format!(
@@ -2112,6 +2126,11 @@ pub enum EpochStatus {
     Active,
     /// Challenge window (~10-20 mins): receipts can be disputed or audited.
     Challenge,
+    /// Closing (owner decision 2026-12-22): the close transaction moved the epoch here and each
+    /// following block settles at most `close_records_per_block` records from `close_cursor`
+    /// (jobs first, then escrows). The block that settles the last record distributes rewards
+    /// and opens the next epoch.
+    Closing,
     /// Finalized: PoCC reward distribution is computed and settled on-chain.
     Finalized,
 }
@@ -2136,6 +2155,23 @@ pub struct EpochInfo {
     /// Zero when nothing is awaiting the challenge window.
     #[serde(default)]
     pub pending_finalize_at: u64,
+    /// Records settled so far while `status == Closing`: the walk covers the epoch's job index
+    /// first, then its escrow index. Zero unless closing.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub close_cursor: u64,
+    /// Latest challenge deadline of next-epoch receipts admitted while this epoch was closing
+    /// (per-receipt windows). Global windows derive the next epoch's deadline at opening from
+    /// `next_early_receipts` instead.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_pending_finalize_at: u64,
+    /// Next-epoch receipts admitted while this epoch was closing. In global-window mode their
+    /// challenge window belongs to the next epoch and is derived when that epoch opens.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_early_receipts: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl EpochInfo {
@@ -2149,6 +2185,9 @@ impl EpochInfo {
             reward_budget,
             distribution: None,
             pending_finalize_at: 0,
+            close_cursor: 0,
+            next_pending_finalize_at: 0,
+            next_early_receipts: 0,
         }
     }
 

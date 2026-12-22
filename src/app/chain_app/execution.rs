@@ -13,8 +13,8 @@ use crate::core::types::{
     EpochStatus, EscrowCancel, EscrowReserve, EscrowStatus, JobEscrow, MAX_SLASH_HISTORY,
     MAX_SLASH_REASON_BYTES, MIN_WORKER_BOND, NetworkId, PendingJob, ProtocolParams, SlashCause,
     SlashRecord, Transaction, WorkerBondAction, WorkerInfo, challenge_upheld,
-    challenge_window_open, compute_state_commitment, receipt_finalize_deadline, submit_window_open,
-    worker_slash_amount,
+    challenge_window_open, compute_state_commitment, receipt_finalize_deadline,
+    settlement_windows_are_global, submit_window_open, worker_slash_amount,
 };
 use crate::crypto::PqPublicKey;
 use crate::mempool::SignatureCache;
@@ -25,69 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const WORKER_IDS_KEY: &[u8] = b"workers:all_ids";
-
-/// The ids recorded for one accounting epoch, in order.
-///
-/// Stored as one JSON array per epoch, which can hold tens of thousands of ids. A block reads it
-/// at most once ([`EpochIndex::push`] then appends in place), and the per-system-call trial copy
-/// of [`BlockExecution`] shares the committed part, so the cost of an id does not grow with the
-/// epoch.
-#[derive(Clone)]
-struct EpochIndex {
-    epoch_id: u64,
-    committed: Arc<Vec<String>>,
-    added: Vec<String>,
-}
-
-impl EpochIndex {
-    /// The index stored as `bytes` (none yet, or unreadable: empty).
-    fn new(epoch_id: u64, bytes: Option<Vec<u8>>) -> Self {
-        let committed = bytes
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self {
-            epoch_id,
-            committed: Arc::new(committed),
-            added: Vec::new(),
-        }
-    }
-
-    /// Append `id` to `epoch_id`'s index in `slot`. `load` reads the stored index; it is called
-    /// only if `slot` does not hold that epoch yet.
-    fn push(
-        slot: &mut Option<Self>,
-        epoch_id: u64,
-        id: &str,
-        load: impl FnOnce() -> Option<Vec<u8>>,
-    ) {
-        let index = match slot.take() {
-            Some(index) if index.epoch_id == epoch_id => index,
-            _ => Self::new(epoch_id, load()),
-        };
-        slot.insert(index).added.push(id.to_string());
-    }
-
-    /// All ids of `epoch_id`: from `slot` if it holds that epoch, else as stored.
-    fn ids(
-        slot: Option<&Self>,
-        epoch_id: u64,
-        load: impl FnOnce() -> Option<Vec<u8>>,
-    ) -> Vec<String> {
-        match slot {
-            Some(index) if index.epoch_id == epoch_id => index.iter().cloned().collect(),
-            _ => Self::new(epoch_id, load()).iter().cloned().collect(),
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &String> {
-        self.committed.iter().chain(&self.added)
-    }
-
-    /// The stored form: one JSON array of all ids.
-    fn to_bytes(&self) -> Option<Vec<u8>> {
-        serde_json::to_vec(&self.iter().collect::<Vec<_>>()).ok()
-    }
-}
 
 /// What closing an epoch writes for its jobs and escrows: tens of thousands of records that no
 /// later item of the block changes. Kept apart so that trial copies of [`BlockExecution`] share
@@ -122,10 +59,6 @@ pub(super) struct BlockExecution {
     local_escrows: BTreeMap<String, JobEscrow>,
     /// Submitted jobs changed in this block.
     local_jobs: BTreeMap<String, PendingJob>,
-    /// Task ids anchored in the current accounting epoch, once this block has touched the index.
-    local_epoch_jobs: Option<EpochIndex>,
-    /// Job ids whose escrow was locked in the current epoch (Open or later).
-    local_epoch_escrows: Option<EpochIndex>,
     /// This block's timestamp (Unix ms), set by `set_block_time`.
     block_time_ms: u64,
     worker_ids: Vec<String>,
@@ -158,8 +91,6 @@ impl BlockExecution {
             local_allowances: BTreeMap::new(),
             local_escrows: BTreeMap::new(),
             local_jobs: BTreeMap::new(),
-            local_epoch_jobs: None,
-            local_epoch_escrows: None,
             block_time_ms: 0,
             worker_ids: tree
                 .app_state(WORKER_IDS_KEY)
@@ -627,8 +558,8 @@ impl BlockExecution {
         if self.escrow(tree, &action.job_id).is_some() || self.job_known(tree, &action.job_id) {
             return None;
         }
-        let epoch_id = self.current_epoch.epoch_id;
-        self.remember_epoch_escrow(tree, &action.job_id);
+        let epoch_id = self.admission_epoch_id()?;
+        self.push_index(tree, epoch_id, &action.job_id, false)?;
         self.local_escrows.insert(
             action.job_id,
             JobEscrow {
@@ -682,7 +613,14 @@ impl BlockExecution {
             return None;
         }
         let mut job = self.job(tree, &action.task_id)?;
-        if job.challenged || job.epoch_id != self.current_epoch.epoch_id {
+        // While the epoch is closing, jobs of the next epoch (admitted during the close) can be
+        // challenged too; the window check below decides whether their window is open.
+        let closing = self.current_epoch.status == EpochStatus::Closing;
+        let next_id = self.current_epoch.epoch_id.checked_add(1)?;
+        if job.challenged
+            || (job.epoch_id != self.current_epoch.epoch_id
+                && (!closing || job.epoch_id != next_id))
+        {
             return None;
         }
         let now = self.block_time_ms / 1000;
@@ -711,6 +649,8 @@ impl BlockExecution {
                 reason: action.reason.clone(),
             };
             self.penalize(tree, &mut worker, amount, cause);
+            // The job can belong to the next epoch while this one is closing.
+            worker.penalized_epoch = job.epoch_id;
             self.local_workers.insert(job.worker_id.clone(), worker);
         }
         self.put(MirasetApp::task_key(&job.task_id), b"challenged".to_vec());
@@ -721,7 +661,7 @@ impl BlockExecution {
     /// Epoch rollover and reward distribution (`system:epoch_manager`).
     fn apply_epoch_rollover<K: KVStore>(
         &mut self,
-        tree: &Tree<'_, '_, K>,
+        _tree: &Tree<'_, '_, K>,
         tx: &Transaction,
     ) -> Option<()> {
         // Only a genesis governance key may close an epoch: closing mints the epoch's reward
@@ -746,8 +686,22 @@ impl BlockExecution {
             return None;
         }
 
-        self.finalize_submitted_jobs(tree)?;
-        self.refund_unused_escrows(tree)?;
+        if self.current_epoch.status == EpochStatus::Closing {
+            return None; // already closing; the walk runs in every block
+        }
+        // The close only opens the closing state. Every block after its payload settles up to
+        // `close_records_per_block` records (`advance_epoch_close`); the block that settles the
+        // last one distributes rewards and opens the next epoch (`finish_epoch_close`).
+        self.current_epoch.status = EpochStatus::Closing;
+        self.current_epoch.close_cursor = 0;
+        self.epoch_modified = true;
+        Some(())
+    }
+
+    /// Distribute the closing epoch's rewards, finalize it and open the next epoch. Runs in the
+    /// block that settles the last record of the close.
+    fn finish_epoch_close<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>) -> Option<()> {
+        let now_secs = self.block_time_ms / 1000;
 
         // Load all registered workers from state, augmented by locally updated workers
         let mut all_workers = MirasetApp::read_all_registered_workers(tree);
@@ -821,11 +775,25 @@ impl BlockExecution {
         }
 
         // Advance to next active epoch: a fresh budget plus what this epoch did not pay out.
-        self.current_epoch = EpochInfo::new(
+        // Receipts admitted for it while this epoch was closing keep their place: their count
+        // becomes its receipt total, and their challenge deadlines gate its own close (global
+        // windows derive the deadline from the opening time; per-receipt windows carry the
+        // latest deadline collected during the close).
+        let next = EpochInfo::new(
             self.current_epoch.epoch_id.checked_add(1)?,
             now_secs,
             self.params.epoch_reward_budget.checked_add(carried)?,
         );
+        let closing = std::mem::replace(&mut self.current_epoch, next);
+        self.current_epoch.total_receipts = closing.next_early_receipts;
+        self.current_epoch.pending_finalize_at =
+            if closing.next_early_receipts > 0 && settlement_windows_are_global(&self.params) {
+                now_secs
+                    .checked_add(self.params.submit_window_seconds)?
+                    .checked_add(self.params.challenge_window_seconds)?
+            } else {
+                closing.next_pending_finalize_at
+            };
         self.epoch_modified = true;
         Some(())
     }
@@ -839,6 +807,8 @@ impl BlockExecution {
         receipt: &ComputeReceipt,
     ) -> Option<()> {
         let coordinator_key = self.params.coordinator_key(&receipt.coordinator)?;
+        let closing = self.current_epoch.status == EpochStatus::Closing;
+        let epoch_id = self.admission_epoch_id()?;
 
         let t_key = MirasetApp::task_key(&receipt.task_id);
         if self.job_known(tree, &receipt.task_id) {
@@ -885,7 +855,11 @@ impl BlockExecution {
             return None;
         }
         let now_secs = self.block_time_ms / 1000;
-        if !submit_window_open(&self.params, self.current_epoch.start_timestamp, now_secs) {
+        // While the epoch is closing, new receipts belong to the next epoch, whose submit window
+        // has not opened yet; the close itself is the admission window for them.
+        if !closing
+            && !submit_window_open(&self.params, self.current_epoch.start_timestamp, now_secs)
+        {
             return None;
         }
         let cost = receipt
@@ -894,7 +868,7 @@ impl BlockExecution {
         if receipt.client_cost != cost
             || receipt.worker_reward != cost
             || receipt.price_per_token != self.params.price_per_token
-            || receipt.epoch_id != self.current_epoch.epoch_id
+            || receipt.epoch_id != epoch_id
         {
             return None;
         }
@@ -922,11 +896,32 @@ impl BlockExecution {
             return None;
         }
 
-        let total_receipts = self.current_epoch.total_receipts.checked_add(1)?;
-        let deadline =
-            receipt_finalize_deadline(&self.params, self.current_epoch.start_timestamp, now_secs);
-        if deadline > self.current_epoch.pending_finalize_at {
-            self.current_epoch.pending_finalize_at = deadline;
+        if closing {
+            // A next-epoch receipt admitted during the close: it counts toward the next epoch,
+            // and its challenge deadline gates that epoch's close (global windows derive theirs
+            // from the opening time, per-receipt windows carry the latest deadline).
+            self.current_epoch.next_early_receipts =
+                self.current_epoch.next_early_receipts.checked_add(1)?;
+            if !settlement_windows_are_global(&self.params) {
+                let deadline = receipt_finalize_deadline(
+                    &self.params,
+                    self.current_epoch.start_timestamp,
+                    now_secs,
+                );
+                if deadline > self.current_epoch.next_pending_finalize_at {
+                    self.current_epoch.next_pending_finalize_at = deadline;
+                }
+            }
+        } else {
+            let deadline = receipt_finalize_deadline(
+                &self.params,
+                self.current_epoch.start_timestamp,
+                now_secs,
+            );
+            if deadline > self.current_epoch.pending_finalize_at {
+                self.current_epoch.pending_finalize_at = deadline;
+            }
+            self.current_epoch.total_receipts = self.current_epoch.total_receipts.checked_add(1)?;
         }
 
         escrow.status = EscrowStatus::Reserved;
@@ -950,93 +945,133 @@ impl BlockExecution {
             submitted_at: now_secs,
             challenged: false,
         };
-        self.remember_epoch_job(tree, &receipt.task_id);
+        self.push_index(tree, epoch_id, &receipt.task_id, true)?;
         self.local_escrows.insert(receipt.task_id.clone(), escrow);
         self.local_jobs.insert(receipt.task_id.clone(), job);
         self.local_tasks.insert(receipt.task_id.clone());
         self.put(t_key, b"submitted".to_vec());
-        self.current_epoch.total_receipts = total_receipts;
         self.epoch_modified = true;
         Some(())
     }
 
-    /// Return Open prepays that never received a receipt (REWARDS §6 value conservation).
-    fn refund_unused_escrows<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>) -> Option<()> {
+    /// Settle the closing epoch's records in index order (jobs first, then escrows), at most
+    /// `close_records_per_block` per block (owner decision 2026-12-22). Called by every block
+    /// after its payload, including empty blocks, so the cursor advances without transactions;
+    /// the block that reaches the end distributes rewards and opens the next epoch.
+    pub(super) fn advance_epoch_close<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>) -> Option<()> {
+        if self.current_epoch.status != EpochStatus::Closing {
+            return Some(());
+        }
         let epoch_id = self.current_epoch.epoch_id;
-        for job_id in self.epoch_escrow_ids(tree, epoch_id) {
-            let Some(mut escrow) = self.escrow(tree, &job_id) else {
-                continue;
-            };
-            if escrow.status != EscrowStatus::Open || escrow.epoch_id != epoch_id {
-                continue;
+        let job_count = self.index_count(tree, MirasetApp::epoch_jobs_key(epoch_id));
+        let escrow_count = self.index_count(tree, MirasetApp::epoch_escrows_key(epoch_id));
+        let total = job_count.checked_add(escrow_count)?;
+        let mut cursor = self.current_epoch.close_cursor;
+        if cursor > total {
+            return None; // the index shrank under the cursor: refuse the block
+        }
+        let end = cursor
+            .saturating_add(self.params.close_records_per_block)
+            .min(total);
+        while cursor < end {
+            if cursor < job_count {
+                let id = self.index_id(tree, epoch_id, cursor, true)?;
+                self.settle_job(tree, &id, epoch_id)?;
+            } else {
+                let id = self.index_id(tree, epoch_id, cursor - job_count, false)?;
+                self.refund_escrow(tree, &id, epoch_id)?;
             }
-            self.credit(&escrow.client, tree, escrow.amount)?;
-            escrow.status = EscrowStatus::Refunded;
-            self.close_escrow(&job_id, &escrow)?;
+            cursor = cursor.checked_add(1)?;
+        }
+        self.current_epoch.close_cursor = cursor;
+        self.epoch_modified = true;
+        if cursor == total {
+            self.finish_epoch_close(tree)?;
         }
         Some(())
     }
 
-    /// Pay unchallenged jobs from escrow and refund the rest; refund challenged jobs in full.
-    /// Verified tokens are counted only here (REWARDS §3.3), so a challenge still excludes them.
-    fn finalize_submitted_jobs<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>) -> Option<()> {
-        let epoch_id = self.current_epoch.epoch_id;
-        let task_ids = self.epoch_job_ids(tree, epoch_id);
-        for task_id in task_ids {
-            let job_key = MirasetApp::job_key(&task_id);
-            let (job, stored) = match self.local_jobs.get(&task_id) {
-                Some(job) => (job.clone(), None),
-                None => {
-                    let Some(raw) = tree.app_state(&job_key) else {
-                        continue;
-                    };
-                    let Ok(job) = PendingJob::from_bytes(&raw) else {
-                        continue;
-                    };
-                    (job, Some(raw))
-                }
-            };
-            if job.epoch_id != epoch_id {
-                continue;
+    /// Pay an unchallenged job from its escrow and refund the rest; refund a challenged job in
+    /// full. Verified tokens are counted only here (REWARDS §3.3), so a challenge still excludes
+    /// them. Records that do not need settlement are left as they are.
+    fn settle_job<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        task_id: &str,
+        epoch_id: u64,
+    ) -> Option<()> {
+        let job_key = MirasetApp::job_key(task_id);
+        let (job, stored) = match self.local_jobs.get(task_id) {
+            Some(job) => (job.clone(), None),
+            None => {
+                let Some(raw) = tree.app_state(&job_key) else {
+                    return Some(());
+                };
+                let Ok(job) = PendingJob::from_bytes(&raw) else {
+                    return Some(());
+                };
+                (job, Some(raw))
             }
-            let Some(mut escrow) = self.escrow(tree, &task_id) else {
-                continue;
-            };
-            if escrow.status != EscrowStatus::Reserved {
-                continue;
-            }
-            if job.challenged {
-                self.credit(&job.client, tree, escrow.amount)?;
-                escrow.status = EscrowStatus::Refunded;
-                self.put_closed(MirasetApp::task_key(&task_id), b"refunded".to_vec());
-            } else {
-                self.credit(&job.owner, tree, job.cost)?;
-                let refund = escrow.amount.checked_sub(job.cost)?;
-                if refund > 0 {
-                    self.credit(&job.client, tree, refund)?;
-                }
-                escrow.status = EscrowStatus::Settled;
-                if let Some(mut worker) = self.take_worker(tree, &job.worker_id) {
-                    let penalized = worker.penalty_marked && worker.penalized_epoch == epoch_id;
-                    if !penalized {
-                        worker.epoch_tokens = worker.epoch_tokens.checked_add(job.tokens)?;
-                        self.current_epoch.total_tokens =
-                            self.current_epoch.total_tokens.checked_add(job.tokens)?;
-                    }
-                    worker.completed_tasks = worker.completed_tasks.checked_add(1)?;
-                    self.local_workers.insert(job.worker_id.clone(), worker);
-                }
-                self.put_closed(MirasetApp::task_key(&task_id), b"settled".to_vec());
-            }
-            self.close_escrow(&task_id, &escrow)?;
-            // Not changed by the close. A job this block did change is in `local_jobs` already.
-            if let Some(raw) = stored {
-                Arc::make_mut(&mut self.closed)
-                    .unchanged
-                    .insert(job_key, raw);
-            }
-            self.epoch_modified = true;
+        };
+        if job.epoch_id != epoch_id {
+            return Some(());
         }
+        let Some(mut escrow) = self.escrow(tree, task_id) else {
+            return Some(());
+        };
+        if escrow.status != EscrowStatus::Reserved {
+            return Some(());
+        }
+        if job.challenged {
+            self.credit(&job.client, tree, escrow.amount)?;
+            escrow.status = EscrowStatus::Refunded;
+            self.put_closed(MirasetApp::task_key(task_id), b"refunded".to_vec());
+        } else {
+            self.credit(&job.owner, tree, job.cost)?;
+            let refund = escrow.amount.checked_sub(job.cost)?;
+            if refund > 0 {
+                self.credit(&job.client, tree, refund)?;
+            }
+            escrow.status = EscrowStatus::Settled;
+            if let Some(mut worker) = self.take_worker(tree, &job.worker_id) {
+                let penalized = worker.penalty_marked && worker.penalized_epoch == epoch_id;
+                if !penalized {
+                    worker.epoch_tokens = worker.epoch_tokens.checked_add(job.tokens)?;
+                    self.current_epoch.total_tokens =
+                        self.current_epoch.total_tokens.checked_add(job.tokens)?;
+                }
+                worker.completed_tasks = worker.completed_tasks.checked_add(1)?;
+                self.local_workers.insert(job.worker_id.clone(), worker);
+            }
+            self.put_closed(MirasetApp::task_key(task_id), b"settled".to_vec());
+        }
+        self.close_escrow(task_id, &escrow)?;
+        // Not changed by the close. A job this block did change is in `local_jobs` already.
+        if let Some(raw) = stored {
+            Arc::make_mut(&mut self.closed)
+                .unchanged
+                .insert(job_key, raw);
+        }
+        self.epoch_modified = true;
+        Some(())
+    }
+
+    /// Return an Open prepay that never received a receipt (REWARDS §6 value conservation).
+    fn refund_escrow<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        job_id: &str,
+        epoch_id: u64,
+    ) -> Option<()> {
+        let Some(mut escrow) = self.escrow(tree, job_id) else {
+            return Some(());
+        };
+        if escrow.status != EscrowStatus::Open || escrow.epoch_id != epoch_id {
+            return Some(());
+        }
+        self.credit(&escrow.client, tree, escrow.amount)?;
+        escrow.status = EscrowStatus::Refunded;
+        self.close_escrow(job_id, &escrow)?;
         Some(())
     }
 
@@ -1072,30 +1107,76 @@ impl BlockExecution {
             || tree.app_state(&MirasetApp::task_key(task_id)).is_some()
     }
 
-    fn epoch_job_ids<K: KVStore>(&self, tree: &Tree<'_, '_, K>, epoch_id: u64) -> Vec<String> {
-        EpochIndex::ids(self.local_epoch_jobs.as_ref(), epoch_id, || {
-            tree.app_state(&MirasetApp::epoch_jobs_key(epoch_id))
-        })
+    /// The epoch new escrows and receipts belong to: the current one, or the next while this one
+    /// is closing (owner decision 2026-12-22: the network keeps accepting for the next epoch
+    /// during the close).
+    fn admission_epoch_id(&self) -> Option<u64> {
+        if self.current_epoch.status == EpochStatus::Closing {
+            self.current_epoch.epoch_id.checked_add(1)
+        } else {
+            Some(self.current_epoch.epoch_id)
+        }
     }
 
-    fn remember_epoch_job<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, task_id: &str) {
-        let epoch_id = self.current_epoch.epoch_id;
-        EpochIndex::push(&mut self.local_epoch_jobs, epoch_id, task_id, || {
-            tree.app_state(&MirasetApp::epoch_jobs_key(epoch_id))
-        });
+    /// The number of ids in the index stored under `count_key`, seeing this block's own writes.
+    fn index_count<K: KVStore>(&self, tree: &Tree<'_, '_, K>, count_key: Vec<u8>) -> u64 {
+        self.updates
+            .get_insert(&count_key)
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(u64::from_be_bytes)
+            .or_else(|| {
+                tree.app_state(&count_key)
+                    .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+                    .map(u64::from_be_bytes)
+            })
+            .unwrap_or(0)
     }
 
-    fn epoch_escrow_ids<K: KVStore>(&self, tree: &Tree<'_, '_, K>, epoch_id: u64) -> Vec<String> {
-        EpochIndex::ids(self.local_epoch_escrows.as_ref(), epoch_id, || {
-            tree.app_state(&MirasetApp::epoch_escrows_key(epoch_id))
-        })
+    /// The id at `seq` of the epoch's job (`jobs`) or escrow index, seeing this block's writes.
+    fn index_id<K: KVStore>(
+        &self,
+        tree: &Tree<'_, '_, K>,
+        epoch_id: u64,
+        seq: u64,
+        jobs: bool,
+    ) -> Option<String> {
+        let key = if jobs {
+            MirasetApp::epoch_job_entry_key(epoch_id, seq)
+        } else {
+            MirasetApp::epoch_escrow_entry_key(epoch_id, seq)
+        };
+        let bytes = self
+            .updates
+            .get_insert(&key)
+            .cloned()
+            .or_else(|| tree.app_state(&key))?;
+        String::from_utf8(bytes).ok()
     }
 
-    fn remember_epoch_escrow<K: KVStore>(&mut self, tree: &Tree<'_, '_, K>, job_id: &str) {
-        let epoch_id = self.current_epoch.epoch_id;
-        EpochIndex::push(&mut self.local_epoch_escrows, epoch_id, job_id, || {
-            tree.app_state(&MirasetApp::epoch_escrows_key(epoch_id))
-        });
+    /// Append `id` to `epoch_id`'s index: one entry key plus the counter (owner decision
+    /// 2026-12-22). Per-entry keys keep the cost of an id constant and let one block touch two
+    /// epochs without dropping either index.
+    fn push_index<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        epoch_id: u64,
+        id: &str,
+        jobs: bool,
+    ) -> Option<()> {
+        let count_key = if jobs {
+            MirasetApp::epoch_jobs_key(epoch_id)
+        } else {
+            MirasetApp::epoch_escrows_key(epoch_id)
+        };
+        let seq = self.index_count(tree, count_key.clone());
+        let entry_key = if jobs {
+            MirasetApp::epoch_job_entry_key(epoch_id, seq)
+        } else {
+            MirasetApp::epoch_escrow_entry_key(epoch_id, seq)
+        };
+        self.put(entry_key, id.as_bytes().to_vec());
+        self.put(count_key, seq.checked_add(1)?.to_be_bytes().to_vec());
+        Some(())
     }
 
     fn credit<K: KVStore>(
@@ -1126,14 +1207,6 @@ impl BlockExecution {
             self.put(MirasetApp::current_epoch_key(), val.clone());
             // Also keep current epoch synced under its indexed key epoch:info:{epoch_id}
             self.put(MirasetApp::epoch_key(self.current_epoch.epoch_id), val);
-        }
-        if let Some(jobs) = self.local_epoch_jobs.take() {
-            let val = jobs.to_bytes()?;
-            self.put(MirasetApp::epoch_jobs_key(jobs.epoch_id), val);
-        }
-        if let Some(escrows) = self.local_epoch_escrows.take() {
-            let val = escrows.to_bytes()?;
-            self.put(MirasetApp::epoch_escrows_key(escrows.epoch_id), val);
         }
         for (job_id, escrow) in std::mem::take(&mut self.local_escrows) {
             let val = serde_json::to_vec(&escrow).ok()?;
@@ -1251,93 +1324,6 @@ fn capacity_scoring_worker(worker: &WorkerInfo, epoch_id: u64) -> WorkerInfo {
         scoring.epoch_tokens = 0;
     }
     scoring
-}
-
-#[cfg(test)]
-mod epoch_index_tests {
-    use super::*;
-
-    /// What this index replaced: load or clone the whole list for every id.
-    #[derive(Default)]
-    struct Reference(Option<(u64, Vec<String>)>);
-
-    impl Reference {
-        fn push(&mut self, epoch_id: u64, id: &str, stored: Option<&[u8]>) {
-            let mut ids = match &self.0 {
-                Some((epoch, ids)) if *epoch == epoch_id => ids.clone(),
-                _ => stored
-                    .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                    .unwrap_or_default(),
-            };
-            ids.push(id.to_string());
-            self.0 = Some((epoch_id, ids));
-        }
-    }
-
-    fn commitment(epoch_id: u64, bytes: &[u8]) -> [u8; 32] {
-        let key = MirasetApp::epoch_jobs_key(epoch_id);
-        compute_state_commitment(&[(key.as_slice(), bytes)])
-    }
-
-    /// The stored bytes are part of the state commitment: bytes, order and commitment must equal
-    /// those of the per-id cloning this replaced, also across an epoch change within a block.
-    #[test]
-    fn index_stores_the_same_bytes_as_cloning_the_list_per_id() {
-        let stored: [Option<&[u8]>; 4] = [
-            None,
-            Some(b"[]"),
-            Some(br#"["z","a","quote\"","\u0456"]"#),
-            Some(b"not json"),
-        ];
-        let pushes = [(7, "m"), (7, "b"), (7, "m"), (8, "new\n"), (8, "\u{456}")];
-        for stored in stored {
-            let mut slot = None;
-            let mut reference = Reference::default();
-            for (epoch_id, id) in pushes {
-                EpochIndex::push(&mut slot, epoch_id, id, || stored.map(<[u8]>::to_vec));
-                reference.push(epoch_id, id, stored);
-
-                let (reference_epoch, ids) = reference.0.as_ref().unwrap();
-                let index = slot.as_ref().unwrap();
-                let bytes = index.to_bytes().unwrap();
-                assert_eq!(index.epoch_id, *reference_epoch);
-                assert_eq!(bytes, serde_json::to_vec(ids).unwrap());
-                assert_eq!(
-                    commitment(epoch_id, &bytes),
-                    commitment(epoch_id, &serde_json::to_vec(ids).unwrap())
-                );
-                assert_eq!(&EpochIndex::ids(Some(index), epoch_id, || None), ids);
-            }
-        }
-    }
-
-    /// Scaling, without a clock: a block loads a long index once and never copies it.
-    #[test]
-    fn a_block_loads_a_long_index_once_and_never_copies_it() {
-        let committed: Vec<String> = (0..20_000).map(|i| format!("task-{i}")).collect();
-        let bytes = serde_json::to_vec(&committed).unwrap();
-        let loads = std::cell::Cell::new(0);
-        let push = |slot: &mut Option<EpochIndex>, id: &str| {
-            EpochIndex::push(slot, 1, id, || {
-                loads.set(loads.get() + 1);
-                Some(bytes.clone())
-            });
-        };
-        let mut slot = None;
-        push(&mut slot, "first");
-        let shared = Arc::clone(&slot.as_ref().unwrap().committed);
-        for i in 0..250 {
-            // A system call works on a trial copy that replaces the state if it applies.
-            let mut trial = slot.clone();
-            push(&mut trial, &format!("new-{i}"));
-            slot = trial;
-        }
-        let index = slot.unwrap();
-        assert_eq!(loads.get(), 1, "stored index loads per block");
-        assert!(Arc::ptr_eq(&shared, &index.committed), "list was copied");
-        assert_eq!(index.added.len(), 251);
-        assert_eq!(index.iter().count(), 20_251);
-    }
 }
 
 #[cfg(test)]

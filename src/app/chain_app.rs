@@ -258,6 +258,21 @@ impl MirasetApp {
         key
     }
 
+    /// One entry of an epoch's job index: the job id at sequence `seq`. The index lives under
+    /// `epoch_jobs_key` as a counter, so adding an id costs one small write at any epoch size.
+    pub fn epoch_job_entry_key(epoch_id: u64, seq: u64) -> Vec<u8> {
+        let mut key = Self::epoch_jobs_key(epoch_id);
+        key.extend_from_slice(&seq.to_be_bytes());
+        key
+    }
+
+    /// One entry of an epoch's escrow index (see [`Self::epoch_job_entry_key`]).
+    pub fn epoch_escrow_entry_key(epoch_id: u64, seq: u64) -> Vec<u8> {
+        let mut key = Self::epoch_escrows_key(epoch_id);
+        key.extend_from_slice(&seq.to_be_bytes());
+        key
+    }
+
     pub fn read_allowance<K: KVStore>(
         tree: &hotstuff_rs::block_tree::accessors::app::AppBlockTreeView<'_, K>,
         client: &str,
@@ -442,6 +457,8 @@ impl MirasetApp {
         for receipt in &payload.compute_receipts {
             execution.apply_receipt(tree, receipt)?;
         }
+        // A closing epoch advances in every block, including an empty one.
+        execution.advance_epoch_close(tree)?;
         phases.execute = start.elapsed();
         let start = std::time::Instant::now();
         let result = execution.finish();
@@ -570,8 +587,12 @@ impl<K: KVStore> App<K> for MirasetApp {
             });
 
         // `finish` is the same code validators run after applying the payload, so the state
-        // root and updates match what `validate_block` will compute.
-        let (payload, app_state_updates) = match execution.finish() {
+        // root and updates match what `validate_block` will compute. A closing epoch advances
+        // here too, exactly as in validator execution.
+        let (payload, app_state_updates) = match execution
+            .advance_epoch_close(tree)
+            .and_then(|()| execution.finish())
+        {
             Some((updates, state_root)) => (
                 BlockPayload::new(selected_txs, selected_receipts)
                     .with_timestamp_ms(timestamp_ms)

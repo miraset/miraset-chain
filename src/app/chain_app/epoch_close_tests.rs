@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::core::types::{
-    ChallengeAction, ChallengeReason, ComputeReceipt, EpochInfo, EscrowCancel, EscrowReserve,
-    EscrowStatus, JobEscrow, MIN_WORKER_BOND, PendingJob, WorkerInfo,
+    ChallengeAction, ChallengeReason, ComputeReceipt, EpochInfo, EpochStatus, EscrowCancel,
+    EscrowReserve, EscrowStatus, JobEscrow, MIN_WORKER_BOND, PendingJob, WorkerInfo,
 };
 use crate::crypto::PqSigningKey;
 use crate::node::init_genesis_with_params;
@@ -100,11 +100,26 @@ fn job(index: usize) -> (String, Option<PendingJob>, JobEscrow) {
 
 /// Committed state of an epoch with `jobs` jobs, ready to close.
 fn seed<K: KVStore>(store: K, jobs: usize) -> BlockTreeSingleton<K> {
+    seed_with_close_budget(
+        store,
+        jobs,
+        ProtocolParams::default().close_records_per_block,
+    )
+}
+
+/// `seed`, with the per-block close budget set explicitly: a small budget exercises the
+/// multi-block close.
+fn seed_with_close_budget<K: KVStore>(
+    store: K,
+    jobs: usize,
+    close_budget: u64,
+) -> BlockTreeSingleton<K> {
     let governance = key(1);
     let params = ProtocolParams {
         governance: vec![governance.public_key().to_hex()],
         price_per_token: 2,
         epoch_reward_budget: 1_000_000,
+        close_records_per_block: close_budget,
         // Longer than the epoch, so each receipt has its own challenge window.
         submit_window_seconds: 100_000,
         challenge_window_seconds: 100_000,
@@ -135,11 +150,31 @@ fn seed<K: KVStore>(store: K, jobs: usize) -> BlockTreeSingleton<K> {
         }
         escrow_ids.push(id);
     }
-    let json = |ids: &Vec<String>| serde_json::to_vec(ids).unwrap();
-    put(MirasetApp::epoch_jobs_key(0), json(&job_ids));
-    put(MirasetApp::epoch_escrows_key(0), json(&escrow_ids));
+    for (seq, id) in job_ids.iter().enumerate() {
+        put(
+            MirasetApp::epoch_job_entry_key(0, seq as u64),
+            id.as_bytes().to_vec(),
+        );
+    }
+    put(
+        MirasetApp::epoch_jobs_key(0),
+        (job_ids.len() as u64).to_be_bytes().to_vec(),
+    );
+    for (seq, id) in escrow_ids.iter().enumerate() {
+        put(
+            MirasetApp::epoch_escrow_entry_key(0, seq as u64),
+            id.as_bytes().to_vec(),
+        );
+    }
+    put(
+        MirasetApp::epoch_escrows_key(0),
+        (escrow_ids.len() as u64).to_be_bytes().to_vec(),
+    );
     let worker_ids: Vec<String> = (0..WORKERS).map(|i| worker(i).worker_id).collect();
-    put(b"workers:all_ids".to_vec(), json(&worker_ids));
+    put(
+        b"workers:all_ids".to_vec(),
+        serde_json::to_vec(&worker_ids).unwrap(),
+    );
     for index in 0..WORKERS {
         let worker = worker(index);
         put(
@@ -222,6 +257,13 @@ fn state_digest<K: KVStore>(
         MirasetApp::epoch_jobs_key(0),
         MirasetApp::epoch_escrows_key(0),
     ]);
+    let receipt_jobs = (0..jobs).filter(|index| index % 11 != 3).count();
+    for seq in 0..receipt_jobs {
+        keys.insert(MirasetApp::epoch_job_entry_key(0, seq as u64));
+    }
+    for seq in 0..jobs {
+        keys.insert(MirasetApp::epoch_escrow_entry_key(0, seq as u64));
+    }
     let mut batch = BlockTreeWriteBatch::new_unsafe();
     batch.apply_app_state_updates(updates);
     tree.write(batch);
@@ -244,11 +286,11 @@ fn closing_an_epoch_writes_exactly_the_recorded_state() {
     let (root, state) = execute(vec![close_tx()]);
     assert_eq!(
         root,
-        "18c18cb36aa2406a7753eeef4cda4d2c51f380b86faa570911e8f7fa069bc72b"
+        "7a4612bb7c56d193fb07d7721129623f8467985edbe4702a1c44981497ad31b7"
     );
     assert_eq!(
         state,
-        "467fd85c27b7028363322f1216a1b0dc249e4d06529d102bab4ca45c86d1743c"
+        "bb1f988f796f4017af969f84362373164d695d9f37f34f2eae0307d780b402ac"
     );
 }
 
@@ -283,11 +325,11 @@ fn closing_an_epoch_between_other_job_calls_writes_exactly_the_recorded_state() 
     ]);
     assert_eq!(
         root,
-        "40e3c73688e6e9faa21078a80b43295c1f458fe84d276e42fc301376cc3a8181"
+        "301c149bc5c21b9bf47d2b59ed93b19b6b6e78a5c62b87771d7e451a9689321d"
     );
     assert_eq!(
         state,
-        "d41c62886b0e7000b96ccc240b67705df6e20f41db4aaa9051966e143b08e875"
+        "6a2b913f9cd735c079890773571f0735525f489f7e40f1e3d807139588c73e68"
     );
 }
 
@@ -305,4 +347,53 @@ fn a_system_call_after_the_close_does_not_copy_the_closed_records() {
     // A closed escrow is still found: its id cannot be locked again.
     assert!(!execution.try_transaction(&view, &escrow_tx(1, &job(0).0)));
     assert!(std::sync::Arc::ptr_eq(&closed, &execution.closed_records()));
+}
+
+/// Execute one block on `tree`, commit its updates and return the current epoch afterwards.
+fn execute_block<K: KVStore>(
+    tree: &mut BlockTreeSingleton<K>,
+    transactions: Vec<Transaction>,
+    timestamp_ms: u64,
+) -> EpochInfo {
+    let payload = BlockPayload::new(transactions, Vec::<ComputeReceipt>::new())
+        .with_timestamp_ms(timestamp_ms);
+    let (updates, _root) = {
+        let view = tree.app_view(None).unwrap();
+        MirasetApp::compute_state_updates_with_commitment(&view, &payload, TEST_NETWORK).unwrap()
+    };
+    let mut batch = BlockTreeWriteBatch::new_unsafe();
+    batch.apply_app_state_updates(&updates);
+    tree.write(batch);
+    let view = tree.app_view(None).unwrap();
+    MirasetApp::read_current_epoch(&view)
+}
+
+/// A close larger than one block's budget settles in index order across blocks, advances in
+/// empty blocks, and opens the next epoch only when the last record is settled.
+#[test]
+fn a_large_close_settles_in_batches_and_opens_the_next_epoch_at_the_end() {
+    const N: u64 = 50;
+    let mut tree = seed_with_close_budget(MemKVStore::new(), JOBS, N);
+    // The job index holds the jobs with a receipt, the escrow index every job.
+    let receipt_jobs = (0..JOBS).filter(|index| index % 11 != 3).count() as u64;
+    let total = receipt_jobs + JOBS as u64;
+    let mut time = CLOSE_MS;
+
+    let mut epoch = execute_block(&mut tree, vec![close_tx()], time);
+    assert_eq!(epoch.epoch_id, 0);
+    assert_eq!(epoch.status, EpochStatus::Closing);
+    assert_eq!(epoch.close_cursor, N);
+
+    let mut blocks = 1;
+    while epoch.status == EpochStatus::Closing {
+        time += 1_000;
+        epoch = execute_block(&mut tree, Vec::new(), time);
+        blocks += 1;
+        assert!(blocks <= 100, "the close never finishes");
+    }
+    assert_eq!(epoch.epoch_id, 1);
+    assert_eq!(epoch.status, EpochStatus::Active);
+    assert_eq!(epoch.total_receipts, 0);
+    // Every block but the last settled exactly N records; the last settled the remainder.
+    assert_eq!(blocks, total.div_ceil(N) as usize);
 }
