@@ -16,5 +16,5 @@ pub mod proto {
     tonic::include_proto!("miraset.signer.v1");
 }
 
-pub use client::{RemoteSigner, RemoteSignerExpectation};
+pub use client::{RemoteSigner, RemoteSignerExpectation, SIGN_ATTEMPTS, SIGN_TIMEOUT};
 pub use server::{SignerService, bind_socket, serve};

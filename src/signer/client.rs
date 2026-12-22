@@ -5,15 +5,20 @@
 //!   node expects (chain id, and optionally a pinned validator key).
 //! - Every returned signature is verified against that public key over the exact signing bytes;
 //!   a wrong-key or corrupted signature is a failure, never forwarded.
-//! - Each request has a deadline. Unreachable or slow signers are failures, which halt the node
-//!   (fail closed).
+//! - Each request has a deadline. A request that misses it is sent again, unchanged, on a new
+//!   connection, up to [`SIGN_ATTEMPTS`] times. A signer that is unreachable, reports a fault or
+//!   never answers is a failure, which halts the node (fail closed).
+//!
+//! Asking again cannot produce a double signature. The signer may have handled the first request
+//! after all, so its guard already holds the vote; the guard allows that same vote again and
+//! refuses any other for the view (`Authorization::IdenticalResend`).
 //!
 //! `sign` blocks on an internal runtime, so it must be called from a plain thread (as the
 //! `hotstuff_rs` threads are), not from inside an async runtime. `connect` likewise.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::crypto::{PqPublicKey, PqSignature};
 use hotstuff_rs::types::crypto_primitives::verify_validator_signature;
@@ -30,6 +35,9 @@ use super::proto::validator_signer_client::ValidatorSignerClient;
 
 /// Deadline for one signing round trip (local socket; views are ~1s).
 pub const SIGN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often one request is sent before the signer counts as failed. Together 10 s: the views
+/// meanwhile are lost, but a disk that stalls for a few seconds does not take the validator down.
+pub const SIGN_ATTEMPTS: u32 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the node expects of the signer it connects to.
@@ -70,23 +78,13 @@ impl RemoteSigner {
             .enable_all()
             .build()
             .map_err(|e| format!("cannot start signer client runtime: {e}"))?;
-        let path = socket.to_path_buf();
-        let mut client = runtime.block_on(async {
-            let channel = Endpoint::from_static("http://signer.local")
-                .connect_timeout(CONNECT_TIMEOUT)
-                .timeout(SIGN_TIMEOUT)
-                .connect_with_connector(tower::service_fn(move |_: Uri| {
-                    let path = path.clone();
-                    async move {
-                        Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(path).await?))
-                    }
-                }))
-                .await
-                .map_err(|e| format!("cannot connect to signer at {}: {e}", socket.display()))?;
-            Ok::<_, String>(ValidatorSignerClient::new(channel))
-        })?;
+        let mut client = runtime.block_on(open_channel(socket))?;
         let identity = runtime
-            .block_on(client.get_public_key(proto::GetPublicKeyRequest {}))
+            .block_on(async {
+                let request = client.get_public_key(proto::GetPublicKeyRequest {});
+                tokio::time::timeout(SIGN_TIMEOUT, request).await
+            })
+            .map_err(|_elapsed| "signer identity request timed out".to_string())?
             .map_err(|status| format!("signer identity request failed: {}", status.message()))?
             .into_inner();
         let public_key = check_identity(&identity, expect)?;
@@ -109,17 +107,68 @@ impl RemoteSigner {
         let runtime = runtime
             .as_ref()
             .ok_or_else(|| SignError::Failed("signer client runtime is shut down".into()))?;
-        runtime
-            .block_on(client.sign(to_wire(request)))
-            .map(tonic::Response::into_inner)
-            .map_err(|status| {
-                SignError::Failed(format!(
-                    "remote signer at {}: {} ({:?})",
-                    self.socket.display(),
-                    status.message(),
-                    status.code()
-                ))
-            })
+        for attempt in 1..=SIGN_ATTEMPTS {
+            let started = Instant::now();
+            let answer = runtime.block_on(async {
+                tokio::time::timeout(SIGN_TIMEOUT, client.sign(to_wire(request))).await
+            });
+            match answer {
+                Ok(Ok(response)) => return Ok(response.into_inner()),
+                Ok(Err(status)) => {
+                    return Err(SignError::Failed(format!(
+                        "remote signer at {}: {} ({:?})",
+                        self.socket.display(),
+                        status.message(),
+                        status.code()
+                    )));
+                }
+                Err(_elapsed) => {}
+            }
+            tracing::warn!(
+                target: crate::observability::logging::SAFETY_LOG_TARGET,
+                attempt,
+                attempts = SIGN_ATTEMPTS,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                request = describe(request),
+                "remote signer did not answer in time; asking again"
+            );
+            if attempt < SIGN_ATTEMPTS {
+                // The old connection may be what is stuck. The answer is checked against the key
+                // pinned at startup, so a new connection needs no new identity check.
+                *client = runtime
+                    .block_on(open_channel(&self.socket))
+                    .map_err(SignError::Failed)?;
+            }
+        }
+        Err(SignError::Failed(format!(
+            "remote signer at {}: no answer to {SIGN_ATTEMPTS} requests of {SIGN_TIMEOUT:?} each",
+            self.socket.display()
+        )))
+    }
+}
+
+/// The channel has no deadline of its own: tonic's `timeout` ends with the response headers, so an
+/// answer that stalls after them would block for ever. Each call is timed as a whole instead.
+async fn open_channel(socket: &Path) -> Result<ValidatorSignerClient<Channel>, String> {
+    let path = socket.to_path_buf();
+    let channel = Endpoint::from_static("http://signer.local")
+        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let path = path.clone();
+            async move { Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(path).await?)) }
+        }))
+        .await
+        .map_err(|e| format!("cannot connect to signer at {}: {e}", socket.display()))?;
+    Ok(ValidatorSignerClient::new(channel))
+}
+
+/// For the log: which message is waiting for its signature.
+fn describe(request: &SignRequest) -> String {
+    match request {
+        SignRequest::PhaseVote { view, .. } => format!("phase vote, view {}", view.int()),
+        SignRequest::TimeoutVote { view, .. } => format!("timeout vote, view {}", view.int()),
+        SignRequest::AdvertiseBlock { .. } => "block advertisement".into(),
+        SignRequest::TransportIdentity { .. } => "transport identity".into(),
     }
 }
 

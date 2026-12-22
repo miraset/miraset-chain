@@ -13,10 +13,13 @@ use miraset_chain::mempool::Mempool;
 use miraset_chain::network::{ChannelNetwork, ChannelNetworkHub};
 use miraset_chain::node::{MirasetNode, NodeConfig, init_genesis};
 use miraset_chain::signer::{
-    RemoteSigner, RemoteSignerExpectation, SignerService, bind_socket, serve,
+    RemoteSigner, RemoteSignerExpectation, SIGN_ATTEMPTS, SIGN_TIMEOUT, SignerService, bind_socket,
+    serve,
 };
 use miraset_chain::storage::MemKVStore;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -260,6 +263,78 @@ fn test_connect_rejects_wrong_pin_and_missing_socket() {
     };
     assert!(RemoteSigner::connect(&server.socket, &wrong_chain).is_err());
     assert!(RemoteSigner::connect(Path::new("/nonexistent/signer.sock"), &expect()).is_err());
+}
+
+/// A socket in front of the signer that never forwards what the signer answers on its first
+/// `stalled` connections once the client has asked for a signature. The signer still receives the
+/// request, so its guard records the vote: what a lost answer or a stalled disk looks like.
+fn stalling_proxy(server: &Server, stalled: usize) -> PathBuf {
+    /// The identity request fits below this; the signature answer does not.
+    const IDENTITY_ANSWER_BYTES: usize = 2_600;
+    let path = server.socket.with_file_name("proxy.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let upstream = server.socket.clone();
+    thread::spawn(move || {
+        for (index, client) in listener.incoming().flatten().enumerate() {
+            let signer = UnixStream::connect(&upstream).unwrap();
+            let (mut from_client, mut to_signer) =
+                (client.try_clone().unwrap(), signer.try_clone().unwrap());
+            thread::spawn(move || std::io::copy(&mut from_client, &mut to_signer));
+            let (mut from_signer, mut to_client) = (signer, client);
+            thread::spawn(move || {
+                let (mut buffer, mut forwarded) = ([0u8; 512], 0);
+                while let Ok(read @ 1..) = from_signer.read(&mut buffer) {
+                    forwarded += read;
+                    if index < stalled && forwarded > IDENTITY_ANSWER_BYTES {
+                        continue;
+                    }
+                    if to_client.write_all(&buffer[..read]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    path
+}
+
+/// One missed deadline must not stop the validator for good: the request is sent again, on a new
+/// connection, and the guard answers the same vote again and no other vote for that view.
+#[test]
+fn test_a_lost_answer_is_asked_for_again_and_signs_only_the_same_vote() {
+    let server = Server::start();
+    let proxy = stalling_proxy(&server, 1);
+    let remote = RemoteSigner::connect(&proxy, &expect()).expect("connect");
+    let request = vote(CHAIN, 5, 0xaa);
+
+    let signature = remote.sign(&request).expect("signed on the second attempt");
+
+    assert!(verify_validator_signature(
+        &remote.public_key(),
+        &request.signing_bytes(),
+        &signature
+    ));
+    assert!(matches!(
+        remote.sign(&vote(CHAIN, 5, 0xbb)),
+        Err(SignError::Refused(_))
+    ));
+}
+
+/// A signer that never answers is still a fault, after a bounded time.
+#[test]
+fn test_a_signer_that_never_answers_fails_after_bounded_attempts() {
+    let server = Server::start();
+    let proxy = stalling_proxy(&server, usize::MAX);
+    let remote = RemoteSigner::connect(&proxy, &expect()).expect("connect");
+    let started = Instant::now();
+
+    let result = remote.sign(&vote(CHAIN, 5, 0xaa)).map(|_| "signed");
+
+    assert!(
+        matches!(&result, Err(SignError::Failed(reason)) if reason.contains("no answer")),
+        "{result:?}"
+    );
+    assert!(started.elapsed() < SIGN_TIMEOUT * (SIGN_ATTEMPTS + 1));
 }
 
 /// `start` connects on a blocking thread but may drop the client on its async runtime when a
