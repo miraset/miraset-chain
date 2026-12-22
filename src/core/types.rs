@@ -1194,9 +1194,12 @@ pub const DEFAULT_CONSENSUS_EPOCH_LENGTH: u32 = 1;
 /// the pre-8.5.2 default.
 pub const MAX_CONSENSUS_EPOCH_LENGTH: u32 = 10;
 
-/// Largest per-epoch reward budget a genesis may set (10^15 base units = 1 billion MIR, the
-/// total supply).
-pub const MAX_EPOCH_REWARD_BUDGET: u64 = 1_000_000_000_000_000;
+/// Most rewards the protocol ever mints (owner decision 2026-12-22): 600 million MIR over all
+/// epochs, in base units. A consensus constant, not a genesis parameter.
+pub const MAX_EMISSION: u64 = 600_000_000 * MIR;
+
+/// Largest per-epoch reward budget a genesis may set.
+pub const MAX_EPOCH_REWARD_BUDGET: u64 = MAX_EMISSION;
 
 /// Protocol parameters fixed at genesis (TODO 8.5.1; owner decision 2026-11-12). Stored in
 /// genesis state, so the genesis commitment covers them; changing them needs a new genesis.
@@ -2195,6 +2198,10 @@ pub struct EpochInfo {
     /// inconsistent. Always zero unless the state is damaged.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub unsettled_records: u64,
+    /// Rewards minted by all epochs up to and including this one, once it is finalized; at most
+    /// [`MAX_EMISSION`].
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub emission_total: u64,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -2217,6 +2224,7 @@ impl EpochInfo {
             rewarded_tokens: 0,
             rewards_paid: 0,
             unsettled_records: 0,
+            emission_total: 0,
         }
     }
 

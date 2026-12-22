@@ -44,6 +44,7 @@ pub(super) struct Sim {
     /// Every key any block wrote.
     written: BTreeSet<Vec<u8>>,
     genesis_supply: u64,
+    earlier_emission: u64,
     fees: u64,
     burned: u64,
 }
@@ -101,6 +102,7 @@ impl Sim {
             jobs: BTreeSet::new(),
             written: BTreeSet::new(),
             genesis_supply,
+            earlier_emission: 0,
             fees: 0,
             burned: 0,
         };
@@ -355,7 +357,19 @@ impl Sim {
             .sum()
     }
 
+    /// The chain's own count of minted rewards.
+    pub(super) fn emission(&self) -> u64 {
+        MirasetApp::stored_u64(self.raw(&MirasetApp::emission_key()))
+    }
+
+    /// Pretend that earlier epochs minted `amount`.
+    pub(super) fn set_emission(&mut self, amount: u64) {
+        self.earlier_emission = amount - self.minted();
+        self.overwrite(&MirasetApp::emission_key(), Some(&amount.to_be_bytes()));
+    }
+
     fn assert_value_is_conserved(&self) {
+        assert_eq!(self.emission(), self.earlier_emission + self.minted());
         let balances: u64 = self.accounts.iter().map(|a| self.balance(a)).sum();
         let bonds: u64 = self
             .workers

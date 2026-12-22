@@ -251,8 +251,8 @@ impl MirasetApp {
         [index_key, &seq.to_be_bytes()[..]].concat()
     }
 
-    /// The number of entries an index holds, from the value of its key.
-    pub(crate) fn index_len(raw: Option<Vec<u8>>) -> u64 {
+    /// A stored counter (8 bytes, big-endian); zero when absent.
+    pub(crate) fn stored_u64(raw: Option<Vec<u8>>) -> u64 {
         raw.and_then(|bytes| bytes.try_into().ok())
             .map_or(0, u64::from_be_bytes)
     }
@@ -297,6 +297,11 @@ impl MirasetApp {
 
     pub fn current_epoch_key() -> Vec<u8> {
         b"epoch:current".to_vec()
+    }
+
+    /// Rewards minted since genesis (8 bytes, big-endian; absent for none).
+    pub fn emission_key() -> Vec<u8> {
+        b"emission:minted".to_vec()
     }
 
     /// Id of the epoch whose records are being settled (8 bytes, big-endian); absent otherwise.

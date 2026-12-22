@@ -3,7 +3,7 @@
 mod sim;
 
 use super::*;
-use crate::core::types::{EpochStatus, MIN_WORKER_BOND};
+use crate::core::types::{EpochStatus, MAX_EMISSION, MIN_WORKER_BOND};
 use sim::{BUDGET, COST, EPOCH_SECONDS, PREPAY, Sim, TOKENS};
 
 /// 60% of the budget: what the compute pool pays when any token is eligible.
@@ -287,8 +287,8 @@ fn a_settlement_takes_as_many_blocks_as_its_records_need() {
     }
 }
 
-/// Of a settled epoch the state keeps the task statuses and the workers' rewards, and nothing else:
-/// no job, escrow or index entry (L1).
+/// Of a settled epoch the state keeps the task statuses and the workers' rewards, but no job, escrow
+/// or index entry (L1).
 #[test]
 fn a_settlement_leaves_no_task_records_behind() {
     for limit in [1, 10_000] {
@@ -312,6 +312,7 @@ fn a_settlement_leaves_no_task_records_behind() {
             .collect();
         let workers = MirasetApp::epoch_workers_key(0);
         let mut expected = vec![
+            MirasetApp::emission_key(),
             MirasetApp::epoch_key(1),
             MirasetApp::index_entry_key(&workers, 0),
             workers,
@@ -410,4 +411,60 @@ fn rewards_match_the_reference_distribution() {
         assert!(paid.abs_diff(reference) <= 1, "{paid} vs {reference}");
     }
     assert_eq!(sim.minted(), COMPUTE_POOL);
+}
+
+/// One task of `worker-0` in the current epoch, then close and settle the epoch.
+fn run_epoch_with_one_task(sim: &mut Sim) {
+    let epoch_id = sim.current().epoch_id;
+    let job = format!("task-of-{epoch_id}");
+    let escrow = sim.escrow(&job, 0);
+    let receipt = sim.receipt(&job, 0, sim.now);
+    sim.block(vec![escrow], vec![receipt]);
+    sim.wait_until_closable();
+    let close = sim.close(epoch_id);
+    sim.block(vec![close], vec![]);
+    sim.settle(epoch_id);
+}
+
+/// The budget, with what earlier epochs left unpaid, never exceeds what may still be minted.
+#[test]
+fn the_budget_and_its_carry_over_shrink_to_what_is_left_of_the_emission() {
+    for limit in [1, 10_000] {
+        let mut sim = Sim::new(limit);
+        let left = 2 * BUDGET;
+        sim.set_emission(MAX_EMISSION - left);
+        run_epoch_with_one_task(&mut sim);
+        // 600 minted, 1 400 left: the full 1 000 + 400 still fits exactly.
+        assert_eq!(sim.current().reward_budget, left - COMPUTE_POOL);
+        run_epoch_with_one_task(&mut sim);
+        // 840 more: 560 left, less than one fresh budget plus the 560 carried over.
+        let left = left - COMPUTE_POOL - 840;
+        assert_eq!(sim.emission(), MAX_EMISSION - left);
+        assert_eq!(sim.current().reward_budget, left);
+        assert_eq!(sim.epoch(1).emission_total, MAX_EMISSION - left);
+        for _ in 0..12 {
+            run_epoch_with_one_task(&mut sim);
+            assert!(sim.current().reward_budget <= MAX_EMISSION - sim.emission());
+        }
+        assert!(MAX_EMISSION - sim.emission() <= 1);
+    }
+}
+
+/// The cap holds where rewards are paid, whatever budget the epoch has.
+#[test]
+fn no_reward_is_minted_past_the_emission_cap() {
+    let mut sim = Sim::new(10_000);
+    sim.set_emission(MAX_EMISSION - 100);
+    assert_eq!(sim.current().reward_budget, BUDGET);
+    run_epoch_with_one_task(&mut sim);
+    assert_eq!((sim.emission(), sim.minted()), (MAX_EMISSION, 100));
+    // Work is still paid for by its clients when nothing is left to mint.
+    let owner = sim.owners[0].address();
+    let before = sim.balance(&owner);
+    run_epoch_with_one_task(&mut sim);
+    assert_eq!(sim.balance(&owner), before + COST);
+    assert_eq!(
+        (sim.emission(), sim.current().reward_budget),
+        (MAX_EMISSION, 0)
+    );
 }

@@ -14,13 +14,17 @@ use super::MirasetApp;
 use super::execution::{BlockExecution, Tree};
 use crate::core::types::{
     EpochInfo, EpochRewardConfig, EpochRewardDistribution, EpochStatus, EscrowStatus, JobEscrow,
-    PendingJob, Transaction,
+    MAX_EMISSION, PendingJob, Transaction,
 };
 use hotstuff_rs::block_tree::pluggables::KVStore;
 
 impl BlockExecution {
     /// `system:epoch_manager`: close the current epoch and open the next one.
-    pub(super) fn apply_epoch_close(&mut self, tx: &Transaction) -> Option<()> {
+    pub(super) fn apply_epoch_close<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        tx: &Transaction,
+    ) -> Option<()> {
         // Only a genesis governance key may close an epoch: closing mints the epoch's reward
         // budget (TODO 8.5.1; before this anyone could mint by repeating rollovers).
         if !self.params.is_governance(&tx.sender) || tx.amount != 0 {
@@ -43,7 +47,7 @@ impl BlockExecution {
         let next = EpochInfo::new(
             self.current_epoch.epoch_id.checked_add(1)?,
             now_secs,
-            self.params.epoch_reward_budget,
+            self.params.epoch_reward_budget.min(self.unminted(tree)),
         );
         let mut closing = std::mem::replace(&mut self.current_epoch, next);
         closing.status = EpochStatus::Closing;
@@ -69,15 +73,15 @@ impl BlockExecution {
             return Some(());
         };
         let index = EpochIndexes::of(epoch.epoch_id);
-        let tasks = self.index_len(tree, &index.tasks);
-        let unbonds = self.index_len(tree, &index.unbonds);
+        let tasks = self.stored_u64(tree, &index.tasks);
+        let unbonds = self.stored_u64(tree, &index.unbonds);
         for _ in 0..self.params.close_records_per_block {
             let cursor = epoch.close_cursor;
             let settled = if let Some(seq) = position_in(cursor, 0, tasks) {
                 self.settle_task(tree, &index, seq, &mut epoch)
             } else {
                 // The settled tasks above filled this index; it is complete now.
-                let workers = self.index_len(tree, &index.workers);
+                let workers = self.stored_u64(tree, &index.workers);
                 if let Some(seq) = position_in(cursor, tasks, workers) {
                     self.reward_worker(tree, &index, seq, &mut epoch)
                 } else if let Some(seq) =
@@ -93,18 +97,30 @@ impl BlockExecution {
             }
             epoch.close_cursor = cursor.saturating_add(1);
         }
-        let workers = self.index_len(tree, &index.workers);
+        let workers = self.stored_u64(tree, &index.workers);
         let records = tasks.saturating_add(workers).saturating_add(unbonds);
         if epoch.close_cursor >= records {
-            self.finalize_epoch(&index, &mut epoch)?;
+            self.finalize_epoch(tree, &index, &mut epoch)?;
         }
         self.closing_epoch = Some(epoch);
         self.closing_modified = true;
         Some(())
     }
 
-    /// Record what the epoch paid and pass its unpaid budget to the current epoch.
-    fn finalize_epoch(&mut self, index: &EpochIndexes, epoch: &mut EpochInfo) -> Option<()> {
+    /// What [`MAX_EMISSION`] still allows to be minted.
+    fn unminted<K: KVStore>(&self, tree: &Tree<'_, '_, K>) -> u64 {
+        let minted = self.stored_u64(tree, &MirasetApp::emission_key());
+        MAX_EMISSION.saturating_sub(minted)
+    }
+
+    /// Record what the epoch paid and pass its unpaid budget to the current epoch, as far as the
+    /// emission cap allows.
+    fn finalize_epoch<K: KVStore>(
+        &mut self,
+        tree: &Tree<'_, '_, K>,
+        index: &EpochIndexes,
+        epoch: &mut EpochInfo,
+    ) -> Option<()> {
         let (compute_pool, capacity_pool) = reward_pools(epoch)?;
         // Nothing pays the capacity pool, so all of it is in here: it is paused (owner decision
         // 2026-12-22, vault ADR-0025), since self-reported uptime and VRAM must not earn rewards
@@ -114,8 +130,10 @@ impl BlockExecution {
         self.current_epoch.reward_budget = self
             .current_epoch
             .reward_budget
-            .checked_add(undistributed)?;
+            .checked_add(undistributed)?
+            .min(self.unminted(tree));
         self.epoch_modified = true;
+        epoch.emission_total = self.stored_u64(tree, &MirasetApp::emission_key());
         epoch.status = EpochStatus::Finalized;
         epoch.distribution = Some(EpochRewardDistribution {
             total_reward: epoch.reward_budget,
@@ -214,7 +232,8 @@ impl BlockExecution {
     }
 
     /// Pay a worker its share of the compute pool, by eligible tokens. Shares are differences of
-    /// a running total, so together they are exactly the pool, whatever the rounding.
+    /// a running total, so together they are exactly the pool, whatever the rounding. This is the
+    /// only place that mints, so the emission cap is enforced here; budgets already respect it.
     fn reward_worker<K: KVStore>(
         &mut self,
         tree: &Tree<'_, '_, K>,
@@ -234,9 +253,14 @@ impl BlockExecution {
                 epoch.rewarded_tokens,
                 epoch.eligible_tokens,
             )?)?;
+            let reward = reward.min(self.unminted(tree));
             let rewards_paid = epoch.rewards_paid.checked_add(reward)?;
             worker.rewards_accumulated = worker.rewards_accumulated.checked_add(reward)?;
             self.credit_all(tree, &[(&worker.owner_address, reward)])?;
+            if reward > 0 {
+                let minted = self.stored_u64(tree, &MirasetApp::emission_key()) + reward;
+                self.put(MirasetApp::emission_key(), minted.to_be_bytes().to_vec());
+            }
             epoch.rewarded_tokens = rewarded;
             epoch.rewards_paid = rewards_paid;
             self.put(

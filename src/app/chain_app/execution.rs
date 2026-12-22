@@ -343,7 +343,7 @@ impl BlockExecution {
                 let action: WorkerBondAction = serde_json::from_slice(&tx.payload).ok()?;
                 self.apply_worker_action(tree, tx, action)
             }
-            "system:epoch_manager" => self.apply_epoch_close(tx),
+            "system:epoch_manager" => self.apply_epoch_close(tree, tx),
             _ if is_rotation(tx) => self.apply_rotation(tree, tx),
             _ => None,
         }
@@ -780,9 +780,9 @@ impl BlockExecution {
         }
     }
 
-    /// The number of entries in the index under `index_key`, seeing this block's own writes.
-    pub(super) fn index_len<K: KVStore>(&self, tree: &Tree<'_, '_, K>, index_key: &[u8]) -> u64 {
-        MirasetApp::index_len(self.value(tree, index_key))
+    /// The counter under `key`, such as the length of an index, seeing this block's own writes.
+    pub(super) fn stored_u64<K: KVStore>(&self, tree: &Tree<'_, '_, K>, key: &[u8]) -> u64 {
+        MirasetApp::stored_u64(self.value(tree, key))
     }
 
     /// Entry `seq` of the index under `index_key`, seeing this block's own writes.
@@ -802,7 +802,7 @@ impl BlockExecution {
         index_key: &[u8],
         entry: Vec<u8>,
     ) -> Option<()> {
-        let seq = self.index_len(tree, index_key);
+        let seq = self.stored_u64(tree, index_key);
         let len = seq.checked_add(1)?;
         self.put(MirasetApp::index_entry_key(index_key, seq), entry);
         self.put(index_key.to_vec(), len.to_be_bytes().to_vec());

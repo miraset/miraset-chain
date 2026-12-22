@@ -626,7 +626,7 @@ impl<K: KVStore, N: Network + 'static> MirasetNode<K, N> {
         let mut epoch = EpochInfo::from_bytes(&raw).ok()?;
         if let Some(distribution) = &mut epoch.distribution {
             let index_key = MirasetApp::epoch_workers_key(epoch_id);
-            let workers = MirasetApp::index_len(snapshot.committed_app_state(&index_key));
+            let workers = MirasetApp::stored_u64(snapshot.committed_app_state(&index_key));
             distribution.worker_rewards = (0..workers)
                 .map(|seq| MirasetApp::index_entry_key(&index_key, seq))
                 .filter_map(|key| snapshot.committed_app_state(&key))
