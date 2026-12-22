@@ -64,7 +64,7 @@ struct StartArgs {
     #[arg(long)]
     genesis: PathBuf,
 
-    /// Hex-encoded Ed25519 validator secret key file (mode 0600). Exactly one of --key-file or
+    /// Hex-encoded validator secret seed file (mode 0600). Exactly one of --key-file or
     /// --remote-signer is required
     #[arg(long, conflicts_with = "remote_signer")]
     key_file: Option<PathBuf>,
@@ -212,8 +212,8 @@ enum Commands {
     /// Offline database maintenance (the validator must be stopped)
     #[command(subcommand)]
     Db(DbCommand),
-    /// Generate a validator Ed25519 keypair, or with --account an account's hybrid
-    /// Ed25519 + ML-DSA-65 key; the secret seed is written to --out (mode 0600)
+    /// Generate a validator key, or with --account an account key (both hybrid Ed25519 +
+    /// ML-DSA-65); the secret seed is written to --out (mode 0600)
     Keygen {
         #[arg(long)]
         out: PathBuf,
@@ -221,7 +221,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         account: bool,
     },
-    /// Print the hex Ed25519 public key of a validator key file
+    /// Print the hex hybrid public key of a validator key file
     Pubkey {
         #[arg(long)]
         key_file: PathBuf,

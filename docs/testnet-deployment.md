@@ -109,7 +109,7 @@ Or use a local build with the same flags. You should now have:
 
 ```text
 testnet-keys/
-  node0/node0.key ... node4/node4.key    validator keys (Ed25519)
+  node0/node0.key ... node4/node4.key    validator keys (hybrid Ed25519 + ML-DSA-65 seeds)
   faucet/faucet.key                      account keys (hybrid Ed25519 + ML-DSA-65 seeds)
   coordinator/coordinator.key
   governance/governance.key
@@ -135,12 +135,13 @@ from the same file. All hex is lowercase.
 
 | Field | Value |
 |---|---|
-| `validators[].pubkey` | validator Ed25519 public key, 64 hex characters (`miraset-chain pubkey --key-file`) |
+| `validators[].pubkey` | validator hybrid public key, 3 970 hex characters (`miraset-chain pubkey --key-file`) |
 | `accounts[].address` | account address, 64 hex characters: the SHA-256 hash of the account's hybrid public key (`address` field of `miraset-chain address --key-file`), not the key |
 | `protocol.coordinators`, `protocol.governance` | hybrid public keys, 3 970 hex characters each (`pubkey` field of `miraset-chain address --key-file`); never a validator key, nor one whose Ed25519 half is a validator key |
 | `protocol.fee_base`, `protocol.fee_per_byte` | protocol minimum fee: a transaction pays at least `fee_base + fee_per_byte × its encoded size`; validators enforce it. Values come from economics; 0 leaves fees unpriced |
 
-Since 2026-12-05 accounts and authorities use hybrid Ed25519 + ML-DSA-65 keys; see
+Accounts, authorities (since 2026-12-05) and validators (since 2026-12-06) use hybrid
+Ed25519 + ML-DSA-65 keys; see
 [`rpc-v1.md`](rpc-v1.md#accounts-and-signatures). The node checks the file when it starts and
 refuses a malformed one.
 
@@ -160,12 +161,15 @@ Use a secure channel (SCP, Ansible Vault, or a secrets manager). The matrix:
 | `coordinator.key` | coordinator/loadgen station only | 0600 |
 | `governance.key` | governance operator only | 0600 |
 
-Never copy a validator key to a second host. If you need HA for one validator,
-use a remote signer process instead of duplicating the key file. A ready-made
-systemd unit for the signer is at
-[`scripts/testnet/remote-signer.service`](../scripts/testnet/remote-signer.service);
-the validator host then starts with `--remote-signer <socket>` and no
-`--key-file`. See also [`docs/devnet.md`](devnet.md) § Starting and maintaining a
+Never copy a validator key to a second host, not even as a standby: two processes
+with one key can double sign. There is no high-availability mode for a single
+validator; the network tolerates one of five being down.
+
+To keep the key out of the network-facing process, run the signer process **on the
+same host and as the same user**
+([`scripts/testnet/remote-signer.service`](../scripts/testnet/remote-signer.service)):
+the validator starts with `--remote-signer <socket path>` and no `--key-file`. The
+Unix socket does not work across hosts, and the signer refuses other users. See also [`docs/devnet.md`](devnet.md) § Starting and maintaining a
 validator.
 
 ---
@@ -209,11 +213,23 @@ of the other four validators and `RPC_NETS` to the networks that may use RPC:
 
 ```bash
 sudo VALIDATOR_PEERS="node1-ip node2-ip node3-ip node4-ip" \
-  RPC_NETS="10.0.0.0/8 127.0.0.1/32" \
+  RPC_NETS="10.0.0.0/8" \
   scripts/testnet/firewall.sh
 ```
 
-The script is at [`scripts/testnet/firewall.sh`](../scripts/testnet/firewall.sh).
+The script is at [`scripts/testnet/firewall.sh`](../scripts/testnet/firewall.sh). It covers
+IPv4 and IPv6 and can be run again after a change. Ports published by Docker (`-p`) bypass
+it; use `--network host`. The rules do not survive a reboot unless you persist them
+(for example with `netfilter-persistent save`).
+
+4. Create an RPC API key per client that may submit. The command prints the token
+(hand it over securely, never log it) and the line for the key file, which holds
+only the token's hash:
+
+```bash
+miraset-chain rpc-key --name faucet
+sudo install -o root -g miraset -m 640 rpc-keys /etc/miraset/rpc-keys
+```
 
 ### 4.2 Docker path
 
@@ -221,10 +237,13 @@ Run on each host, substituting `nodeN` and the correct public hostname/IP:
 
 ```bash
 sudo docker run -d --name miraset-node0 \
-  --restart unless-stopped \
+  --restart no \
   --ulimit nofile=65536:65536 \
   --sysctl net.ipv4.tcp_slow_start_after_idle=0 \
   --network host \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --health-cmd 'curl -fsS http://127.0.0.1:8545/livez' \
+  -v /etc/miraset/rpc-keys:/etc/miraset/rpc-keys:ro \
   -v /etc/miraset/genesis.json:/devnet/genesis.json:ro \
   -v /var/lib/miraset-key/node0.key:/var/lib/miraset-key/node0.key:ro \
   -v /var/lib/miraset:/var/lib/miraset \
@@ -236,8 +255,16 @@ sudo docker run -d --name miraset-node0 \
     --data-dir=/var/lib/miraset \
     --signing-guard=/var/lib/miraset-guard/signing-guard.redb \
     --p2p-addr=0.0.0.0:9948 \
-    --rpc-addr=127.0.0.1:8545
+    --rpc-addr=127.0.0.1:8545 \
+    --rpc-api-keys=/etc/miraset/rpc-keys \
+    --rpc-read-rate=50
 ```
+
+The container runs as UID 10001: the mounted key, data and guard directories must
+belong to it and `rpc-keys` must be readable by it. `--restart no` keeps a node that
+stopped on a safety halt (exit code 3) down for inspection; Docker cannot exempt one
+exit code. Without `--rpc-api-keys` anyone who reaches the RPC may submit, and without
+`--rpc-read-rate` reads are unlimited; the node warns about both.
 
 Use `--network host` so the P2P port is on the host interface. If host networking
 is not available, publish `-p 0.0.0.0:9948:9948` instead, but verify that other
@@ -255,7 +282,9 @@ sudo -u miraset /usr/local/bin/miraset-chain start \
   --data-dir=/var/lib/miraset \
   --signing-guard=/var/lib/miraset-guard/signing-guard.redb \
   --p2p-addr=0.0.0.0:9948 \
-  --rpc-addr=127.0.0.1:8545
+  --rpc-addr=127.0.0.1:8545 \
+  --rpc-api-keys=/etc/miraset/rpc-keys \
+  --rpc-read-rate=50
 ```
 
 Run it under `systemd` with `Restart=on-failure` and `RestartPreventExitStatus=3`
@@ -276,7 +305,9 @@ sudo systemctl enable --now miraset-chain
 
 ### 5.1 Health check
 
-From the operator station:
+The commands below reach port 8545 of each host from the operator station. With the
+default `--rpc-addr=127.0.0.1:8545` that works only through an SSH tunnel; otherwise bind
+the RPC to a private interface and allow the station in `RPC_NETS`.
 
 ```bash
 for h in node0 node1 node2 node3 node4; do
@@ -324,6 +355,7 @@ miraset-chain sign-transfer \
 
 curl -X POST http://node0.example.com:8545/v1/transactions \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $RPC_TOKEN" \
   -d @signed-tx.json
 ```
 
@@ -347,6 +379,41 @@ what views the validator has signed and its lock floor. Rules:
 
 Wiping chain data alone and letting the node resync is safe because the guard
 prevents re-signing old views.
+
+### 6.1.1 Backup and restore of chain data
+
+Chain data can always be rebuilt by resync from the other validators; a backup only
+saves time. Stop the validator first: every `db` command refuses a database in use.
+
+```bash
+sudo systemctl stop miraset-chain
+sudo -u miraset miraset-chain db verify --data-dir /var/lib/miraset --genesis /etc/miraset/genesis.json
+sudo -u miraset miraset-chain db backup --data-dir /var/lib/miraset --out /var/lib/miraset/backup-$(date +%F).redb
+sudo systemctl start miraset-chain
+```
+
+`backup` never overwrites, writes mode 0600 and verifies the copy. Move the file off
+the host. Exit codes: 4 the database is in use, 5 it needs crash recovery (start the
+validator once, or run `db compact`) or failed verification, 1 anything else.
+
+To restore, put the backup in place as `chain.redb` and leave the guard alone:
+
+```bash
+sudo systemctl stop miraset-chain
+sudo mv /var/lib/miraset/chain.redb /var/lib/miraset/chain.redb.old
+sudo install -o miraset -g miraset -m 600 backup.redb /var/lib/miraset/chain.redb
+sudo -u miraset miraset-chain db verify --data-dir /var/lib/miraset --genesis /etc/miraset/genesis.json
+sudo systemctl start miraset-chain
+```
+
+Restore **one validator at a time** and wait until it has caught up. Rolling back more
+than one of five below their locks stops finality by design; see
+[`docs/devnet.md`](devnet.md#restoring-chain-data).
+
+Validator keys have no backup command. Losing the key means losing that validator
+until validator-set changes exist (TODO 8.3.3). An offline, encrypted copy is
+acceptable only if it is never started while the original may still run, and only
+together with the current guard.
 
 ### 6.2 TCP performance
 
@@ -379,12 +446,17 @@ Attestation handshakes also need roughly minute-level agreement.
 
 ### 6.5 Upgrades
 
-There is no in-place protocol upgrade path yet. To redeploy:
+A release that does not change execution, encoding or genesis can be rolled out one
+validator at a time: replace the binary, restart, wait for `/readyz`, continue.
+
+There is no in-place path for a release that changes any of them (its notes must say
+so). To redeploy with a new chain:
 
 1. Stop all validators.
-2. Wipe chain data and guard volumes.
-3. Generate a new `genesis.json` and keys.
-4. Restart.
+2. Generate a new `genesis.json` (new salt) and new keys.
+3. Move the old chain data **and** guards away. Discard a guard only together with
+   its key and chain; never start an old key without its guard.
+4. Start all validators.
 
 Do not mix old and new genesis data on different nodes.
 
@@ -399,6 +471,7 @@ Do not mix old and new genesis data on different nodes.
 | P2P port reachable only between the 5 validators | Yes (firewall the rest) |
 | `miraset` user owns data/key/guard directories | Yes |
 | Key file mode `0600`, directories `0700` | Yes |
+| `--rpc-api-keys` and `--rpc-read-rate` set | Yes |
 | Core dumps disabled (`process_hardening.rs`) | Done by the binary on Linux |
 | TLS reverse proxy in front of RPC | Recommended |
 | Separate faucet/coordinator/governance keys | Yes |
@@ -433,7 +506,7 @@ Copied from [`docs/devnet.md`](devnet.md) because they apply unchanged:
 - [x] Add a rolling-fault scenario script for real hosts (adapt
       `scripts/devnet/fault_suite.sh` for SSH instead of Docker).
 - [x] Provide an example `genesis.json` matching the binary schema.
-- [x] Document the remote-signer path for HA without key duplication.
+- [x] Document the signer process (same host; it is not high availability).
 - [ ] Run this procedure end-to-end on 5 real hosts and record evidence.
 
 ---

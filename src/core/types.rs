@@ -1004,8 +1004,8 @@ fn verify_hex(key: &PqPublicKey, signature_hex: &str, message: &[u8]) -> Result<
 }
 
 /// Payload of a transaction to `system:allowance` (TODO 8.5.1): the sender (a client account)
-/// sets how much `coordinator` may still charge it through receipts. Receipts spend the
-/// allowance; setting it again replaces the remainder (0 revokes).
+/// records an amount for `coordinator`; setting it again replaces it (0 revokes). Receipts settle
+/// from the job's prepaid escrow ([`EscrowReserve`]) and neither read nor spend the allowance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowanceAction {
     /// Coordinator address (`crate::crypto::PqPublicKey::address`).

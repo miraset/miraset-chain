@@ -31,12 +31,12 @@ document records the engineering contract chosen for the devnet, not a productio
 | `GET /v1/workers/{id}` | committed worker record | `200`, `404` |
 | `GET /v1/workers/{id}/slashes` | the worker's recent slashes, oldest first, at most 32 (`MAX_SLASH_HISTORY`; older ones are dropped): `[{epoch_id, block_time_ms, amount, stake_after, unbonding_after, cause}]`, `cause` = `{kind: "governance", reason}` or `{kind: "challenge", task_id, reason}`; `amount` is 0 when an upheld challenge found nothing left to burn; a governance `reason` is 1–256 bytes. Empty list if never slashed | `200`, `404` if no such worker, `500` if the stored history does not decode |
 | `GET /v1/epochs/current`, `/v1/epochs/{id}` | committed epoch | `200`, `404` |
-| `GET /v1/tasks/{task_id}` | `{task_id, settled}`: whether a receipt for the task committed; unknown tasks are `settled: false`, which on a stale node can be a false negative | `200` |
+| `GET /v1/tasks/{task_id}` | `{task_id, settled, status?}`: `status` is `submitted`, `challenged`, `settled` or `refunded`, absent for an unknown task (which on a stale node can be a false negative); `settled` is true only once paid, after its epoch closed | `200` |
 | `GET /v1/blocks/latest` | `{highest_committed_block, height}` from one snapshot | `200` |
 | `GET /v1/blocks/{height}` | `{height, hash, timestamp_ms, transactions, receipts}` of a committed block: proposer time (Unix ms, 0 without data) and the ids of its items in block order, transactions as `"<sender>:<nonce>"` and receipts as task ids (the ids the submit calls return); at most one 8 MiB block's worth (≈ 2.5 MB of JSON for a full block; at most 4 such reads decode at once per node, others wait within the request timeout) | `200`, `404` above the tip, `500` if the committed block cannot be read |
 | `GET /v1/mempool` | `{pending_txs, pending_receipts}` on this node | `200` |
 | `GET /v1/params` | genesis protocol parameters: `coordinators`, `governance` (hybrid public keys, lowercase hex), `price_per_token`, `epoch_reward_budget`, `epoch_seconds`, `consensus_epoch_length`, `fee_base`, `fee_per_byte` | `200` |
-| `GET /v1/allowances/{client}/{coordinator}` | `{client, coordinator, remaining}`: what the coordinator (by address) may still charge the client through receipts | `200` |
+| `GET /v1/allowances/{client}/{coordinator}` | `{client, coordinator, remaining}`: the stored `system:allowance` value; receipts do not read or spend it (see Admission) | `200` |
 | `GET /v1/events/blocks` | Server-Sent Events, see below | `200 text/event-stream` |
 | `GET /v1/health` | `{status: ok|halted, chain_id, network_id, reason?}` (not enveloped; `network_id` is 64 hex characters) | `200`, `503` when halted |
 
@@ -152,8 +152,8 @@ ready (`/readyz`) or `stale: false` on reads.
 
 | Status | When |
 |---|---|
-| `400` | invalid transaction: missing sender or recipient, uppercase sender, fee below the node floor (1) or below the protocol minimum for its size, nonce gap (it must equal the committed nonce or follow the sender's last pending nonce), amount + fee overflowing or above the committed balance, unsigned or forged, `pubkey` not matching `sender`, no `pubkey` while the sender has no committed key, hex not lowercase; invalid receipt: missing task or worker id, coordinator address not of a genesis coordinator key or bad coordinator signature, worker not registered with the minimum bond, its owner without a committed key, or worker signature not by that key, no client or delivery not confirmed, client is the worker's owner, no output tokens, `client_cost` or `worker_reward` not equal to `tokens_computed × price_per_token`, cost above the client's allowance for the coordinator or its committed balance; system transactions: `system:allowance` with an amount or for an address that is not a genesis coordinator's, a slash or epoch close by a non-governance key or with an amount, an epoch close before `epoch_seconds` of block time |
-| `409` | already pending (duplicate), nonce already committed, task already settled |
+| `400` | invalid transaction: missing sender or recipient, uppercase sender, fee below the node floor (1) or below the protocol minimum for its size, nonce gap (it must equal the committed nonce or follow the sender's last pending nonce), amount + fee overflowing or above the committed balance, unsigned or forged, `pubkey` not matching `sender`, no `pubkey` while the sender has no committed key, hex not lowercase; invalid receipt: missing task or worker id, coordinator address not of a genesis coordinator key or bad coordinator signature, worker not registered with the minimum bond, its owner without a committed key, or worker signature not by that key, no client or delivery not confirmed, client is the worker's owner, no output tokens, `client_cost` or `worker_reward` not equal to `tokens_computed × price_per_token`, no open escrow covering the job; any client-chosen identifier (recipient, job, task, worker, model, hash, endpoint) over 256 bytes; system transactions: `system:allowance` with an amount or for an address that is not a genesis coordinator's, a slash or epoch close by a non-governance key or with an amount, an epoch close before `epoch_seconds` of block time |
+| `409` | already pending (duplicate), nonce already committed, task already submitted |
 | `429` | the sender has 256 pending transactions, or the client account 256 pending receipts; or the client's rate limit (below), with `Retry-After` in whole seconds (at least 1) |
 | `503` | mempool full (20 000 transactions, 5 000 receipts; a better-paying transaction evicts the cheapest chain tail) or the node is draining |
 | `401` | key file configured and the API key is missing or unknown; `WWW-Authenticate: Bearer` |
@@ -170,12 +170,29 @@ Receipt rules are the chain's settlement rules (`ComputeReceipt` in `src/core/ty
 8.5.1); block execution enforces them again. A settled receipt proves that a genesis
 coordinator and a bonded worker signed it and that the client paid `tokens × price` on chain;
 it does not prove that the inference was correct or that anyone paid off chain (`proof_hash` is
-an opaque anchor). A client authorizes charges in advance: a transaction to `system:allowance` with payload
-`{"coordinator": "<coordinator address, 64 hex>", "amount": n}` sets how much that genesis coordinator may still
-charge it, and each settled receipt spends from it. Setting replaces the remainder (0 revokes):
-to lower an allowance safely, revoke first, wait for it to commit, then set the new amount;
-otherwise receipts settled before and after the change can together exceed either value. A compromised
-coordinator key can therefore take at most the allowances clients gave it. A receipt admitted
+an opaque anchor).
+
+A client pays through a **prepaid escrow**, locked before the job runs: a transaction to
+`system:escrow` whose `amount` is the prepay and whose payload is `{"job_id", "max_tokens",
+"model_id", "request_hash", "assigned_worker"}`. A receipt is accepted only if its task id is an
+open escrow's `job_id`, the client, model, request hash and worker match, and
+`tokens × price` and the token count stay within the escrow. The task then moves through
+`GET /v1/tasks/{task_id}` states:
+
+- `submitted`: anchored, the escrow is reserved, nobody is paid yet;
+- `challenged`: a `system:challenge` (`{"task_id", "reason"}`) was upheld in the challenge window;
+- `settled` or `refunded`: the epoch closed. A settled job pays the worker's owner and refunds the
+  rest of the prepay; a challenged one refunds all of it.
+
+An open escrow without a receipt is refunded when its epoch closes, or earlier by its client with
+`system:escrow_cancel` (`{"job_id"}`). The escrow does not name a coordinator: any genesis
+coordinator may submit the receipt, together with the assigned worker's signature.
+
+`system:allowance` (payload `{"coordinator": "<address, 64 hex>", "amount": n}`) is still accepted
+and stored, but since the escrow rules (2026-12-14) **no receipt reads or spends it**: it does not
+limit what a coordinator may charge.
+
+A receipt admitted
 for a worker that unbonds before settlement is evicted silently (the `202` was only admission).
 
 ## Access control

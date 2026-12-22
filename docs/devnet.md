@@ -125,8 +125,9 @@ in [`docs/performance-baseline.md`](performance-baseline.md). No target is appro
   than 10 s ahead of or 60 s behind its own clock (logged as "refusing proposal: block timestamp
   too far"), and any block not later than its parent, so validator clocks must be synchronised
   (NTP) well within that; a validator with a skewed clock only follows through block sync. An epoch can be closed only `epoch_seconds` (3600) of
-  block time after it began. Receipt clients first allow the coordinator to charge them
-  (`system:allowance`, see `docs/rpc-v1.md`); `loadgen` does this for its run-scoped clients.
+  block time after it began. Receipt clients first lock a prepaid
+  escrow per job (`system:escrow`, see `docs/rpc-v1.md`); `loadgen` does this for its run-scoped
+  clients.
 - Key files must be regular files (symlinks are refused), owned by the process user, with no
   group or other access. Nodes also refuse keys that are not genesis validators, and a database
   created from a different genesis (accounts, protocol parameters or validator set).
